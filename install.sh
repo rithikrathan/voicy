@@ -204,6 +204,8 @@ echo "   voicy toggle --btw           # Toggle Agent Mode: auto-prepends /btw wi
 echo "   voicy toggle --dictate       # Pure desktop dictation into focused Wayland window"
 echo "   voicy target here            # Lock speech output directly into current tmux pane"
 echo "   voicy target clear           # Clear target (revert to dictation fallback)"
+echo "   voicy target clra            # Clear all targets (primary and all slots)"
+echo "   voicy target list            # List all targeted panes (primary and slots)"
 echo "   voicy cancel                 # LIFO cancel (cancels active recording, or in-flight transcription)"
 echo "   voicy tts \"Hello world\"     # Pipelined lookahead TTS"
 echo "   voicy tts --stop             # Stop currently playing speech"

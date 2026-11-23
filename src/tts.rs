@@ -30,6 +30,7 @@ pub struct TtsManager {
     _voices_dir: PathBuf,
     current_sink: Arc<Mutex<Option<Arc<Sink>>>>,
     is_speaking: Arc<AtomicBool>,
+    is_paused: Arc<AtomicBool>,
     job_counter: Arc<AtomicU64>,
     cancelled_before_id: Arc<AtomicU64>,
     synth_tx: Sender<SynthesisJob>,
@@ -76,6 +77,7 @@ impl TtsManager {
         let default_voice_arc = Arc::new(Mutex::new(initial_voice));
         let current_sink_arc = Arc::new(Mutex::new(None));
         let is_speaking_arc = Arc::new(AtomicBool::new(false));
+        let is_paused_arc = Arc::new(AtomicBool::new(false));
         let job_counter = Arc::new(AtomicU64::new(0));
         let cancelled_before_id = Arc::new(AtomicU64::new(0));
 
@@ -166,6 +168,7 @@ impl TtsManager {
         // 2. Pipeline Stage 2: Playback Thread (Plays audio in foreground while stage 1 prepares next)
         let cs_clone = Arc::clone(&current_sink_arc);
         let isp_clone = Arc::clone(&is_speaking_arc);
+        let is_paused_clone = Arc::clone(&is_paused_arc);
         let cancel_play_clone = Arc::clone(&cancelled_before_id);
 
         std::thread::spawn(move || {
@@ -180,11 +183,17 @@ impl TtsManager {
             let mut media_is_paused = false;
 
             loop {
+                // If paused by STT recording, sleep briefly and do not take next job
+                if is_paused_clone.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+
                 // Wait for the next playback job with a timeout so we can resume media when idle
                 let job = match playback_rx.recv_timeout(Duration::from_millis(300)) {
                     Ok(j) => j,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if media_is_paused {
+                        if media_is_paused && !is_paused_clone.load(Ordering::SeqCst) {
                             resume_media();
                             media_is_paused = false;
                         }
@@ -196,6 +205,11 @@ impl TtsManager {
                 if job.id <= cancel_play_clone.load(Ordering::SeqCst) {
                     println!("[voicy] [tts] Discarding queued playback for job #{}.", job.id);
                     continue;
+                }
+
+                // Check again in case pause occurred right while receiving
+                while is_paused_clone.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
 
                 if !media_is_paused {
@@ -232,7 +246,18 @@ impl TtsManager {
 
                 let source = rodio::buffer::SamplesBuffer::new(1, job.sample_rate, job.samples);
                 sink.append(source);
-                sink.sleep_until_end();
+                
+                // Sleep until end, but honor dynamic pause
+                while !sink.empty() {
+                    if is_paused_clone.load(Ordering::SeqCst) {
+                        if !sink.is_paused() {
+                            sink.pause();
+                        }
+                    } else if sink.is_paused() {
+                        sink.play();
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
 
                 {
                     let mut guard = cs_clone.lock().unwrap();
@@ -253,10 +278,27 @@ impl TtsManager {
             _voices_dir: voices_dir,
             current_sink: current_sink_arc,
             is_speaking: is_speaking_arc,
+            is_paused: is_paused_arc,
             job_counter,
             cancelled_before_id,
             synth_tx,
         })
+    }
+
+    pub fn pause_playback(&self) {
+        self.is_paused.store(true, Ordering::SeqCst);
+        let guard = self.current_sink.lock().unwrap();
+        if let Some(ref sink) = *guard {
+            sink.pause();
+        }
+    }
+
+    pub fn resume_playback(&self) {
+        self.is_paused.store(false, Ordering::SeqCst);
+        let guard = self.current_sink.lock().unwrap();
+        if let Some(ref sink) = *guard {
+            sink.play();
+        }
     }
 
     pub fn set_default_voice(&self, voice: &str) {

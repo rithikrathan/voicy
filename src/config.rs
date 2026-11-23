@@ -154,6 +154,53 @@ impl Default for AudioSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetSettings {
+    #[serde(default = "default_bool_true")]
+    pub audio_enabled: bool,
+    #[serde(default = "default_dataset_audio_dir")]
+    pub audio_dir: PathBuf,
+    #[serde(default = "default_bool_true")]
+    pub embed_transcript: bool,
+    #[serde(default = "default_bool_true")]
+    pub text_enabled: bool,
+    pub text_log_file: Option<PathBuf>,
+}
+
+pub fn default_dataset_audio_dir() -> PathBuf {
+    let sda3_path = PathBuf::from("/mnt/sda3/dataset/voice");
+    if sda3_path.parent().map(|p| p.exists()).unwrap_or(false) {
+        return sda3_path;
+    }
+    if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
+        PathBuf::from(data_home).join("voicy/dataset/audio")
+    } else if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".local/share/voicy/dataset/audio")
+    } else {
+        PathBuf::from("dataset/audio")
+    }
+}
+
+pub fn default_dataset_text_log_file() -> Option<PathBuf> {
+    let sda3_text = PathBuf::from("/mnt/sda3/dataset/text/transcriptions.txt");
+    if sda3_text.parent().map(|p| p.exists()).unwrap_or(false) {
+        return Some(sda3_text);
+    }
+    get_default_log_file()
+}
+
+impl Default for DatasetSettings {
+    fn default() -> Self {
+        Self {
+            audio_enabled: default_bool_true(),
+            audio_dir: default_dataset_audio_dir(),
+            embed_transcript: default_bool_true(),
+            text_enabled: default_bool_true(),
+            text_log_file: default_dataset_text_log_file(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutputSettings {
     #[serde(default = "default_typing_delay_ms")]
     pub typing_delay_ms: u64,
@@ -257,6 +304,8 @@ pub struct VoicyConfig {
     #[serde(default)]
     pub output: OutputSettings,
     #[serde(default)]
+    pub dataset: DatasetSettings,
+    #[serde(default)]
     pub sound: SoundSettings,
     #[serde(default)]
     pub tts: TtsSettings,
@@ -297,6 +346,7 @@ impl Default for VoicyConfig {
             models,
             audio: AudioSettings::default(),
             output: OutputSettings::default(),
+            dataset: DatasetSettings::default(),
             sound: SoundSettings::default(),
             tts: TtsSettings::default(),
         }
@@ -304,6 +354,15 @@ impl Default for VoicyConfig {
 }
 
 impl VoicyConfig {
+    pub fn save(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let config_path = get_config_path();
+        if let Some(parent) = config_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let toml_str = toml::to_string_pretty(self)?;
+        fs::write(&config_path, toml_str)?;
+        Ok(())
+    }
     pub fn load() -> Self {
         let config_path = get_config_path();
         if config_path.exists() {
@@ -392,6 +451,10 @@ pub fn get_socket_path() -> PathBuf {
 }
 
 pub fn get_target_file_path() -> PathBuf {
+    get_config_dir().join(DEFAULT_TARGET_FILENAME)
+}
+
+pub fn get_runtime_target_file_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
         PathBuf::from(runtime_dir).join(DEFAULT_TARGET_FILENAME)
     } else {
@@ -408,9 +471,17 @@ pub struct TargetState {
 
 impl TargetState {
     pub fn load() -> Self {
-        let path = get_target_file_path();
-        if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
+        let config_path = get_target_file_path();
+        if config_path.exists() {
+            if let Ok(content) = fs::read_to_string(&config_path) {
+                if let Ok(state) = serde_json::from_str::<TargetState>(&content) {
+                    return state;
+                }
+            }
+        }
+        let runtime_path = get_runtime_target_file_path();
+        if runtime_path.exists() {
+            if let Ok(content) = fs::read_to_string(&runtime_path) {
                 if let Ok(state) = serde_json::from_str::<TargetState>(&content) {
                     return state;
                 }
@@ -420,9 +491,14 @@ impl TargetState {
     }
 
     pub fn save(&self) {
-        let path = get_target_file_path();
         if let Ok(json_str) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json_str);
+            let config_path = get_target_file_path();
+            if let Some(parent) = config_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&config_path, &json_str);
+            let runtime_path = get_runtime_target_file_path();
+            let _ = fs::write(&runtime_path, &json_str);
         }
     }
 
@@ -435,16 +511,38 @@ impl TargetState {
         match target {
             Some(t) if !t.is_empty() && t != "none" => {
                 self.slots.insert(slot, t.to_string());
+                if slot == 0 {
+                    self.slots.insert(10, t.to_string());
+                } else if slot == 10 {
+                    self.slots.insert(0, t.to_string());
+                }
             }
             _ => {
                 self.slots.remove(&slot);
+                if slot == 0 {
+                    self.slots.remove(&10);
+                } else if slot == 10 {
+                    self.slots.remove(&0);
+                }
             }
         }
         self.save();
     }
 
     pub fn get_slot(&self, slot: u8) -> Option<&String> {
-        self.slots.get(&slot)
+        if slot == 0 {
+            self.slots.get(&0).or_else(|| self.slots.get(&10))
+        } else if slot == 10 {
+            self.slots.get(&10).or_else(|| self.slots.get(&0))
+        } else {
+            self.slots.get(&slot)
+        }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.target = None;
+        self.slots.clear();
+        self.save();
     }
 }
 

@@ -69,9 +69,9 @@ enum Commands {
     },
     /// Cancel the topmost active task (LIFO: active recording first, or in-flight transcription)
     Cancel,
-    /// Inspect or set tmux target panes ('here', 'clear', 'null', or '<target>'), with optional slot (1-10) or special targets
+    /// Inspect or set tmux target panes ('here', 'clear', 'null', '<target>', 'clra', or 'list'), with optional slot (1-10) or special targets
     Target {
-        /// Target destination e.g. 'here', 'clear', 'null', 'none', or 'session:window.pane'
+        /// Target destination e.g. 'here', 'clear', 'null', 'none', 'clra', 'list', or 'session:window.pane'
         destination: Option<String>,
         /// Optional target slot (1-10). If omitted, sets or queries primary target.
         slot: Option<u8>,
@@ -128,6 +128,18 @@ enum Commands {
         /// Optional sub-action: 'on', 'off', 'toggle', or 'status'
         action: Option<String>,
     },
+    /// Manage dataset collection (audio and text logging)
+    Dataset {
+        /// Sub-target: 'audio', 'text', or 'status'
+        target: Option<String>,
+        /// Action: 'on', 'off', or 'status'
+        action: Option<String>,
+    },
+    /// Switch or query active STT Whisper model
+    Model {
+        /// Name of the model to activate (e.g. 'distil-small.en', 'small.en', or omit to query)
+        name: Option<String>,
+    },
 }
 
 enum WorkerTask {
@@ -143,6 +155,11 @@ enum WorkerTask {
         is_btw: bool,
         target_override: Option<String>,
         task_id: u64,
+    },
+    ReloadModel {
+        model_name: String,
+        model_profile: config::ModelProfile,
+        resp_tx: Sender<Result<String, String>>,
     },
 }
 
@@ -234,13 +251,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
         },
-        Commands::Target { destination, slot, rain } => {
+        Commands::Target {
+            mut destination,
+            mut slot,
+            rain,
+        } => {
             if rain {
                 match ipc::send_command(&socket_path, "TARGET:RAIN") {
                     Ok(resp) => print!("{}", resp),
                     Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
                 }
                 return Ok(());
+            }
+
+            // Convenience shortcut: `voicy target <number>` -> sets current pane `here` to `<number>`
+            if slot.is_none() {
+                if let Some(ref dest) = destination {
+                    let trimmed = dest.trim();
+                    if let Ok(num) = trimmed.parse::<u8>() {
+                        if num <= 10 {
+                            destination = Some("here".to_string());
+                            slot = Some(num);
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref dest) = destination {
+                let trimmed = dest.trim();
+                let special = if trimmed.eq_ignore_ascii_case("clra") {
+                    Some("TARGET:CLR_ALL")
+                } else if trimmed.eq_ignore_ascii_case("list") {
+                    Some("TARGET:LIST")
+                } else {
+                    None
+                };
+                if let Some(cmd) = special {
+                    match ipc::send_command(&socket_path, cmd) {
+                        Ok(resp) => print!("{}", resp),
+                        Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
+                    }
+                    return Ok(());
+                }
             }
 
             let cmd = match destination {
@@ -438,6 +490,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
         }
+        Commands::Dataset { target, action } => {
+            let cmd = match (target.as_deref(), action.as_deref()) {
+                (Some("audio"), Some("on")) => "DATASET:AUDIO:ON".to_string(),
+                (Some("audio"), Some("off")) => "DATASET:AUDIO:OFF".to_string(),
+                (Some("audio"), Some("status") | None) => "DATASET:AUDIO:STATUS".to_string(),
+                (Some("text"), Some("on")) => "DATASET:TEXT:ON".to_string(),
+                (Some("text"), Some("off")) => "DATASET:TEXT:OFF".to_string(),
+                (Some("text"), Some("status") | None) => "DATASET:TEXT:STATUS".to_string(),
+                (Some("status"), _) | (None, _) => "DATASET:STATUS".to_string(),
+                (Some(other), _) => {
+                    eprintln!("Unknown dataset target: '{}'. Usage: voicy dataset [audio|text|status] [on|off]", other);
+                    return Ok(());
+                }
+            };
+
+            match ipc::send_command(&socket_path, &cmd) {
+                Ok(resp) => print!("{}", resp),
+                Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
+            }
+        }
+        Commands::Model { name } => {
+            let cmd = match name {
+                Some(ref n) => format!("MODEL:{}", n.trim()),
+                None => "MODEL".to_string(),
+            };
+            match ipc::send_command(&socket_path, &cmd) {
+                Ok(resp) => print!("{}", resp),
+                Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
+            }
+        }
     }
 
     Ok(())
@@ -497,6 +579,7 @@ fn start_worker_thread(
     active_target: Arc<Mutex<Option<String>>>,
     broadcaster: broadcaster::EventBroadcaster,
     log_file: Option<PathBuf>,
+    dataset_settings: Arc<Mutex<config::DatasetSettings>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         println!(
@@ -515,9 +598,39 @@ fn start_worker_thread(
         };
 
         let mut session_transcript: Vec<String> = Vec::new();
+        let mut session_audio_samples: Vec<f32> = Vec::new();
 
         while let Ok(task) = rx.recv() {
             match task {
+                WorkerTask::ReloadModel {
+                    model_name,
+                    model_profile,
+                    resp_tx,
+                } => {
+                    println!(
+                        "[voicy] [worker] Reloading Whisper model to '{}' from {}...",
+                        model_name,
+                        model_profile.path.display()
+                    );
+                    match whisper::WhisperEngine::from_profile(&model_profile) {
+                        Ok(engine) => {
+                            whisper_engine = engine;
+                            println!(
+                                "[voicy] [worker] Whisper model '{}' reloaded successfully!",
+                                model_name
+                            );
+                            let _ = resp_tx.send(Ok(model_name));
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[voicy] [worker] Failed to reload Whisper model '{}': {}",
+                                model_name, e
+                            );
+                            let _ = resp_tx.send(Err(e.to_string()));
+                        }
+                    }
+                }
+
                 WorkerTask::TranscribeChunk {
                     samples: raw_samples,
                     is_dictate,
@@ -531,6 +644,8 @@ fn start_worker_thread(
                             "[voicy] [worker] Chunk #{} canceled prior to transcription, skipping.",
                             task_id
                         );
+                        session_transcript.clear();
+                        session_audio_samples.clear();
                         continue;
                     }
 
@@ -544,6 +659,9 @@ fn start_worker_thread(
                     if rms < 0.003 {
                         continue;
                     }
+
+                    // Accumulate audio samples for dataset collection
+                    session_audio_samples.extend_from_slice(&samples);
 
                     is_transcribing.store(true, Ordering::SeqCst);
                     println!(
@@ -561,6 +679,8 @@ fn start_worker_thread(
                             "[voicy] [worker] Chunk #{} canceled during transcription, output discarded.",
                             task_id
                         );
+                        session_transcript.clear();
+                        session_audio_samples.clear();
                         continue;
                     }
 
@@ -584,12 +704,22 @@ fn start_worker_thread(
                                     };
                                     let target_str = effective_target.as_deref();
 
+                                    let (text_enabled, text_log) = {
+                                        let d = dataset_settings.lock().unwrap();
+                                        (d.text_enabled, d.text_log_file.clone())
+                                    };
+                                    let effective_log: Option<PathBuf> = if text_enabled {
+                                        text_log.or_else(|| log_file.clone())
+                                    } else {
+                                        None
+                                    };
+
                                     is_typing.store(true, Ordering::SeqCst);
                                     output::deliver_text(
                                         &formatted_text,
                                         is_dictate,
                                         target_str,
-                                        log_file.as_deref(),
+                                        effective_log.as_deref(),
                                         false,
                                     );
                                     is_typing.store(false, Ordering::SeqCst);
@@ -614,11 +744,30 @@ fn start_worker_thread(
                             task_id
                         );
                         session_transcript.clear();
+                        session_audio_samples.clear();
                         continue;
                     }
 
                     let full_session_text = session_transcript.join(" ");
+                    let session_samples = std::mem::take(&mut session_audio_samples);
                     session_transcript.clear();
+
+                    let (audio_enabled, audio_dir, embed_transcript, text_enabled, text_log) = {
+                        let d = dataset_settings.lock().unwrap();
+                        (
+                            d.audio_enabled,
+                            d.audio_dir.clone(),
+                            d.embed_transcript,
+                            d.text_enabled,
+                            d.text_log_file.clone(),
+                        )
+                    };
+
+                    let effective_log: Option<PathBuf> = if text_enabled {
+                        text_log.or_else(|| log_file.clone())
+                    } else {
+                        None
+                    };
 
                     let effective_target = match target_override.as_deref() {
                         Some(t) => Some(t.to_string()),
@@ -633,6 +782,31 @@ fn start_worker_thread(
                             trimmed_session.len(),
                             trimmed_session
                         );
+
+                        // Save audio dataset sample if audio_enabled
+                        if audio_enabled && !session_samples.is_empty() {
+                            match output::save_audio_sample_with_metadata(
+                                &session_samples,
+                                16000,
+                                trimmed_session,
+                                &audio_dir,
+                                embed_transcript,
+                            ) {
+                                Ok(saved_path) => {
+                                    println!(
+                                        "[voicy] [worker] Saved audio dataset sample to: {}",
+                                        saved_path.display()
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "[voicy] [worker] Failed to save dataset audio sample: {}",
+                                        e
+                                    );
+                                }
+                            }
+                        }
+
                         // Broadcast full accumulated session to socket
                         broadcaster.broadcast_transcription(trimmed_session);
                         // Copy full accumulated session to clipboard
@@ -646,7 +820,7 @@ fn start_worker_thread(
                                 is_dictate,
                                 true,
                                 target_str,
-                                log_file.as_deref(),
+                                effective_log.as_deref(),
                                 false,
                             );
                             is_typing.store(false, Ordering::SeqCst);
@@ -673,7 +847,7 @@ fn run_daemon(
     println!("[voicy] Starting daemon with streaming VAD & live dictation router...");
 
     // 1. Load Configuration
-    let voicy_cfg = config::VoicyConfig::load();
+    let mut voicy_cfg = config::VoicyConfig::load();
     let (model_name, mut model_profile) = voicy_cfg.get_active_model_profile();
     if let Some(dir) = custom_model_dir {
         println!(
@@ -683,6 +857,8 @@ fn run_daemon(
         model_profile.path = dir;
     }
     println!("[voicy] Active model selected: '{}'", model_name);
+    let mut active_model_name = model_name.clone();
+    let dataset_settings = Arc::new(Mutex::new(voicy_cfg.dataset.clone()));
 
     // 2. Initialize Broadcaster Socket
     let broadcaster_socket = broadcaster::get_events_socket_path();
@@ -726,6 +902,7 @@ fn run_daemon(
         Arc::clone(&active_target),
         event_broadcaster.clone(),
         log_file,
+        Arc::clone(&dataset_settings),
     );
 
     println!("[voicy] Initializing audio recorder with arithmetic chunker...");
@@ -836,6 +1013,45 @@ fn run_daemon(
             continue;
         }
 
+        if base_cmd == "TARGET:CLR_ALL" {
+            let mut state = config::TargetState::load();
+            state.clear_all();
+            {
+                let mut lock = active_target.lock().unwrap();
+                *lock = None;
+            }
+            ws_server_instance.broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
+                target: None,
+                is_btw: false,
+            });
+            println!("[voicy] All targets cleared (primary and slots). Defaulting to dictation fallback.");
+            let _ = stream.write_all(b"All targets cleared (primary and slots). Defaulting to dictation fallback.\n");
+            let _ = stream.flush();
+            continue;
+        }
+
+        if base_cmd == "TARGET:LIST" {
+            let state = config::TargetState::load();
+            let mut lines = Vec::new();
+            match &state.target {
+                Some(t) => lines.push(format!("Primary: {}", t)),
+                None => lines.push("Primary: none (dictation fallback)".to_string()),
+            }
+            if state.slots.is_empty() {
+                lines.push("Slots: none".to_string());
+            } else {
+                let mut slots: Vec<_> = state.slots.iter().collect();
+                slots.sort_by_key(|(slot, _)| **slot);
+                for (slot, target) in slots {
+                    lines.push(format!("Slot {}: {}", slot, target));
+                }
+            }
+            let _ = stream.write_all(lines.join("\n").as_bytes());
+            let _ = stream.write_all(b"\n");
+            let _ = stream.flush();
+            continue;
+        }
+
         if base_cmd.starts_with("TARGET") {
             let mut state = config::TargetState::load();
             let mut parts = base_cmd.splitn(2, ':');
@@ -928,6 +1144,9 @@ fn run_daemon(
                         "[voicy] Start live dictation recording (dictate={}, btw={}, target={:?})...",
                         active_recording_is_dictate, active_recording_is_btw, active_recording_target
                     );
+                    if let Some(ref tts) = tts_manager {
+                        tts.pause_playback();
+                    }
                     sink::pause_media();
 
                     let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<f32>>();
@@ -961,6 +1180,9 @@ fn run_daemon(
                         }
                         Err(e) => {
                             sink::resume_media();
+                            if let Some(ref tts) = tts_manager {
+                                tts.resume_playback();
+                            }
                             eprintln!("[voicy] Failed to start recording: {}", e);
                             let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
                         }
@@ -974,6 +1196,9 @@ fn run_daemon(
                     println!("[voicy] Stop live dictation. Draining speech pipeline...");
                     let _samples = recorder.stop();
                     sink::resume_media();
+                    if let Some(ref tts) = tts_manager {
+                        tts.resume_playback();
+                    }
 
                     if let Some(h) = vad_forwarder_thread.take() {
                         let _ = h.join();
@@ -1001,6 +1226,9 @@ fn run_daemon(
                     println!("[voicy] Stop live dictation (toggle). Draining speech pipeline...");
                     let _samples = recorder.stop();
                     sink::resume_media();
+                    if let Some(ref tts) = tts_manager {
+                        tts.resume_playback();
+                    }
 
                     if let Some(h) = vad_forwarder_thread.take() {
                         let _ = h.join();
@@ -1038,6 +1266,9 @@ fn run_daemon(
                         "[voicy] Start live dictation (toggle, dictate={}, btw={}, target={:?}).",
                         active_recording_is_dictate, active_recording_is_btw, active_recording_target
                     );
+                    if let Some(ref tts) = tts_manager {
+                        tts.pause_playback();
+                    }
                     sink::pause_media();
 
                     let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<f32>>();
@@ -1071,6 +1302,9 @@ fn run_daemon(
                         }
                         Err(e) => {
                             sink::resume_media();
+                            if let Some(ref tts) = tts_manager {
+                                tts.resume_playback();
+                            }
                             eprintln!("[voicy] Failed to start recording: {}", e);
                             let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
                         }
@@ -1083,6 +1317,9 @@ fn run_daemon(
                 if recorder.is_recording() {
                     recorder.cancel();
                     sink::resume_media();
+                    if let Some(ref tts) = tts_manager {
+                        tts.resume_playback();
+                    }
                     if let Some(h) = vad_forwarder_thread.take() {
                         let _ = h.join();
                     }
@@ -1192,15 +1429,23 @@ fn run_daemon(
                     .map(|t| t.is_speaking())
                     .unwrap_or(false);
 
+                let d = dataset_settings.lock().unwrap();
                 let status_obj = serde_json::json!({
                     "state": state,
                     "target": target_val,
                     "is_dictate": active_recording_is_dictate,
                     "is_btw": active_recording_is_btw,
-                    "whisper_model": model_name,
+                    "whisper_model": active_model_name,
                     "tts_enabled": tts_manager.is_some(),
                     "tts_speaking": is_speaking,
                     "default_voice": voicy_cfg.tts.default_voice,
+                    "dataset": {
+                        "audio_enabled": d.audio_enabled,
+                        "audio_dir": d.audio_dir,
+                        "embed_transcript": d.embed_transcript,
+                        "text_enabled": d.text_enabled,
+                        "text_log_file": d.text_log_file,
+                    }
                 });
 
                 let _ = stream.write_all(format!("{}\n", status_obj).as_bytes());
@@ -1265,6 +1510,146 @@ fn run_daemon(
             "LIST_VOICES" => {
                 let catalog_text = get_voice_catalog_formatted();
                 let _ = stream.write_all(catalog_text.as_bytes());
+                let _ = stream.flush();
+            }
+
+            "MODEL" => {
+                let mut available: Vec<_> = voicy_cfg.models.keys().cloned().collect();
+                available.sort();
+                let resp = format!(
+                    "Active STT model: {}\nAvailable models: {}\n",
+                    active_model_name,
+                    available.join(", ")
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+
+            cmd if cmd.starts_with("MODEL:") => {
+                let target_name = cmd.strip_prefix("MODEL:").unwrap_or("").trim();
+                if let Some(profile) = voicy_cfg.models.get(target_name).cloned() {
+                    if !profile.path.exists() {
+                        let msg = format!("Error: Model path '{}' does not exist.\n", profile.path.display());
+                        let _ = stream.write_all(msg.as_bytes());
+                        let _ = stream.flush();
+                        continue;
+                    }
+
+                    let (resp_tx, resp_rx) = mpsc::channel();
+                    if let Err(e) = tx.send(WorkerTask::ReloadModel {
+                        model_name: target_name.to_string(),
+                        model_profile: profile,
+                        resp_tx,
+                    }) {
+                        let msg = format!("Error sending reload task to worker: {}\n", e);
+                        let _ = stream.write_all(msg.as_bytes());
+                        let _ = stream.flush();
+                        continue;
+                    }
+
+                    match resp_rx.recv_timeout(Duration::from_secs(30)) {
+                        Ok(Ok(reloaded_name)) => {
+                            active_model_name = reloaded_name.clone();
+                            voicy_cfg.active_model = reloaded_name.clone();
+                            if let Err(e) = voicy_cfg.save() {
+                                eprintln!("[voicy] Warning: Failed to persist config: {}", e);
+                            }
+                            let msg = format!("Successfully switched active STT model to '{}'.\n", reloaded_name);
+                            let _ = stream.write_all(msg.as_bytes());
+                        }
+                        Ok(Err(e)) => {
+                            let msg = format!("Failed to reload model '{}': {}\n", target_name, e);
+                            let _ = stream.write_all(msg.as_bytes());
+                        }
+                        Err(e) => {
+                            let msg = format!("Timeout waiting for model reload: {}\n", e);
+                            let _ = stream.write_all(msg.as_bytes());
+                        }
+                    }
+                } else {
+                    let msg = format!("Error: Model '{}' not found in config.toml.\n", target_name);
+                    let _ = stream.write_all(msg.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+
+            "DATASET:STATUS" => {
+                let d = dataset_settings.lock().unwrap();
+                let resp = format!(
+                    "Audio Dataset: {} (Dir: {})\nText Dataset:  {} (Log: {})\nMetadata Embed: {}\n",
+                    if d.audio_enabled { "enabled" } else { "disabled" },
+                    d.audio_dir.display(),
+                    if d.text_enabled { "enabled" } else { "disabled" },
+                    d.text_log_file.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()),
+                    if d.embed_transcript { "enabled" } else { "disabled" }
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+
+            "DATASET:AUDIO:ON" => {
+                {
+                    let mut d = dataset_settings.lock().unwrap();
+                    d.audio_enabled = true;
+                }
+                voicy_cfg.dataset.audio_enabled = true;
+                let _ = voicy_cfg.save();
+                let _ = stream.write_all(b"Audio dataset collection enabled.\n");
+                let _ = stream.flush();
+            }
+
+            "DATASET:AUDIO:OFF" => {
+                {
+                    let mut d = dataset_settings.lock().unwrap();
+                    d.audio_enabled = false;
+                }
+                voicy_cfg.dataset.audio_enabled = false;
+                let _ = voicy_cfg.save();
+                let _ = stream.write_all(b"Audio dataset collection disabled.\n");
+                let _ = stream.flush();
+            }
+
+            "DATASET:AUDIO:STATUS" => {
+                let d = dataset_settings.lock().unwrap();
+                let resp = format!(
+                    "Audio Dataset: {} (Dir: {})\n",
+                    if d.audio_enabled { "enabled" } else { "disabled" },
+                    d.audio_dir.display()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+
+            "DATASET:TEXT:ON" => {
+                {
+                    let mut d = dataset_settings.lock().unwrap();
+                    d.text_enabled = true;
+                }
+                voicy_cfg.dataset.text_enabled = true;
+                let _ = voicy_cfg.save();
+                let _ = stream.write_all(b"Text dataset collection enabled.\n");
+                let _ = stream.flush();
+            }
+
+            "DATASET:TEXT:OFF" => {
+                {
+                    let mut d = dataset_settings.lock().unwrap();
+                    d.text_enabled = false;
+                }
+                voicy_cfg.dataset.text_enabled = false;
+                let _ = voicy_cfg.save();
+                let _ = stream.write_all(b"Text dataset collection disabled.\n");
+                let _ = stream.flush();
+            }
+
+            "DATASET:TEXT:STATUS" => {
+                let d = dataset_settings.lock().unwrap();
+                let resp = format!(
+                    "Text Dataset: {} (Log: {})\n",
+                    if d.text_enabled { "enabled" } else { "disabled" },
+                    d.text_log_file.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string())
+                );
+                let _ = stream.write_all(resp.as_bytes());
                 let _ = stream.flush();
             }
 
