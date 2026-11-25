@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: ipc.rs
+// Version: 1.0.0 (insecure)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License:
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: Basic unix socket stuff
+// -----------------------------------------------------------------------------
+
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -5,6 +17,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::time::Duration;
 
+// normal connection to the socket
 pub fn connect_or_clean(socket_path: &Path) -> Result<UnixListener, Box<dyn std::error::Error>> {
     if socket_path.exists() {
         // Ping check: see if a daemon is actively listening
@@ -36,6 +49,7 @@ pub fn connect_or_clean(socket_path: &Path) -> Result<UnixListener, Box<dyn std:
     Ok(listener)
 }
 
+// sends the command string to the UNIX socket and returns the response
 pub fn send_command(socket_path: &Path, cmd: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut stream = UnixStream::connect(socket_path).map_err(|e| {
         format!(

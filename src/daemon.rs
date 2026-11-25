@@ -339,6 +339,7 @@ pub fn run_daemon(
     let is_typing = Arc::new(AtomicBool::new(false));
     let task_counter = Arc::new(AtomicU64::new(0));
     let canceled_task_id = Arc::new(AtomicU64::new(0));
+    // Targets persist in XDG_RUNTIME_DIR across daemon restarts, but clear on PC reboot (tmpfs)
     let initial_target_state = config::TargetState::load();
     let active_target = Arc::new(Mutex::new(initial_target_state.target));
 
@@ -351,6 +352,7 @@ pub fn run_daemon(
         active_target: Arc::clone(&active_target),
         is_typing: Arc::clone(&is_typing),
         log_file: voicy_cfg.output.log_file.clone(),
+        socket_path: socket_path.clone(),
     });
 
     let ws_server_instance = ws_server::WsServer::new(Arc::clone(&shared_state));
@@ -363,7 +365,7 @@ pub fn run_daemon(
 
     let log_file = voicy_cfg.output.log_file.clone();
     let _worker_handle = start_worker_thread(
-        model_profile,
+        model_profile.clone(),
         rx,
         Arc::clone(&is_transcribing),
         Arc::clone(&is_typing),
@@ -922,17 +924,30 @@ pub fn run_daemon(
                     .as_ref()
                     .map(|t| t.is_speaking())
                     .unwrap_or(false);
+                let current_voice = tts_manager
+                    .as_ref()
+                    .map(|t| t.get_current_voice())
+                    .unwrap_or_else(|| voicy_cfg.tts.default_voice.clone());
+
+                let target_state = config::TargetState::load();
+                let memory_usage = crate::usage::get_usage_summary(
+                    &model_profile.path,
+                    &voicy_cfg.tts.model_dir,
+                );
 
                 let d = dataset_settings.lock().unwrap();
                 let status_obj = serde_json::json!({
                     "state": state,
                     "target": target_val,
+                    "slots": target_state.slots,
                     "is_dictate": active_recording_is_dictate,
                     "is_btw": active_recording_is_btw,
                     "whisper_model": active_model_name,
+                    "tts_model": voicy_cfg.tts.engine,
                     "tts_enabled": tts_manager.is_some(),
                     "tts_speaking": is_speaking,
-                    "default_voice": voicy_cfg.tts.default_voice,
+                    "voice": current_voice,
+                    "memory": memory_usage,
                     "dataset": {
                         "audio_enabled": d.audio_enabled,
                         "audio_dir": d.audio_dir,
@@ -1173,7 +1188,7 @@ pub fn run_daemon(
         }
     }
 
-    sink::resume_media();
+    sink::force_resume_media();
     let _ = std::fs::remove_file(&socket_path);
     let _ = std::fs::remove_file(&broadcaster_socket);
     Ok(())

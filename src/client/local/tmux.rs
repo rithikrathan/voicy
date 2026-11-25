@@ -1,3 +1,19 @@
+// WARN: risky!! and insecure:
+// Prone to Prompt Injection and command Injection
+
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: tmux.rs
+// Version: 1.0.0 (insecure)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License:
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: tmux handler for voicy, vociy uses this to send texts to agents
+//   running the tmux sessions
+// -----------------------------------------------------------------------------
+
 // #![allow(dead_code)]
 
 use std::process::Command;
@@ -95,7 +111,6 @@ pub fn is_pane_alive(target: &str) -> bool {
 }
 
 /// Injects literal text and optionally Enter into the target tmux pane
-/// WARN: risky!! and insure
 pub fn push_text(target: &str, text: &str, press_enter: bool) -> Result<(), String> {
     if !text.is_empty() {
         // 1. Send literal characters without tmux key name lookup (-l)

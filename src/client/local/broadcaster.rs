@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: broadcaster.rs
+// Version: 1.0.0 (insecure)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License:
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: Handle writing into the unix socket for other processes to use
+// -----------------------------------------------------------------------------
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -48,7 +60,10 @@ impl EventBroadcaster {
                         let _ = client.set_nonblocking(true);
                         let _ = client.set_write_timeout(Some(Duration::from_millis(500)));
                         if let Ok(mut clients) = clients_clone.lock() {
-                            println!("[voicy] [broadcaster] New subscriber connected (total: {})", clients.len() + 1);
+                            println!(
+                                "[voicy] [broadcaster] New subscriber connected (total: {})",
+                                clients.len() + 1
+                            );
                             clients.push(client);
                         }
                     }

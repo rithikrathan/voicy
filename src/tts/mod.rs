@@ -8,6 +8,7 @@ pub trait TtsEngine: Send + Sync {
     fn pause_playback(&self);
     fn resume_playback(&self);
     fn set_default_voice(&self, voice: &str);
+    fn get_current_voice(&self) -> String;
     fn enqueue_speech(&self, text: String, voice: Option<String>, volume: Option<f32>) -> u64;
     fn stop_current(&self);
     fn clear_and_stop(&self);

@@ -1,9 +1,22 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: main.rs
+// Version: 1.0.0 (insecure)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License:
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: Main, Program entry point, handles cli args parsing and routing
+// -----------------------------------------------------------------------------
+
 pub mod client;
-pub mod daemon;
 mod config;
+pub mod daemon;
 mod sound;
 pub mod stt;
 pub mod tts;
+pub mod usage;
 
 use client::local::{broadcaster, ipc, output, sink, tmux};
 use client::remote::ws_server;
@@ -132,7 +145,6 @@ enum Commands {
         name: Option<String>,
     },
 }
-
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -315,36 +327,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else if json {
                         println!("{}", r);
                     } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(r) {
-                        let state = val["state"].as_str().unwrap_or("unknown");
-                        let target = val["target"]
-                            .as_str()
-                            .unwrap_or("none (dictation fallback)");
-                        let is_btw = val["is_btw"].as_bool().unwrap_or(false);
-                        let is_dictate = val["is_dictate"].as_bool().unwrap_or(false);
-                        let whisper_model = val["whisper_model"].as_str().unwrap_or("default");
-                        let tts_enabled = val["tts_enabled"].as_bool().unwrap_or(false);
-                        let tts_speaking = val["tts_speaking"].as_bool().unwrap_or(false);
-                        let default_voice = val["default_voice"].as_str().unwrap_or("Alba");
-
-                        let mode_str = if is_btw {
-                            "Agent Mode (/btw enabled)"
-                        } else if is_dictate {
-                            "Desktop Dictation"
-                        } else {
-                            "Standard Targeted"
-                        };
-
-                        println!("Voicy Status:");
-                        println!("  State:         {}", state);
-                        println!("  Target:        {}", target);
-                        println!("  Active Mode:   {}", mode_str);
-                        println!("  Whisper Model: {}", whisper_model);
-                        println!(
-                            "  TTS Engine:    {} (speaking: {}, default voice: {})",
-                            if tts_enabled { "active" } else { "disabled" },
-                            tts_speaking,
-                            default_voice
-                        );
+                        client::local::status::print_status(&val);
                     } else {
                         println!("{}", r);
                     }
@@ -545,4 +528,3 @@ fn watch_daemon_status(socket_path: &std::path::Path) -> Result<(), Box<dyn std:
         std::thread::sleep(Duration::from_millis(100));
     }
 }
-

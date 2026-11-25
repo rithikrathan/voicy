@@ -1,3 +1,5 @@
+// INFO:  will be changed based on the changes made to the client
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
@@ -19,16 +21,16 @@ pub enum ClientInMessage {
         is_btw: bool,
     },
     #[serde(rename = "KEY_PRESS")]
-    KeyPress {
-        key: String,
-    },
+    KeyPress { key: String },
     #[serde(rename = "CLIENT_STATE")]
-    ClientState {
-        state: String,
-    },
+    ClientState { state: String },
     #[serde(rename = "SET_TTS_ROUTING")]
-    SetTtsRouting {
-        route_to_phone: bool,
+    SetTtsRouting { route_to_phone: bool },
+    #[serde(rename = "ACTION")]
+    Action {
+        action: String,
+        #[serde(default)]
+        payload: Option<serde_json::Value>,
     },
 }
 
@@ -42,16 +44,16 @@ pub enum DaemonOutMessage {
         is_btw: bool,
     },
     #[serde(rename = "CLIENT_STATUS")]
-    ClientStatus {
-        enabled: bool,
-    },
+    ClientStatus { enabled: bool },
     #[serde(rename = "STATE_UPDATE")]
-    StateUpdate {
-        state: String,
-    },
+    StateUpdate { state: String },
     #[serde(rename = "TTS_PROMPT")]
-    TtsPrompt {
-        text: String,
+    TtsPrompt { text: String },
+    #[serde(rename = "ACTION_RESULT")]
+    ActionResult {
+        action: String,
+        success: bool,
+        message: String,
     },
 }
 
@@ -64,6 +66,7 @@ pub struct SharedDaemonState {
     pub active_target: Arc<Mutex<Option<String>>>,
     pub is_typing: Arc<AtomicBool>,
     pub log_file: Option<PathBuf>,
+    pub socket_path: PathBuf,
 }
 
 pub struct WsServer {
@@ -104,7 +107,8 @@ impl WsServer {
                                 state.client_connected.store(true, Ordering::SeqCst);
 
                                 // Send initial status
-                                let initial_target = state.active_target.lock().ok().and_then(|t| t.clone());
+                                let initial_target =
+                                    state.active_target.lock().ok().and_then(|t| t.clone());
                                 let status_msg = DaemonOutMessage::StatusUpdate {
                                     target: initial_target,
                                     is_btw: false,
@@ -127,56 +131,60 @@ impl WsServer {
                                 let state_clone = Arc::clone(&state);
                                 let clients_for_worker = Arc::clone(&clients_map);
 
-                                thread::spawn(move || {
-                                    loop {
-                                        let msg_opt = {
-                                            let mut map = match clients_for_worker.lock() {
-                                                Ok(m) => m,
-                                                Err(_) => break,
-                                            };
-                                            if let Some(ws_ref) = map.get_mut(&id) {
-                                                match ws_ref.read() {
-                                                    Ok(m) => Some(Ok(m)),
-                                                    Err(tungstenite::Error::Io(ref e))
-                                                        if e.kind() == std::io::ErrorKind::WouldBlock
-                                                            || e.kind() == std::io::ErrorKind::TimedOut =>
-                                                    {
-                                                        None
-                                                    }
-                                                    Err(e) => Some(Err(e)),
-                                                }
-                                            } else {
-                                                break;
-                                            }
+                                thread::spawn(move || loop {
+                                    let msg_opt = {
+                                        let mut map = match clients_for_worker.lock() {
+                                            Ok(m) => m,
+                                            Err(_) => break,
                                         };
+                                        if let Some(ws_ref) = map.get_mut(&id) {
+                                            match ws_ref.read() {
+                                                Ok(m) => Some(Ok(m)),
+                                                Err(tungstenite::Error::Io(ref e))
+                                                    if e.kind()
+                                                        == std::io::ErrorKind::WouldBlock
+                                                        || e.kind()
+                                                            == std::io::ErrorKind::TimedOut =>
+                                                {
+                                                    None
+                                                }
+                                                Err(e) => Some(Err(e)),
+                                            }
+                                        } else {
+                                            break;
+                                        }
+                                    };
 
-                                        match msg_opt {
-                                            Some(Ok(Message::Text(txt))) => {
-                                                handle_client_message(&txt, &state_clone);
-                                            }
-                                            Some(Ok(Message::Close(_))) | Some(Err(_)) => {
-                                                println!("[voicy] [ws] Client #{} disconnected", id);
-                                                if let Ok(mut map) = clients_for_worker.lock() {
-                                                    map.remove(&id);
-                                                    if map.is_empty() {
-                                                        state_clone.client_connected.store(false, Ordering::SeqCst);
-                                                        if let Ok(mut st) = state_clone.client_active_state.lock() {
-                                                            *st = "idle".to_string();
-                                                        }
-                                                    }
-                                                }
-                                                break;
-                                            }
-                                            Some(Ok(Message::Ping(p))) => {
-                                                if let Ok(mut map) = clients_for_worker.lock() {
-                                                    if let Some(ws_ref) = map.get_mut(&id) {
-                                                        let _ = ws_ref.send(Message::Pong(p));
+                                    match msg_opt {
+                                        Some(Ok(Message::Text(txt))) => {
+                                            handle_client_message(&txt, &state_clone);
+                                        }
+                                        Some(Ok(Message::Close(_))) | Some(Err(_)) => {
+                                            println!("[voicy] [ws] Client #{} disconnected", id);
+                                            if let Ok(mut map) = clients_for_worker.lock() {
+                                                map.remove(&id);
+                                                if map.is_empty() {
+                                                    state_clone
+                                                        .client_connected
+                                                        .store(false, Ordering::SeqCst);
+                                                    if let Ok(mut st) =
+                                                        state_clone.client_active_state.lock()
+                                                    {
+                                                        *st = "idle".to_string();
                                                     }
                                                 }
                                             }
-                                            _ => {
-                                                thread::sleep(Duration::from_millis(50));
+                                            break;
+                                        }
+                                        Some(Ok(Message::Ping(p))) => {
+                                            if let Ok(mut map) = clients_for_worker.lock() {
+                                                if let Some(ws_ref) = map.get_mut(&id) {
+                                                    let _ = ws_ref.send(Message::Pong(p));
+                                                }
                                             }
+                                        }
+                                        _ => {
+                                            thread::sleep(Duration::from_millis(50));
                                         }
                                     }
                                 });
@@ -209,7 +217,11 @@ fn handle_client_message(json_str: &str, state: &SharedDaemonState) {
     if let Ok(msg) = serde_json::from_str::<ClientInMessage>(json_str) {
         match msg {
             ClientInMessage::DeliverText { text, is_btw } => {
-                println!("[voicy] [ws] Received text delivery from client (len: {}, btw: {})", text.len(), is_btw);
+                println!(
+                    "[voicy] [ws] Received text delivery from client (len: {}, btw: {})",
+                    text.len(),
+                    is_btw
+                );
                 let _lock = state.input_lock.lock();
 
                 if let Ok(mut st) = state.client_active_state.lock() {
@@ -258,8 +270,79 @@ fn handle_client_message(json_str: &str, state: &SharedDaemonState) {
                 }
             }
             ClientInMessage::SetTtsRouting { route_to_phone } => {
-                println!("[voicy] [ws] Setting route_tts_to_phone: {}", route_to_phone);
-                state.route_tts_to_phone.store(route_to_phone, Ordering::SeqCst);
+                println!(
+                    "[voicy] [ws] Setting route_tts_to_phone: {}",
+                    route_to_phone
+                );
+                state
+                    .route_tts_to_phone
+                    .store(route_to_phone, Ordering::SeqCst);
+            }
+            ClientInMessage::Action { action, payload } => {
+                println!("[voicy] [ws] Executing action: {}", action);
+                let (success, resp_msg) = dispatch_action(&action, payload.as_ref(), state);
+                println!(
+                    "[voicy] [ws] Action '{}' result: {} ({})",
+                    action,
+                    if success { "success" } else { "failed" },
+                    resp_msg
+                );
+            }
+        }
+    }
+}
+
+/// Modular dispatcher for daemon actions triggered by remote WebSocket clients
+fn dispatch_action(
+    action: &str,
+    payload: Option<&serde_json::Value>,
+    state: &SharedDaemonState,
+) -> (bool, String) {
+    let normalized = action.trim().to_lowercase();
+    match normalized.as_str() {
+        "stop_tts" | "stop-tts" | "tts_stop" => {
+            match crate::client::local::ipc::send_command(&state.socket_path, "STOP_TTS") {
+                Ok(resp) => (true, resp.trim().to_string()),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "queue_free" | "queue-free" | "tts_clear" | "clear_tts" => {
+            match crate::client::local::ipc::send_command(&state.socket_path, "TTS_CLEAR_AND_STOP")
+            {
+                Ok(resp) => (true, resp.trim().to_string()),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "speak" | "tts" => {
+            let cmd = if let Some(val) = payload {
+                format!("SPEAK:{}", val)
+            } else {
+                return (false, "Missing payload for speak action".to_string());
+            };
+            match crate::client::local::ipc::send_command(&state.socket_path, &cmd) {
+                Ok(resp) => (true, resp.trim().to_string()),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        "cancel" => match crate::client::local::ipc::send_command(&state.socket_path, "CANCEL") {
+            Ok(resp) => (true, resp.trim().to_string()),
+            Err(e) => (false, e.to_string()),
+        },
+        "toggle" => match crate::client::local::ipc::send_command(&state.socket_path, "TOGGLE") {
+            Ok(resp) => (true, resp.trim().to_string()),
+            Err(e) => (false, e.to_string()),
+        },
+        "status" => {
+            match crate::client::local::ipc::send_command(&state.socket_path, "STATUS_FULL") {
+                Ok(resp) => (true, resp.trim().to_string()),
+                Err(e) => (false, e.to_string()),
+            }
+        }
+        custom => {
+            // Forward any other custom or raw daemon commands
+            match crate::client::local::ipc::send_command(&state.socket_path, custom) {
+                Ok(resp) => (true, resp.trim().to_string()),
+                Err(e) => (false, format!("Unknown action '{}': {}", custom, e)),
             }
         }
     }

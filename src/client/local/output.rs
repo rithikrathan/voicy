@@ -1,10 +1,13 @@
+// WARN: risky!! and insecure:
+// Prone to Prompt Injection and command Injection
+
 use crate::tmux;
+use lazy_static::lazy_static;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use lazy_static::lazy_static;
 
 lazy_static! {
     static ref LAST_DELIVERED: Mutex<Option<String>> = Mutex::new(None);
@@ -54,7 +57,10 @@ pub fn copy_to_clipboard(text: &str) {
     // 1. Try wl-copy (Wayland default)
     let mut wl_cmd = Command::new("wl-copy");
     apply_display_env(&mut wl_cmd);
-    wl_cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    wl_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
     if let Ok(mut child) = wl_cmd.spawn() {
         if let Some(mut stdin) = child.stdin.take() {
@@ -70,7 +76,8 @@ pub fn copy_to_clipboard(text: &str) {
     // 2. Fallback to xclip (X11 / universal clipboard)
     let mut xclip_cmd = Command::new("xclip");
     apply_display_env(&mut xclip_cmd);
-    xclip_cmd.args(["-selection", "clipboard"])
+    xclip_cmd
+        .args(["-selection", "clipboard"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -84,12 +91,12 @@ pub fn copy_to_clipboard(text: &str) {
 }
 
 pub fn press_enter_key(is_dictate: bool, target: Option<&str>) {
+    // if in Standard targeted mode
     if !is_dictate {
         if let Some(t) = target {
             if t != "none" && !t.is_empty() {
-                if tmux::push_text(t, "", true).is_ok() {
-                    return;
-                }
+                return;
+                if tmux::push_text(t, "", true).is_ok() {}
             }
         }
     }
@@ -98,6 +105,7 @@ pub fn press_enter_key(is_dictate: bool, target: Option<&str>) {
     type_text("", true);
 }
 
+// normal typing
 pub fn type_text(text: &str, press_enter: bool) {
     // 1. Try wtype (Wayland wlroots compositor default: Hyprland, Sway, River)
     let mut wtype_cmd = Command::new("wtype");
@@ -146,6 +154,7 @@ pub fn type_text(text: &str, press_enter: bool) {
     }
 }
 
+// =-=-=-=-=-=-=-= [ DATASET COLLECTION ] =-=-=-=-=-=-=-=
 pub fn save_audio_sample_with_metadata(
     samples: &[f32],
     sample_rate: u32,
@@ -211,7 +220,7 @@ pub fn save_audio_sample_with_metadata(
     // 'fmt ' subchunk
     wav_file.write_all(b"fmt ")?;
     wav_file.write_all(&16u32.to_le_bytes())?; // Subchunk1Size for PCM
-    wav_file.write_all(&1u16.to_le_bytes())?;  // AudioFormat 1 = PCM
+    wav_file.write_all(&1u16.to_le_bytes())?; // AudioFormat 1 = PCM
     wav_file.write_all(&channels.to_le_bytes())?;
     wav_file.write_all(&sample_rate.to_le_bytes())?;
     wav_file.write_all(&byte_rate.to_le_bytes())?;
@@ -286,7 +295,10 @@ pub fn deliver_text_with_mode(
     if is_dictate {
         println!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
         let delivered_text = if is_btw {
-            format!("/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)", text)
+            format!(
+                "/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)",
+                text
+            )
         } else {
             text.to_string()
         };
@@ -302,17 +314,24 @@ pub fn deliver_text_with_mode(
             let processed_text = if is_btw {
                 let trimmed = text.trim();
                 let inner = if trimmed.to_ascii_lowercase().starts_with("by the way") {
-                    trimmed["by the way".len()..].trim_start_matches([',', ':', ' ']).trim()
+                    trimmed["by the way".len()..]
+                        .trim_start_matches([',', ':', ' '])
+                        .trim()
                 } else if trimmed.to_ascii_lowercase().starts_with("btw") {
-                    trimmed["btw".len()..].trim_start_matches([',', ':', ' ']).trim()
+                    trimmed["btw".len()..]
+                        .trim_start_matches([',', ':', ' '])
+                        .trim()
                 } else {
                     trimmed
                 };
-                format!("/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)", inner)
+                format!(
+                    "/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)",
+                    inner
+                )
             } else {
                 raw_processed
             };
-            
+
             // Check for resend command
             let text_to_send = if processed_text.trim() == "__VOICY_RESEND__" {
                 if let Some(prev) = get_last_delivered() {
@@ -344,7 +363,10 @@ pub fn deliver_text_with_mode(
     // Target is None or Tmux failed -> Clean Fallback to Desktop Dictation
     println!("[voicy] [output] No active target set; falling back to desktop dictation...");
     let delivered_text = if is_btw {
-        format!("/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)", text)
+        format!(
+            "/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)",
+            text
+        )
     } else {
         text.to_string()
     };

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use crate::sink::{pause_media, resume_media};
+use crate::client::local::sink::{pause_media, resume_media};
 
 struct SynthesisJob {
     id: u64,
@@ -307,6 +307,13 @@ impl TtsManager {
         }
     }
 
+    pub fn get_current_voice(&self) -> String {
+        self.default_voice
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_else(|_| "Alba".to_string())
+    }
+
     pub fn enqueue_speech(&self, text: String, voice: Option<String>, volume: Option<f32>) -> u64 {
         let id = self.job_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.synth_tx.send(SynthesisJob {
@@ -357,6 +364,10 @@ impl super::TtsEngine for TtsManager {
 
     fn set_default_voice(&self, voice: &str) {
         TtsManager::set_default_voice(self, voice);
+    }
+
+    fn get_current_voice(&self) -> String {
+        TtsManager::get_current_voice(self)
     }
 
     fn enqueue_speech(&self, text: String, voice: Option<String>, volume: Option<f32>) -> u64 {

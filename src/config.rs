@@ -487,16 +487,16 @@ pub fn get_socket_path() -> PathBuf {
     }
 }
 
-pub fn get_target_file_path() -> PathBuf {
-    get_config_dir().join(DEFAULT_TARGET_FILENAME)
-}
-
 pub fn get_runtime_target_file_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
         PathBuf::from(runtime_dir).join(DEFAULT_TARGET_FILENAME)
     } else {
         PathBuf::from("/tmp").join(DEFAULT_TARGET_FILENAME)
     }
+}
+
+pub fn get_target_file_path() -> PathBuf {
+    get_runtime_target_file_path()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -508,14 +508,6 @@ pub struct TargetState {
 
 impl TargetState {
     pub fn load() -> Self {
-        let config_path = get_target_file_path();
-        if config_path.exists() {
-            if let Ok(content) = fs::read_to_string(&config_path) {
-                if let Ok(state) = serde_json::from_str::<TargetState>(&content) {
-                    return state;
-                }
-            }
-        }
         let runtime_path = get_runtime_target_file_path();
         if runtime_path.exists() {
             if let Ok(content) = fs::read_to_string(&runtime_path) {
@@ -529,12 +521,10 @@ impl TargetState {
 
     pub fn save(&self) {
         if let Ok(json_str) = serde_json::to_string_pretty(self) {
-            let config_path = get_target_file_path();
-            if let Some(parent) = config_path.parent() {
+            let runtime_path = get_runtime_target_file_path();
+            if let Some(parent) = runtime_path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = fs::write(&config_path, &json_str);
-            let runtime_path = get_runtime_target_file_path();
             let _ = fs::write(&runtime_path, &json_str);
         }
     }

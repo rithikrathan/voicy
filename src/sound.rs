@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: sound.rs
+// Version: 1.0.0 (insecure)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License:
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: plays notification sound effect for stt and tts interaction
+// -----------------------------------------------------------------------------
+
 use lazy_static::lazy_static;
 use rodio::{Decoder, OutputStream, Sink};
 use std::io::Cursor;
@@ -165,7 +177,10 @@ mod tests {
     #[test]
     fn test_load_sound_bytes() {
         let bytes = load_sound_bytes("delivered.mp3");
-        assert!(bytes.is_some(), "delivered.mp3 bytes should load successfully");
+        assert!(
+            bytes.is_some(),
+            "delivered.mp3 bytes should load successfully"
+        );
         let _ = PLAYER.as_ref();
     }
 }
