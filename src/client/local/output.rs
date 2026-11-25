@@ -1,7 +1,8 @@
 // WARN: risky!! and insecure:
 // Prone to Prompt Injection and command Injection
 
-use crate::tmux;
+use super::tmux;
+use crate::stt::post_processor;
 use lazy_static::lazy_static;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -310,7 +311,7 @@ pub fn deliver_text_with_mode(
     if let Some(t) = target {
         if t != "none" && !t.is_empty() {
             println!("[voicy] [output] Delivering to tmux target '{}'...", t);
-            let raw_processed = crate::post_processor::post_process(text);
+            let raw_processed = post_processor::post_process(text);
             let processed_text = if is_btw {
                 let trimmed = text.trim();
                 let inner = if trimmed.to_ascii_lowercase().starts_with("by the way") {

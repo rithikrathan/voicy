@@ -92,7 +92,7 @@ impl WhisperEngine {
     }
 }
 
-impl super::SttEngine for WhisperEngine {
+impl crate::stt::SttEngine for WhisperEngine {
     fn transcribe(&mut self, samples: &[f32]) -> Result<String, Box<dyn std::error::Error>> {
         WhisperEngine::transcribe(self, samples)
     }

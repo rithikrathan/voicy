@@ -1,7 +1,7 @@
 pub mod audio;
 pub mod audio_preprocessor;
+pub mod engine;
 pub mod post_processor;
-pub mod whisper;
 
 use crate::config::ModelProfile;
 
@@ -16,7 +16,7 @@ pub fn create_engine(
 ) -> Result<Box<dyn SttEngine>, Box<dyn std::error::Error>> {
     match profile.engine.to_lowercase().as_str() {
         "whisper" => {
-            let engine = whisper::WhisperEngine::from_profile(profile)?;
+            let engine = engine::whisper::WhisperEngine::from_profile(profile)?;
             Ok(Box::new(engine))
         }
         unknown => Err(format!(

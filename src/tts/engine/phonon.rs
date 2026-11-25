@@ -353,7 +353,7 @@ impl TtsManager {
     }
 }
 
-impl super::TtsEngine for TtsManager {
+impl crate::tts::TtsEngine for TtsManager {
     fn pause_playback(&self) {
         TtsManager::pause_playback(self);
     }

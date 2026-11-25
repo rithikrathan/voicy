@@ -17,7 +17,7 @@ tmux send-keys -t "$SESSION:lazygit" "lazygit" C-m
 
 # agent window
 tmux new-window -t "$SESSION" -n "agent" -c "$TARGET_DIR"
-tmux send-keys -t "$SESSION:agent" " voicy target here && sleep 2 && agy --dangerously-skip-permissions" C-m
+tmux send-keys -t "$SESSION:agent" " voicy target here && sleep 2 && agy --dangerously-skip-permissions --conversation 768708f5-e8f9-4cfd-9763-920024f73248" C-m
 
 tmux select-window -t "$SESSION:editor"
 tmux attach-session -t "$SESSION"

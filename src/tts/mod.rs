@@ -1,4 +1,4 @@
-pub mod tts;
+pub mod engine;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub fn create_engine(
 ) -> Result<Arc<dyn TtsEngine>, Box<dyn std::error::Error>> {
     match engine_name.to_lowercase().as_str() {
         "phonon" => {
-            let mgr = tts::TtsManager::new(model_dir)?;
+            let mgr = engine::phonon::TtsManager::new(model_dir)?;
             Ok(Arc::new(mgr))
         }
         unknown => Err(format!(

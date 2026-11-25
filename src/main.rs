@@ -18,16 +18,10 @@ pub mod stt;
 pub mod tts;
 pub mod usage;
 
-use client::local::{broadcaster, ipc, output, sink, tmux};
-use client::remote::ws_server;
-use stt::{audio, audio_preprocessor, post_processor, whisper};
-
+use client::local::{ipc, tmux};
 use clap::{Parser, Subcommand};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Parser)]

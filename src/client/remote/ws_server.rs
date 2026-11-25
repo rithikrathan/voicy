@@ -232,7 +232,7 @@ fn handle_client_message(json_str: &str, state: &SharedDaemonState) {
                 let target_opt = state.active_target.lock().ok().and_then(|t| t.clone());
                 let target_str = target_opt.as_deref();
 
-                crate::output::deliver_text_with_mode(
+                crate::client::local::output::deliver_text_with_mode(
                     &text,
                     false, // targeted delivery
                     is_btw,
@@ -241,7 +241,7 @@ fn handle_client_message(json_str: &str, state: &SharedDaemonState) {
                     false,
                 );
 
-                crate::output::press_enter_key(false, target_str);
+                crate::client::local::output::press_enter_key(false, target_str);
                 crate::sound::play_delivered_sound();
 
                 state.is_typing.store(false, Ordering::SeqCst);
