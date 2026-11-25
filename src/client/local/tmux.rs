@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+// #![allow(dead_code)]
 
 use std::process::Command;
 
@@ -23,7 +23,7 @@ pub fn get_env_tmux_pane() -> Option<String> {
 }
 
 /// Detects the active pane across attached clients
-pub fn get_active_client_pane() -> Option<String> {
+pub fn get_active_pane() -> Option<String> {
     // Queries all panes across sessions formatted with client activity and pane ID
     let output = Command::new("tmux")
         .args([
@@ -66,7 +66,7 @@ pub fn get_active_client_pane() -> Option<String> {
 }
 
 /// Resolves a target expression (like "session:window", "window.pane", or "%pane_id") into its unique %pane_id
-pub fn resolve_target_to_pane_id(target: &str) -> Option<String> {
+pub fn resolve_pane_id(target: &str) -> Option<String> {
     let output = Command::new("tmux")
         .args(["display-message", "-t", target, "-p", "#{pane_id}"])
         .output()
@@ -95,7 +95,8 @@ pub fn is_pane_alive(target: &str) -> bool {
 }
 
 /// Injects literal text and optionally Enter into the target tmux pane
-pub fn send_keys_to_pane(target: &str, text: &str, press_enter: bool) -> Result<(), String> {
+/// WARN: risky!! and insure
+pub fn push_text(target: &str, text: &str, press_enter: bool) -> Result<(), String> {
     if !text.is_empty() {
         // 1. Send literal characters without tmux key name lookup (-l)
         let status = Command::new("tmux")
@@ -104,7 +105,10 @@ pub fn send_keys_to_pane(target: &str, text: &str, press_enter: bool) -> Result<
             .map_err(|e| format!("Failed to invoke tmux send-keys: {}", e))?;
 
         if !status.success() {
-            return Err(format!("tmux send-keys returned exit code {:?}", status.code()));
+            return Err(format!(
+                "tmux send-keys returned exit code {:?}",
+                status.code()
+            ));
         }
     }
 
@@ -124,7 +128,7 @@ pub fn send_keys_to_pane(target: &str, text: &str, press_enter: bool) -> Result<
 }
 
 /// Sends a special key name (e.g. Enter, Backspace, Arrow keys, C-c) to the tmux pane
-pub fn send_raw_keys(target: &str, key: &str) -> Result<(), String> {
+pub fn send_key(target: &str, key: &str) -> Result<(), String> {
     let tmux_key = match key {
         "Enter" => "Enter",
         "Backspace" => "BSpace",
@@ -146,7 +150,10 @@ pub fn send_raw_keys(target: &str, key: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to send key '{}': {}", key, e))?;
 
     if !status.success() {
-        return Err(format!("tmux send-keys key failed with exit code {:?}", status.code()));
+        return Err(format!(
+            "tmux send-keys key failed with exit code {:?}",
+            status.code()
+        ));
     }
     Ok(())
 }

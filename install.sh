@@ -150,10 +150,11 @@ if [ -f "agent_rules.md" ]; then
     cp -a agent_rules.md "$CONFIG_DIR/agent_rules.md"
 fi
 
-# 8. Install audio assets
-echo "Installing UI audio assets to $SHARE_DIR..."
+# 8. Install assets
+echo "Installing assets to $SHARE_DIR..."
 mkdir -p "$SHARE_DIR/ui"
 cp -a src/assets/ui/* "$SHARE_DIR/ui/" 2>/dev/null || true
+cp -a src/assets/voices.json "$SHARE_DIR/" 2>/dev/null || true
 
 # 9. Copy shared libraries
 echo "Setting up runtime shared libraries..."
@@ -165,7 +166,6 @@ fi
 # 10. Install binary and patch rpath
 echo "Installing binary to $BIN_DIR/voicy..."
 systemctl --user stop voicyd.service 2>/dev/null || true
-fuser -k "$BIN_DIR/voicy" 2>/dev/null || true
 install -m 755 target/release/voicy "$BIN_DIR/voicy"
 
 if command -v patchelf >/dev/null 2>&1; then

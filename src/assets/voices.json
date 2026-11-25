@@ -1,0 +1,358 @@
+[
+  {
+    "name": "Alba",
+    "description": "Warm, articulate female voice (Default Voice)"
+  },
+  {
+    "name": "Aldo",
+    "description": "Crisp, clean male voice"
+  },
+  {
+    "name": "Alfie",
+    "description": "Friendly British human male voice"
+  },
+  {
+    "name": "Alicia",
+    "description": "Clear, pleasant Spanish female voice"
+  },
+  {
+    "name": "Anton",
+    "description": "Deep, warm German-English male voice"
+  },
+  {
+    "name": "Arnaud",
+    "description": "Refined French-English male voice"
+  },
+  {
+    "name": "Augustin",
+    "description": "Classic, cultured French male voice"
+  },
+  {
+    "name": "Azucena",
+    "description": "Gentle, melodious Spanish female voice"
+  },
+  {
+    "name": "Baptiste",
+    "description": "Smooth, contemporary French male voice"
+  },
+  {
+    "name": "Borja",
+    "description": "Resonant Spanish male voice"
+  },
+  {
+    "name": "Bryony",
+    "description": "Graceful, clear British female voice"
+  },
+  {
+    "name": "Candela",
+    "description": "Energetic, bright Spanish female voice"
+  },
+  {
+    "name": "Celia",
+    "description": "Soft, expressive female voice"
+  },
+  {
+    "name": "Clarice",
+    "description": "Poised, sophisticated female voice"
+  },
+  {
+    "name": "Coralie",
+    "description": "Warm, charming French-English female voice"
+  },
+  {
+    "name": "Danae",
+    "description": "Gentle, lyrical female voice"
+  },
+  {
+    "name": "Davi",
+    "description": "Casual, friendly Portuguese male voice"
+  },
+  {
+    "name": "D\u00e9bora",
+    "description": "Polished, expressive Portuguese female voice"
+  },
+  {
+    "name": "Delia",
+    "description": "Calm, steady mature female voice"
+  },
+  {
+    "name": "Easton",
+    "description": "Confident, modern American male voice"
+  },
+  {
+    "name": "Edwin",
+    "description": "Deep, classic British human male voice"
+  },
+  {
+    "name": "Elodie-Rose",
+    "description": "Playful, bright British female voice"
+  },
+  {
+    "name": "Everly",
+    "description": "Sweet, youthful American female voice"
+  },
+  {
+    "name": "Fl\u00e1via",
+    "description": "Melodic Brazilian Portuguese female voice"
+  },
+  {
+    "name": "Freya",
+    "description": "Sophisticated British human female voice"
+  },
+  {
+    "name": "Guillermo",
+    "description": "Rich, commanding Spanish male voice"
+  },
+  {
+    "name": "Hadley",
+    "description": "Casual, upbeat American female voice"
+  },
+  {
+    "name": "Harper",
+    "description": "Clear, neutral modern American female voice"
+  },
+  {
+    "name": "H\u00e9l\u00e8ne",
+    "description": "Elegant, melodic French female voice"
+  },
+  {
+    "name": "Henrik",
+    "description": "Steady, grounded Nordic male voice"
+  },
+  {
+    "name": "Hugh",
+    "description": "Distinguished British human male voice"
+  },
+  {
+    "name": "Igor",
+    "description": "Grounded, deep Eastern European male voice"
+  },
+  {
+    "name": "Iker",
+    "description": "Warm, approachable Spanish male voice"
+  },
+  {
+    "name": "Imogen",
+    "description": "Bright, articulate British female voice"
+  },
+  {
+    "name": "Isadora",
+    "description": "Poetic, warm Portuguese female voice"
+  },
+  {
+    "name": "Izan",
+    "description": "Youthful, energetic Spanish male voice"
+  },
+  {
+    "name": "Jette",
+    "description": "Gentle, cheerful German-English female voice"
+  },
+  {
+    "name": "Jimena",
+    "description": "Warm, lively Spanish female voice"
+  },
+  {
+    "name": "Josefine",
+    "description": "Clear, soothing female voice"
+  },
+  {
+    "name": "Jule",
+    "description": "Brisk, bright German female voice"
+  },
+  {
+    "name": "Jules",
+    "description": "Articulate, stylish French male voice"
+  },
+  {
+    "name": "Juniper",
+    "description": "Airy, gentle American female voice"
+  },
+  {
+    "name": "Kau\u00e3",
+    "description": "Energetic Brazilian Portuguese male voice"
+  },
+  {
+    "name": "Lalo",
+    "description": "Expressive, animated Latin male voice"
+  },
+  {
+    "name": "Leon",
+    "description": "Calm, reassuring male voice"
+  },
+  {
+    "name": "Leonel",
+    "description": "Smooth, suave Spanish male voice"
+  },
+  {
+    "name": "Lilou",
+    "description": "Cute, playful French female voice"
+  },
+  {
+    "name": "Lotta",
+    "description": "Light, cheerful Scandinavian female voice"
+  },
+  {
+    "name": "Lottie",
+    "description": "Charming, friendly British female voice"
+  },
+  {
+    "name": "Luc\u00eda-Sol",
+    "description": "Radiant, expressive Spanish female voice"
+  },
+  {
+    "name": "Lucien",
+    "description": "Distinguished, smooth French male voice"
+  },
+  {
+    "name": "Ma\u00eblys",
+    "description": "Soft, delicate French female voice"
+  },
+  {
+    "name": "Maeve",
+    "description": "Rich, elegant British female voice"
+  },
+  {
+    "name": "Manuela-Lu",
+    "description": "Warm, vivacious Portuguese female voice"
+  },
+  {
+    "name": "Marcelo",
+    "description": "Steady, professional Portuguese male voice"
+  },
+  {
+    "name": "Marcos",
+    "description": "Strong, articulate Spanish male voice"
+  },
+  {
+    "name": "Marius",
+    "description": "Thoughtful, deep European male voice"
+  },
+  {
+    "name": "Mats",
+    "description": "Crisp, friendly Scandinavian male voice"
+  },
+  {
+    "name": "Micah",
+    "description": "Warm, youthful American male voice"
+  },
+  {
+    "name": "Mika",
+    "description": "Neutral, clean and balanced voice"
+  },
+  {
+    "name": "Miles",
+    "description": "Relaxed, conversational American male voice"
+  },
+  {
+    "name": "Mirko",
+    "description": "Direct, resonant European male voice"
+  },
+  {
+    "name": "Nele",
+    "description": "Soft, thoughtful German female voice"
+  },
+  {
+    "name": "Nerea",
+    "description": "Lively, clear Spanish female voice"
+  },
+  {
+    "name": "Nico",
+    "description": "Young, friendly conversational male voice"
+  },
+  {
+    "name": "Ninon",
+    "description": "Intimate, warm French female voice"
+  },
+  {
+    "name": "Noa",
+    "description": "Calm, smooth female voice (closest to Nova)"
+  },
+  {
+    "name": "No\u00e9mie",
+    "description": "Gentle, polished French female voice"
+  },
+  {
+    "name": "Nuno",
+    "description": "Articulate Portuguese male voice"
+  },
+  {
+    "name": "Orianne",
+    "description": "Graceful, melodious French female voice"
+  },
+  {
+    "name": "Ot\u00e1vio",
+    "description": "Friendly, warm Brazilian Portuguese male voice"
+  },
+  {
+    "name": "Pippa",
+    "description": "Cheerful, enthusiastic British female voice"
+  },
+  {
+    "name": "Preston",
+    "description": "Refined, articulate American male voice"
+  },
+  {
+    "name": "Rafaela",
+    "description": "Sweet, expressive Brazilian female voice"
+  },
+  {
+    "name": "Rebeca",
+    "description": "Smooth, professional Spanish female voice"
+  },
+  {
+    "name": "Regina",
+    "description": "Regal, commanding mature female voice"
+  },
+  {
+    "name": "Russell",
+    "description": "Dependable, mature American male voice"
+  },
+  {
+    "name": "Sol\u00e8ne",
+    "description": "Calm, sophisticated French female voice"
+  },
+  {
+    "name": "Spencer",
+    "description": "Refined British human male voice"
+  },
+  {
+    "name": "Svea",
+    "description": "Clear, melodious Nordic female voice"
+  },
+  {
+    "name": "Teddy",
+    "description": "Expressive British human male voice"
+  },
+  {
+    "name": "Tiphaine",
+    "description": "Gentle, breezy French female voice"
+  },
+  {
+    "name": "Toby",
+    "description": "Youthful, engaging British human male voice"
+  },
+  {
+    "name": "Trevor",
+    "description": "Friendly, approachable American male voice"
+  },
+  {
+    "name": "Ulises",
+    "description": "Passionate, vibrant Spanish male voice"
+  },
+  {
+    "name": "Vitor",
+    "description": "Warm, engaging Portuguese male voice"
+  },
+  {
+    "name": "Ximena",
+    "description": "Bright, lyrical Spanish female voice"
+  },
+  {
+    "name": "Yael",
+    "description": "Gentle, introspective female voice"
+  },
+  {
+    "name": "Zoey",
+    "description": "Bright, bubbly American female voice"
+  }
+]

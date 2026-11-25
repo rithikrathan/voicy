@@ -245,7 +245,7 @@ fn handle_client_message(json_str: &str, state: &SharedDaemonState) {
 
                 if let Some(t) = target_str {
                     if t != "none" && !t.is_empty() {
-                        let _ = crate::tmux::send_raw_keys(t, &key);
+                        let _ = crate::client::local::tmux::send_key(t, &key);
                         return;
                     }
                 }

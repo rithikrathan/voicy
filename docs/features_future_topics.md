@@ -26,3 +26,7 @@ Implemented in v1.2 using an arithmetic RMS silence-valley chunker in `src/audio
 ### C. Streaming Transducer Engine (Zipformer / Next-gen ASR)
 - **Status**: Research
 - **Description**: Support an optional true online streaming transducer backend for token-by-token character typing with sub-100ms latency alongside the Whisper offline engine.
+
+### D. Structured Logging System (Replace println! with log / env_logger)
+- **Status**: Todo
+- **Description**: Replace ad-hoc `println!` and `eprintln!` calls across the daemon, worker threads, and client modules with structured logging (`log` + `env_logger`). Support runtime log level filtering via `RUST_LOG` environment variable and config file (e.g., `error`, `warn`, `info`, `debug`, `trace`). Ensure CLI subcommand outputs (such as status JSON or plain outputs) remain clean while daemon logs are categorized with proper timestamps and levels.

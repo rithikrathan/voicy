@@ -346,6 +346,36 @@ impl TtsManager {
     }
 }
 
+impl super::TtsEngine for TtsManager {
+    fn pause_playback(&self) {
+        TtsManager::pause_playback(self);
+    }
+
+    fn resume_playback(&self) {
+        TtsManager::resume_playback(self);
+    }
+
+    fn set_default_voice(&self, voice: &str) {
+        TtsManager::set_default_voice(self, voice);
+    }
+
+    fn enqueue_speech(&self, text: String, voice: Option<String>, volume: Option<f32>) -> u64 {
+        TtsManager::enqueue_speech(self, text, voice, volume)
+    }
+
+    fn stop_current(&self) {
+        TtsManager::stop_current(self);
+    }
+
+    fn clear_and_stop(&self) {
+        TtsManager::clear_and_stop(self);
+    }
+
+    fn is_speaking(&self) -> bool {
+        TtsManager::is_speaking(self)
+    }
+}
+
 pub fn strip_markdown(text: &str) -> String {
     let mut out = String::new();
     let mut in_code_block = false;

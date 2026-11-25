@@ -18,9 +18,13 @@ pub fn get_default_model_dir(model_name: &str) -> PathBuf {
 
     // 2. Standard XDG data directory (~/.local/share/voicy/models/<name>)
     if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
-        PathBuf::from(data_home).join("voicy/models").join(model_name)
+        PathBuf::from(data_home)
+            .join("voicy/models")
+            .join(model_name)
     } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".local/share/voicy/models").join(model_name)
+        PathBuf::from(home)
+            .join(".local/share/voicy/models")
+            .join(model_name)
     } else {
         PathBuf::from("models").join(model_name)
     }
@@ -37,6 +41,8 @@ pub fn get_default_log_file() -> Option<PathBuf> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelProfile {
+    #[serde(default = "default_stt_engine")]
+    pub engine: String,
     pub path: PathBuf,
     pub encoder: Option<String>,
     pub decoder: Option<String>,
@@ -45,6 +51,10 @@ pub struct ModelProfile {
     pub language: String,
     #[serde(default = "default_num_threads")]
     pub num_threads: usize,
+}
+
+fn default_stt_engine() -> String {
+    "whisper".to_string()
 }
 
 fn default_language() -> String {
@@ -249,12 +259,18 @@ impl Default for SoundSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TtsSettings {
+    #[serde(default = "default_tts_engine")]
+    pub engine: String,
     #[serde(default = "default_tts_enabled")]
     pub enabled: bool,
     #[serde(default = "default_tts_model_dir")]
     pub model_dir: PathBuf,
     #[serde(default = "default_tts_voice")]
     pub default_voice: String,
+}
+
+fn default_tts_engine() -> String {
+    "phonon".to_string()
 }
 
 fn default_tts_enabled() -> bool {
@@ -286,6 +302,7 @@ fn default_tts_voice() -> String {
 impl Default for TtsSettings {
     fn default() -> Self {
         Self {
+            engine: default_tts_engine(),
             enabled: default_tts_enabled(),
             model_dir: default_tts_model_dir(),
             default_voice: default_tts_voice(),
@@ -321,6 +338,7 @@ impl Default for VoicyConfig {
         models.insert(
             "distil-small.en".to_string(),
             ModelProfile {
+                engine: default_stt_engine(),
                 path: get_default_model_dir("sherpa-onnx-whisper-distil-small.en"),
                 encoder: None,
                 decoder: None,
@@ -332,6 +350,7 @@ impl Default for VoicyConfig {
         models.insert(
             "small.en".to_string(),
             ModelProfile {
+                engine: default_stt_engine(),
                 path: get_default_model_dir("sherpa-onnx-whisper-small.en"),
                 encoder: Some("small.en-encoder.int8.onnx".to_string()),
                 decoder: Some("small.en-decoder.int8.onnx".to_string()),
@@ -369,7 +388,10 @@ impl VoicyConfig {
             match fs::read_to_string(&config_path) {
                 Ok(content) => match toml::from_str::<VoicyConfig>(&content) {
                     Ok(cfg) => {
-                        println!("[voicy] Loaded configuration from {}", config_path.display());
+                        println!(
+                            "[voicy] Loaded configuration from {}",
+                            config_path.display()
+                        );
                         return cfg;
                     }
                     Err(e) => {
@@ -395,7 +417,10 @@ impl VoicyConfig {
             }
             if let Ok(toml_str) = toml::to_string_pretty(&default_cfg) {
                 let _ = fs::write(&config_path, toml_str);
-                println!("[voicy] Created default configuration at {}", config_path.display());
+                println!(
+                    "[voicy] Created default configuration at {}",
+                    config_path.display()
+                );
             }
             return default_cfg;
         }
@@ -417,26 +442,38 @@ impl VoicyConfig {
 
         if let Some(profile) = self.models.get("small.en") {
             if profile.path.exists() {
-                eprintln!("[voicy] Falling back to 'small.en' at {}", profile.path.display());
+                eprintln!(
+                    "[voicy] Falling back to 'small.en' at {}",
+                    profile.path.display()
+                );
                 return ("small.en".to_string(), profile.clone());
             }
         }
 
         for (name, profile) in &self.models {
             if profile.path.exists() {
-                eprintln!("[voicy] Falling back to model '{}' at {}", name, profile.path.display());
+                eprintln!(
+                    "[voicy] Falling back to model '{}' at {}",
+                    name,
+                    profile.path.display()
+                );
                 return (name.clone(), profile.clone());
             }
         }
 
-        let fallback = self.models.get(&self.active_model).cloned().unwrap_or_else(|| ModelProfile {
-            path: get_default_model_dir("sherpa-onnx-whisper-distil-small.en"),
-            encoder: None,
-            decoder: None,
-            tokens: None,
-            language: "en".to_string(),
-            num_threads: 4,
-        });
+        let fallback = self
+            .models
+            .get(&self.active_model)
+            .cloned()
+            .unwrap_or_else(|| ModelProfile {
+                engine: default_stt_engine(),
+                path: get_default_model_dir("sherpa-onnx-whisper-distil-small.en"),
+                encoder: None,
+                decoder: None,
+                tokens: None,
+                language: "en".to_string(),
+                num_threads: 4,
+            });
 
         (self.active_model.clone(), fallback)
     }
@@ -558,7 +595,10 @@ pub fn get_config_dir() -> PathBuf {
 
 pub fn get_config_path() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
-        let voic_path = PathBuf::from(&home).join(".config").join("voic").join(DEFAULT_CONFIG_FILENAME);
+        let voic_path = PathBuf::from(&home)
+            .join(".config")
+            .join("voic")
+            .join(DEFAULT_CONFIG_FILENAME);
         if voic_path.exists() {
             return voic_path;
         }

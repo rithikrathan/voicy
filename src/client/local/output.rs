@@ -87,7 +87,7 @@ pub fn press_enter_key(is_dictate: bool, target: Option<&str>) {
     if !is_dictate {
         if let Some(t) = target {
             if t != "none" && !t.is_empty() {
-                if tmux::send_keys_to_pane(t, "", true).is_ok() {
+                if tmux::push_text(t, "", true).is_ok() {
                     return;
                 }
             }
@@ -327,7 +327,7 @@ pub fn deliver_text_with_mode(
                 processed_text
             };
 
-            match tmux::send_keys_to_pane(t, &text_to_send, press_enter) {
+            match tmux::push_text(t, &text_to_send, press_enter) {
                 Ok(_) => {
                     return;
                 }

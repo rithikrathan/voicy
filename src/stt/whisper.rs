@@ -71,6 +71,7 @@ impl WhisperEngine {
 
     pub fn new<P: AsRef<Path>>(model_dir: P) -> Result<Self, Box<dyn std::error::Error>> {
         let profile = ModelProfile {
+            engine: "whisper".to_string(),
             path: model_dir.as_ref().to_path_buf(),
             encoder: None,
             decoder: None,
@@ -88,6 +89,12 @@ impl WhisperEngine {
         // 16kHz audio samples
         let result = self.recognizer.transcribe(16000, samples);
         Ok(result.text.trim().to_string())
+    }
+}
+
+impl super::SttEngine for WhisperEngine {
+    fn transcribe(&mut self, samples: &[f32]) -> Result<String, Box<dyn std::error::Error>> {
+        WhisperEngine::transcribe(self, samples)
     }
 }
 
