@@ -2,6 +2,7 @@
 // Prone to Prompt Injection and command Injection
 
 use super::tmux;
+use crate::prompts;
 use crate::stt::post_processor;
 use lazy_static::lazy_static;
 use std::fs::OpenOptions;
@@ -91,13 +92,18 @@ pub fn copy_to_clipboard(text: &str) {
     }
 }
 
+pub fn format_btw_instruction(raw_text: &str) -> String {
+    prompts::format_btw_instruction(raw_text)
+}
+
 pub fn press_enter_key(is_dictate: bool, target: Option<&str>) {
     // if in Standard targeted mode
     if !is_dictate {
         if let Some(t) = target {
             if t != "none" && !t.is_empty() {
-                return;
-                if tmux::push_text(t, "", true).is_ok() {}
+                if tmux::push_text(t, "", true).is_ok() {
+                    return;
+                }
             }
         }
     }
@@ -273,15 +279,17 @@ pub fn deliver_text(
     is_dictate: bool,
     target: Option<&str>,
     log_file: Option<&Path>,
+    is_first: bool,
     press_enter: bool,
 ) {
-    deliver_text_with_mode(text, is_dictate, false, target, log_file, press_enter);
+    deliver_text_with_mode(text, is_dictate, false, is_first, target, log_file, press_enter);
 }
 
 pub fn deliver_text_with_mode(
     text: &str,
     is_dictate: bool,
     is_btw: bool,
+    is_first: bool,
     target: Option<&str>,
     log_file: Option<&Path>,
     press_enter: bool,
@@ -296,10 +304,9 @@ pub fn deliver_text_with_mode(
     if is_dictate {
         println!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
         let delivered_text = if is_btw {
-            format!(
-                "/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)",
-                text
-            )
+            format_btw_instruction(text)
+        } else if is_first {
+            post_processor::post_process(text)
         } else {
             text.to_string()
         };
@@ -311,26 +318,12 @@ pub fn deliver_text_with_mode(
     if let Some(t) = target {
         if t != "none" && !t.is_empty() {
             println!("[voicy] [output] Delivering to tmux target '{}'...", t);
-            let raw_processed = post_processor::post_process(text);
             let processed_text = if is_btw {
-                let trimmed = text.trim();
-                let inner = if trimmed.to_ascii_lowercase().starts_with("by the way") {
-                    trimmed["by the way".len()..]
-                        .trim_start_matches([',', ':', ' '])
-                        .trim()
-                } else if trimmed.to_ascii_lowercase().starts_with("btw") {
-                    trimmed["btw".len()..]
-                        .trim_start_matches([',', ':', ' '])
-                        .trim()
-                } else {
-                    trimmed
-                };
-                format!(
-                    "/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)",
-                    inner
-                )
+                format_btw_instruction(text)
+            } else if is_first {
+                post_processor::post_process(text)
             } else {
-                raw_processed
+                text.to_string()
             };
 
             // Check for resend command
@@ -364,10 +357,7 @@ pub fn deliver_text_with_mode(
     // Target is None or Tmux failed -> Clean Fallback to Desktop Dictation
     println!("[voicy] [output] No active target set; falling back to desktop dictation...");
     let delivered_text = if is_btw {
-        format!(
-            "/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)",
-            text
-        )
+        format_btw_instruction(text)
     } else {
         text.to_string()
     };

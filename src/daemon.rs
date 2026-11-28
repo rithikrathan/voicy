@@ -1,21 +1,24 @@
-use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::client::local::{broadcaster, ipc, output, sink, tmux};
+use crate::client::local::{broadcaster, ipc, output, sink};
 use crate::client::remote::ws_server;
 use crate::config;
 use crate::sound;
-use crate::stt::{self, audio, audio_preprocessor, post_processor};
+use crate::stt::{self, audio, audio_preprocessor};
 use crate::tts;
 
-enum WorkerTask {
+const SHARE_VOICES_JSON_PATH: &str = ".local/share/voicy/assets/voices.json";
+const LOCAL_VOICES_JSON_PATH: &str = "src/assets/voices.json";
+const WS_PORT: u16 = 9099; // make this configurable
+
+// speech to text worker
+enum SttWorkerTask {
     TranscribeChunk {
         samples: Vec<f32>,
         is_dictate: bool,
@@ -36,9 +39,10 @@ enum WorkerTask {
     },
 }
 
-fn start_worker_thread(
+// speech to text worker thread
+fn start_stt_worker(
     model_profile: config::ModelProfile,
-    rx: Receiver<WorkerTask>,
+    rx: Receiver<SttWorkerTask>,
     is_transcribing: Arc<AtomicBool>,
     is_typing: Arc<AtomicBool>,
     canceled_task_id: Arc<AtomicU64>,
@@ -52,7 +56,7 @@ fn start_worker_thread(
             "[voicy] [worker] Loading Whisper model from {}...",
             model_profile.path.display()
         );
-        let mut whisper_engine = match stt::create_engine(&model_profile) {
+        let mut stt_engine = match stt::create_engine(&model_profile) {
             Ok(engine) => {
                 println!("[voicy] [worker] STT model loaded successfully!");
                 engine
@@ -63,12 +67,14 @@ fn start_worker_thread(
             }
         };
 
+        // transcript for the whole recording session
         let mut session_transcript: Vec<String> = Vec::new();
+        // audio of the whole recording session
         let mut session_audio_samples: Vec<f32> = Vec::new();
 
         while let Ok(task) = rx.recv() {
             match task {
-                WorkerTask::ReloadModel {
+                SttWorkerTask::ReloadModel {
                     model_name,
                     model_profile,
                     resp_tx,
@@ -80,7 +86,7 @@ fn start_worker_thread(
                     );
                     match stt::create_engine(&model_profile) {
                         Ok(engine) => {
-                            whisper_engine = engine;
+                            stt_engine = engine;
                             println!(
                                 "[voicy] [worker] Whisper model '{}' reloaded successfully!",
                                 model_name
@@ -97,7 +103,7 @@ fn start_worker_thread(
                     }
                 }
 
-                WorkerTask::TranscribeChunk {
+                SttWorkerTask::TranscribeChunk {
                     samples: raw_samples,
                     is_dictate,
                     is_btw,
@@ -115,6 +121,7 @@ fn start_worker_thread(
                         continue;
                     }
 
+                    // WARN: this needs to be changed
                     let samples = audio_preprocessor::process_audio(&raw_samples);
                     if samples.len() < 3200 {
                         continue;
@@ -125,6 +132,7 @@ fn start_worker_thread(
                     if rms < 0.003 {
                         continue;
                     }
+                    // WARN:
 
                     // Accumulate audio samples for dataset collection
                     session_audio_samples.extend_from_slice(&samples);
@@ -137,7 +145,7 @@ fn start_worker_thread(
                         samples.len() as f32 / 16000.0
                     );
 
-                    let transcribe_result = whisper_engine.transcribe(&samples);
+                    let transcribe_result = stt_engine.transcribe(&samples);
                     is_transcribing.store(false, Ordering::SeqCst);
 
                     if task_id <= canceled_task_id.load(Ordering::SeqCst) {
@@ -159,6 +167,7 @@ fn start_worker_thread(
                                     trimmed
                                 );
                             } else {
+                                let is_first = session_transcript.is_empty();
                                 session_transcript.push(trimmed.to_string());
                                 let formatted_text = format!("{} ", trimmed);
                                 println!("[voicy] [worker] Chunk Result: \"{}\"", trimmed);
@@ -186,6 +195,7 @@ fn start_worker_thread(
                                         is_dictate,
                                         target_str,
                                         effective_log.as_deref(),
+                                        is_first,
                                         false,
                                     );
                                     is_typing.store(false, Ordering::SeqCst);
@@ -198,7 +208,7 @@ fn start_worker_thread(
                     }
                 }
 
-                WorkerTask::CommitSession {
+                SttWorkerTask::CommitSession {
                     is_dictate,
                     is_btw,
                     target_override,
@@ -285,6 +295,7 @@ fn start_worker_thread(
                                 trimmed_session,
                                 is_dictate,
                                 true,
+                                true,
                                 target_str,
                                 effective_log.as_deref(),
                                 false,
@@ -312,7 +323,7 @@ pub fn run_daemon(
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("[voicy] Starting daemon with streaming VAD & live dictation router...");
 
-    // 1. Load Configuration
+    // 1. Load Configuration, config.toml
     let mut voicy_cfg = config::VoicyConfig::load();
     let (model_name, mut model_profile) = voicy_cfg.get_active_model_profile();
     if let Some(dir) = custom_model_dir {
@@ -334,7 +345,7 @@ pub fn run_daemon(
     }
 
     // 3. Worker Channel & State
-    let (tx, rx): (Sender<WorkerTask>, Receiver<WorkerTask>) = mpsc::channel();
+    let (tx, rx): (Sender<SttWorkerTask>, Receiver<SttWorkerTask>) = mpsc::channel();
     let is_transcribing = Arc::new(AtomicBool::new(false));
     let is_typing = Arc::new(AtomicBool::new(false));
     let task_counter = Arc::new(AtomicU64::new(0));
@@ -344,7 +355,8 @@ pub fn run_daemon(
     let active_target = Arc::new(Mutex::new(initial_target_state.target));
 
     let shared_state = Arc::new(ws_server::SharedDaemonState {
-        client_mode_enabled: AtomicBool::new(true),
+        // I wnat this to be false, but make default value for this configurable,
+        client_mode_enabled: AtomicBool::new(false),
         client_connected: AtomicBool::new(false),
         route_tts_to_phone: AtomicBool::new(false),
         client_active_state: Mutex::new("idle".to_string()),
@@ -356,15 +368,15 @@ pub fn run_daemon(
     });
 
     let ws_server_instance = ws_server::WsServer::new(Arc::clone(&shared_state));
-    if let Err(e) = ws_server_instance.start(9099) {
+    if let Err(e) = ws_server_instance.start(WS_PORT) {
         eprintln!(
-            "[voicy] Warning: Failed to start WebSocket server on port 9099: {}",
-            e
+            "[voicy] Warning: Failed to start WebSocket server on port {}: {}",
+            WS_PORT, e
         );
     }
 
     let log_file = voicy_cfg.output.log_file.clone();
-    let _worker_handle = start_worker_thread(
+    let _worker_handle = start_stt_worker(
         model_profile.clone(),
         rx,
         Arc::clone(&is_transcribing),
@@ -646,7 +658,7 @@ pub fn run_daemon(
                             vad_forwarder_thread = Some(std::thread::spawn(move || {
                                 while let Ok(chunk) = chunk_rx.recv() {
                                     let tid = tc.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let _ = tx_worker.send(WorkerTask::TranscribeChunk {
+                                    let _ = tx_worker.send(SttWorkerTask::TranscribeChunk {
                                         samples: chunk,
                                         is_dictate: dictate_mode,
                                         is_btw: btw_mode,
@@ -686,7 +698,7 @@ pub fn run_daemon(
 
                     // Enqueue final commit task
                     let tid = task_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _ = tx.send(WorkerTask::CommitSession {
+                    let _ = tx.send(SttWorkerTask::CommitSession {
                         is_dictate: active_recording_is_dictate,
                         is_btw: active_recording_is_btw,
                         target_override: active_recording_target.take(),
@@ -715,7 +727,7 @@ pub fn run_daemon(
                     }
 
                     let tid = task_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _ = tx.send(WorkerTask::CommitSession {
+                    let _ = tx.send(SttWorkerTask::CommitSession {
                         is_dictate: active_recording_is_dictate,
                         is_btw: active_recording_is_btw,
                         target_override: active_recording_target.take(),
@@ -770,7 +782,7 @@ pub fn run_daemon(
                             vad_forwarder_thread = Some(std::thread::spawn(move || {
                                 while let Ok(chunk) = chunk_rx.recv() {
                                     let tid = tc.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let _ = tx_worker.send(WorkerTask::TranscribeChunk {
+                                    let _ = tx_worker.send(SttWorkerTask::TranscribeChunk {
                                         samples: chunk,
                                         is_dictate: dictate_mode,
                                         is_btw: btw_mode,
@@ -930,10 +942,8 @@ pub fn run_daemon(
                     .unwrap_or_else(|| voicy_cfg.tts.default_voice.clone());
 
                 let target_state = config::TargetState::load();
-                let memory_usage = crate::usage::get_usage_summary(
-                    &model_profile.path,
-                    &voicy_cfg.tts.model_dir,
-                );
+                let memory_usage =
+                    crate::usage::get_usage_summary(&model_profile.path, &voicy_cfg.tts.model_dir);
 
                 let d = dataset_settings.lock().unwrap();
                 let status_obj = serde_json::json!({
@@ -1049,7 +1059,7 @@ pub fn run_daemon(
                     }
 
                     let (resp_tx, resp_rx) = mpsc::channel();
-                    if let Err(e) = tx.send(WorkerTask::ReloadModel {
+                    if let Err(e) = tx.send(SttWorkerTask::ReloadModel {
                         model_name: target_name.to_string(),
                         model_profile: profile,
                         resp_tx,
@@ -1194,12 +1204,15 @@ pub fn run_daemon(
     Ok(())
 }
 
+// embed this in the binary instead of searching?
 fn get_voice_catalog_formatted() -> String {
     let mut out = String::from("Available On-Device Voices:\n");
 
     let asset_paths = [
-        std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".local/share/voicy/assets/voices.json")),
-        Some(PathBuf::from("src/assets/voices.json")),
+        std::env::var("HOME")
+            .ok()
+            .map(|h| PathBuf::from(h).join(SHARE_VOICES_JSON_PATH)),
+        Some(PathBuf::from(LOCAL_VOICES_JSON_PATH)),
     ];
 
     let mut loaded = false;

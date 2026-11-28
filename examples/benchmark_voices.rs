@@ -30,10 +30,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = read_config(model_dir.join("config.json"))?;
     let base_synth = Synth::builder(cfg, model_dir.join("model.q8.gguf"), Lang::En)
         .tokenizer_file(model_dir.join("tokenizer.json"));
-    println!("Base configuration loaded in {:.2}s", start_load.elapsed().as_secs_f32());
+    println!(
+        "Base configuration loaded in {:.2}s",
+        start_load.elapsed().as_secs_f32()
+    );
 
     let mut csv_file = File::create(&csv_path)?;
-    writeln!(csv_file, "voice_name,inference_time_ms,audio_duration_s,real_time_factor,ram_usage_mb")?;
+    writeln!(
+        csv_file,
+        "voice_name,inference_time_ms,audio_duration_s,real_time_factor,ram_usage_mb"
+    )?;
 
     let mut entries: Vec<PathBuf> = fs::read_dir(&voices_dir)?
         .filter_map(|e| e.ok())
@@ -45,27 +51,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Beginning voice benchmark for {} voices...", entries.len());
 
     for (idx, voice_path) in entries.iter().enumerate() {
-        let voice_name = voice_path.file_stem().unwrap().to_string_lossy().to_string();
-        let prompt_text = format!("Hello, I am {}, and this is a demonstration of my voice.", voice_name.replace('_', " "));
+        let voice_name = voice_path
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let prompt_text = format!(
+            "Hello, I am {}, and this is a demonstration of my voice.",
+            voice_name.replace('_', " ")
+        );
 
         // Build synth with specific voice
         let cfg_clone = read_config(model_dir.join("config.json"))?;
         let synth = match Synth::builder(cfg_clone, model_dir.join("model.q8.gguf"), Lang::En)
             .tokenizer_file(model_dir.join("tokenizer.json"))
             .add_voice(&voice_name, voice_path)
-            .build() {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[{}/{}] Failed to load voice {}: {}", idx + 1, entries.len(), voice_name, e);
-                    continue;
-                }
-            };
+            .build()
+        {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "[{}/{}] Failed to load voice {}: {}",
+                    idx + 1,
+                    entries.len(),
+                    voice_name,
+                    e
+                );
+                continue;
+            }
+        };
 
         let start_time = Instant::now();
         let pcm = match synth.say(&prompt_text) {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("[{}/{}] Synthesis error for {}: {}", idx + 1, entries.len(), voice_name, e);
+                eprintln!(
+                    "[{}/{}] Synthesis error for {}: {}",
+                    idx + 1,
+                    entries.len(),
+                    voice_name,
+                    e
+                );
                 continue;
             }
         };
@@ -100,6 +126,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    println!("Benchmark completed! Full performance table written to: {}", csv_path.display());
+    println!(
+        "Benchmark completed! Full performance table written to: {}",
+        csv_path.display()
+    );
     Ok(())
 }

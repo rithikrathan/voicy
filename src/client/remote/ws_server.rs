@@ -236,6 +236,7 @@ fn handle_client_message(json_str: &str, state: &SharedDaemonState) {
                     &text,
                     false, // targeted delivery
                     is_btw,
+                    true,
                     target_str,
                     state.log_file.as_deref(),
                     false,

@@ -9,9 +9,17 @@ pub const DEFAULT_SOCKET_NAME: &str = "voicy.sock";
 pub const DEFAULT_TARGET_FILENAME: &str = "voicy_target.json";
 pub const DEFAULT_CONFIG_FILENAME: &str = "config.toml";
 
+// Host & default filesystem locations
+pub const HOST_SHERPA_MODELS_DIR: &str = "/mnt/sda4/models/sherpa-onnx";
+pub const HOST_PHONON_MODEL_DIR: &str = "/mnt/sda4/models/phonon-31m-en";
+pub const HOST_DEV_LOG_FILE: &str = "/mnt/sda4/projects/tin/data/test_input.txt";
+pub const HOST_DATASET_AUDIO_DIR: &str = "/mnt/sda3/dataset/voice";
+pub const HOST_DATASET_TEXT_FILE: &str = "/mnt/sda3/dataset/text/transcriptions.txt";
+pub const SILERO_VAD_FILENAME: &str = "silero_vad.onnx";
+
 pub fn get_default_model_dir(model_name: &str) -> PathBuf {
     // 1. If /mnt/sda4/models/sherpa-onnx/<name> exists, prefer it
-    let host_path = PathBuf::from("/mnt/sda4/models/sherpa-onnx").join(model_name);
+    let host_path = PathBuf::from(HOST_SHERPA_MODELS_DIR).join(model_name);
     if host_path.exists() {
         return host_path;
     }
@@ -31,7 +39,7 @@ pub fn get_default_model_dir(model_name: &str) -> PathBuf {
 }
 
 pub fn get_default_log_file() -> Option<PathBuf> {
-    let dev_log = PathBuf::from("/mnt/sda4/projects/tin/data/test_input.txt");
+    let dev_log = PathBuf::from(HOST_DEV_LOG_FILE);
     if dev_log.parent().map(|p| p.exists()).unwrap_or(false) {
         Some(dev_log)
     } else {
@@ -92,16 +100,16 @@ pub struct AudioSettings {
 }
 
 pub fn get_default_vad_model_path() -> PathBuf {
-    let host_path = PathBuf::from("/mnt/sda4/models/sherpa-onnx/silero_vad.onnx");
+    let host_path = PathBuf::from(HOST_SHERPA_MODELS_DIR).join(SILERO_VAD_FILENAME);
     if host_path.exists() {
         return host_path;
     }
     if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
-        PathBuf::from(data_home).join("voicy/models/silero_vad.onnx")
+        PathBuf::from(data_home).join("voicy/models").join(SILERO_VAD_FILENAME)
     } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".local/share/voicy/models/silero_vad.onnx")
+        PathBuf::from(home).join(".local/share/voicy/models").join(SILERO_VAD_FILENAME)
     } else {
-        PathBuf::from("models/silero_vad.onnx")
+        PathBuf::from("models").join(SILERO_VAD_FILENAME)
     }
 }
 
@@ -177,7 +185,7 @@ pub struct DatasetSettings {
 }
 
 pub fn default_dataset_audio_dir() -> PathBuf {
-    let sda3_path = PathBuf::from("/mnt/sda3/dataset/voice");
+    let sda3_path = PathBuf::from(HOST_DATASET_AUDIO_DIR);
     if sda3_path.parent().map(|p| p.exists()).unwrap_or(false) {
         return sda3_path;
     }
@@ -191,7 +199,7 @@ pub fn default_dataset_audio_dir() -> PathBuf {
 }
 
 pub fn default_dataset_text_log_file() -> Option<PathBuf> {
-    let sda3_text = PathBuf::from("/mnt/sda3/dataset/text/transcriptions.txt");
+    let sda3_text = PathBuf::from(HOST_DATASET_TEXT_FILE);
     if sda3_text.parent().map(|p| p.exists()).unwrap_or(false) {
         return Some(sda3_text);
     }
@@ -278,7 +286,7 @@ fn default_tts_enabled() -> bool {
 }
 
 pub fn get_default_tts_model_dir() -> PathBuf {
-    let host_path = PathBuf::from("/mnt/sda4/models/phonon-31m-en");
+    let host_path = PathBuf::from(HOST_PHONON_MODEL_DIR);
     if host_path.exists() {
         return host_path;
     }

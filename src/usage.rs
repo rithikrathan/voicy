@@ -1,10 +1,10 @@
 // INFO:
 // -----------------------------------------------------------------------------
 // Name: usage.rs
-// Version: 1.0.0 (insecure)
+// Version: 1.0.0 (insecure, unoptimized)
 // Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License:
-// Repository: git@github.com:rithikrathan/voicy.git
+// License: GPL-3.0-only
+// Repository: rithikrathan/voicy.git
 // Project: voicy
 // Created: 2026-11-25
 // Description: gets memory information of the loaded models and the daemon itself
@@ -13,6 +13,10 @@
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
+
+// NOTE: not that useful yk, maybe remove this later
+pub const PROC_STATUS_PATH: &str = "/proc/self/status";
+pub const PROC_SMAPS_PATH: &str = "/proc/self/smaps";
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct MemoryUsage {
@@ -27,7 +31,7 @@ pub fn get_process_memory_mb() -> (f64, f64) {
     let mut rss_mb = 0.0;
     let mut vmsize_mb = 0.0;
 
-    if let Ok(content) = fs::read_to_string("/proc/self/status") {
+    if let Ok(content) = fs::read_to_string(PROC_STATUS_PATH) {
         for line in content.lines() {
             if line.starts_with("VmRSS:") {
                 if let Some(val) = parse_kb_line(line) {
@@ -61,7 +65,7 @@ pub fn get_models_memory_mb(stt_path: &Path, tts_path: &Path) -> (f64, f64) {
     let stt_str = stt_path.to_string_lossy().to_lowercase();
     let tts_str = tts_path.to_string_lossy().to_lowercase();
 
-    if let Ok(content) = fs::read_to_string("/proc/self/smaps") {
+    if let Ok(content) = fs::read_to_string(PROC_SMAPS_PATH) {
         let mut cur_is_stt = false;
         let mut cur_is_tts = false;
 

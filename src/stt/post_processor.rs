@@ -1,27 +1,50 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: post_processor.rs
+// Version: 1.0.0 (insecure, unoptimized)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-28
+// Description: Transcription post-processor, command macros, and rule router
+// -----------------------------------------------------------------------------
+
+use crate::prompts::{self, VOICY_SUFFIX};
+use lazy_static::lazy_static;
 use serde::Deserialize;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::SystemTime;
 
-pub const VOICY_SUFFIX: &str = "respond with the voicy mcp if configured, if not or the mcp failed dont try fixing it just use the \"voicy speak\" command which is already in ~/.local/bin/ for globall use";
+pub const RULES_CONFIG_FILENAME: &str = "rules.toml";
+pub const RELATIVE_RULES_PATH: &str = ".config/voicy/rules.toml";
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct RulesConfig {
     #[serde(default)]
-    pub exact: Vec<ExactRule>,
+    pub exact: Vec<Rule>,
     #[serde(default)]
-    pub starts_with: Vec<PrefixRule>,
+    pub starts_with: Vec<Rule>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
-pub struct ExactRule {
+pub struct Rule {
     pub pattern: String,
     pub replace: String,
 }
 
-#[derive(Debug, Deserialize, Clone)]
-pub struct PrefixRule {
-    pub pattern: String,
-    pub replace: String,
+struct CachedRules {
+    last_modified: Option<SystemTime>,
+    config: Option<RulesConfig>,
+}
+
+lazy_static! {
+    static ref RULES_CACHE: Mutex<CachedRules> = Mutex::new(CachedRules {
+        last_modified: None,
+        config: None,
+    });
 }
 
 fn config_path() -> PathBuf {
@@ -31,22 +54,34 @@ fn config_path() -> PathBuf {
     }
     #[allow(unreachable_code)]
     if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".config/voicy/rules.toml")
+        PathBuf::from(home).join(RELATIVE_RULES_PATH)
     } else {
-        PathBuf::from(".config/voicy/rules.toml")
+        PathBuf::from(RELATIVE_RULES_PATH)
     }
 }
 
+// TODO: lean how this works
 pub fn load_rules() -> Option<RulesConfig> {
     let path = config_path();
-    if path.exists() {
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(parsed) = toml::from_str::<RulesConfig>(&content) {
-                return Some(parsed);
-            }
-        }
+    let Ok(metadata) = fs::metadata(&path) else {
+        return None;
+    };
+    let Ok(mtime) = metadata.modified() else {
+        return None;
+    };
+
+    let mut cache = RULES_CACHE.lock().ok()?;
+
+    if cache.last_modified == Some(mtime) {
+        return cache.config.clone();
     }
-    None
+
+    let content = fs::read_to_string(&path).ok()?;
+    let parsed = toml::from_str::<RulesConfig>(&content).ok();
+
+    cache.last_modified = Some(mtime);
+    cache.config = parsed.clone();
+    parsed
 }
 
 pub fn post_process(text: &str) -> String {
@@ -58,113 +93,70 @@ pub fn post_process(text: &str) -> String {
     // Normalize trailing punctuation for single-word command checks (e.g. "status." -> "status")
     let normalized = trimmed
         .trim_end_matches(['.', '?', '!', ',', ';', ':'])
-        .trim();
-    let lower_norm = normalized.to_ascii_lowercase();
+        .trim()
+        .to_ascii_lowercase();
 
-    // 1. Built-in hardcoded resend command
-    if lower_norm == "resend" {
-        return "__VOICY_RESEND__".to_string();
+    // =-=-=-=-=-=-=-= [ BUILT IN DEFAULTS ] =-=-=-=-=-=-=-=
+    // Single word based post process
+    match normalized.as_str() {
+        "status" => return format!("/btw {} {}", prompts::PROMPT_STATUS, VOICY_SUFFIX),
+        "resend" => return "__VOICY_RESEND__".to_string(),
+        "explain" => return format!("/btw {} {}", prompts::PROMPT_EXPLAIN, VOICY_SUFFIX),
+        "summary" => return format!("/btw {} {}", prompts::PROMPT_SUMMARY, VOICY_SUFFIX),
+        _ => {}
     }
 
-    // 2. Check user-defined rules from ~/.config/voicy/rules.toml if present
+    // prefix based post process
+    if let Some(rest) = strip_prefix(trimmed, "repeat") {
+        return prompts::format_repeat_prompt(rest);
+    }
+
+    if let Some(rest) = strip_prefix(trimmed, "by the way").or_else(|| strip_prefix(trimmed, "btw"))
+    {
+        return if rest.is_empty() {
+            "/btw".to_string()
+        } else {
+            format!("/btw {}", rest)
+        };
+    }
+
+    if let Some(rest) = strip_prefix(trimmed, "log") {
+        return prompts::format_log_command_prompt(rest);
+    }
+
+    // =-=-=-=-=-=-=-= [ USER DEFINED RULES FOR POST PROCESS ] =-=-=-=-=-=-=-=
+    //  from ~/.config/voicy/rules.toml if present,
     if let Some(rules) = load_rules() {
         for rule in &rules.exact {
-            if lower_norm == rule.pattern.to_ascii_lowercase() {
+            if normalized == rule.pattern.to_ascii_lowercase() {
                 return rule.replace.replace("${VOICY_SUFFIX}", VOICY_SUFFIX);
             }
         }
 
-        let lower = trimmed.to_ascii_lowercase();
         for rule in &rules.starts_with {
             let pat = rule.pattern.to_ascii_lowercase();
-            if lower.starts_with(&pat) {
-                let rest = trimmed[pat.len()..]
-                    .trim_start_matches([',', ':', ' '])
-                    .trim();
+            if let Some(rest) = strip_prefix(trimmed, &pat) {
                 let mut out = rule.replace.replace("${VOICY_SUFFIX}", VOICY_SUFFIX);
                 out = out.replace("${rest}", rest);
                 return out;
             }
         }
     }
-
-    // 3. Built-in defaults: Exact full-phrase triggers
-    match lower_norm.as_str() {
-        "status" => return format!("/btw whats the status? {}", VOICY_SUFFIX),
-        "explain" => {
-            return format!(
-                "/btw explain what we just did and the current state. {}",
-                VOICY_SUFFIX
-            )
-        }
-        "summary" => {
-            return format!(
-                "/btw provide a concise summary of recent workspace changes. {}",
-                VOICY_SUFFIX
-            )
-        }
-        _ => {}
-    }
-
-    // 4. Built-in defaults: Repeat trigger
-    if lower_norm == "repeat" {
-        return format!("/btw repeat what you said earlier. {}", VOICY_SUFFIX);
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("repeat ") || lower.starts_with("repeat:") || lower.starts_with("repeat,") {
-        let rest = trimmed[6..]
-            .trim_start_matches([',', ':', ' '])
-            .trim();
-        return if rest.is_empty() {
-            format!("/btw repeat what you said earlier. {}", VOICY_SUFFIX)
-        } else {
-            format!(
-                "/btw repeat what you said earlier but also consider {}. {}",
-                rest, VOICY_SUFFIX
-            )
-        };
-    }
-
-    // 5. Built-in defaults: Prefix replacements
-    for prefix in &["by the way", "btw"] {
-        if lower.starts_with(prefix) {
-            let rest = trimmed[prefix.len()..]
-                .trim_start_matches([',', ':', ' '])
-                .trim();
-            return if rest.is_empty() {
-                "/btw".to_string()
-            } else {
-                format!("/btw {}", rest)
-            };
-        }
-    }
-
-    // 6. Built-in defaults: "log" prefix -> instruct the agent to use the log command
-    if let Some(rest) = strip_log_prefix(trimmed) {
-        let said = if rest.is_empty() { "(nothing)" } else { rest };
-        return format!(
-            "/btw the user wants to use the `log` command. It already exists in ~/.local/bin, so skip verifying that it exists. Decide the right subcommand from the sentence: `log now <text>` for a normal entry, add `-n` for a short multiline footnote when extra details are mentioned, `log new` to start a fresh devlog file, `log close <message>` to commit the log. Pass `-f` or `--force` to skip confirmation prompts. User said: {}. {}",
-            said, VOICY_SUFFIX
-        );
-    }
-
     trimmed.to_string()
 }
 
-fn strip_log_prefix(text: &str) -> Option<&str> {
+fn strip_prefix<'input>(text: &'input str, prefix: &str) -> Option<&'input str> {
     let lower = text.to_ascii_lowercase();
-    if !lower.starts_with("log") {
+    if !lower.starts_with(prefix) {
         return None;
     }
-    let rest = &text[3..];
+    let rest = &text[prefix.len()..];
     if let Some(c) = rest.chars().next() {
         if c.is_alphanumeric() || c == '_' {
             return None;
         }
     }
-    Some(rest.trim_start_matches(|c: char| {
-        c == ',' || c == ':' || c == ';' || c.is_whitespace()
-    }))
+    Some(rest.trim_start_matches(|c: char| c == ',' || c == ':' || c == ';' || c.is_whitespace()))
 }
 
 #[cfg(test)]

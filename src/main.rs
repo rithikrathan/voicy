@@ -13,6 +13,7 @@
 pub mod client;
 mod config;
 pub mod daemon;
+pub mod prompts;
 mod sound;
 pub mod stt;
 pub mod tts;
