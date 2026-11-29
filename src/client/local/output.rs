@@ -1,5 +1,9 @@
 // WARN: risky!! and insecure:
 // Prone to Prompt Injection and command Injection
+// BUG: SINCE we are sending the chunks directly to be typed, we cant actually undo
+// if we cancell the recording session and other chunks are already processed
+// so the right thing to do is to push all chunks at once so that if cancelled
+// they all go to trash.
 
 use super::tmux;
 use crate::prompts;
@@ -282,7 +286,15 @@ pub fn deliver_text(
     is_first: bool,
     press_enter: bool,
 ) {
-    deliver_text_with_mode(text, is_dictate, false, is_first, target, log_file, press_enter);
+    deliver_text_with_mode(
+        text,
+        is_dictate,
+        false,
+        is_first,
+        target,
+        log_file,
+        press_enter,
+    );
 }
 
 pub fn deliver_text_with_mode(

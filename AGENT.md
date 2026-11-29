@@ -2,6 +2,14 @@
 
 These instructions apply whenever a prompt arrives with `/btw` or voice instruction:
 
+## 0. Mandatory Session Initialization
+- At the start of every session, you MUST read and follow these critical files:
+  - `AGENT.md`: Workspace rules, execution guidelines, banner rules, and media controls.
+  - `~/.gemini/antigravity-cli/rules/global_rules.md`: Global workspace interaction rules, TTS behaviors, and zero screen text rules.
+  - `README.md`: Project purpose, architecture, and configuration defaults.
+  - `CHANGELOG.md`: Recent updates and version history.
+- Always install binaries via `./install.sh`, never raw `cp` commands.
+
 ## 1. Zero Verifications / Zero Probing
 - Never waste turns checking if a tool, binary, daemon, or script exists (e.g. do not run `which`, `whereis`, `ps aux`, or `--help` just to see if a command is there). Assume all mentioned tools exist in `PATH` or `~/.local/bin/`.
 - Never verify preconditions unless an operation explicitly fails. Execute the requested action directly.

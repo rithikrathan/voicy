@@ -6,7 +6,9 @@ Cargo.lock
 .gemini/
 .agents/
 scratch/
-trash/
+trash/venv/
+trash/__pycache__/
+trash/dataset
 
 # Audio, models & dataset caches
 *.wav
