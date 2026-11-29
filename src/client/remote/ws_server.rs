@@ -1,4 +1,5 @@
-// INFO:  will be changed based on the changes made to the client
+// INFO:  will be changed based on the changes made to the client not in scope
+// for this cleanup
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -243,7 +244,7 @@ fn handle_client_message(json_str: &str, state: &SharedDaemonState) {
                 );
 
                 crate::client::local::output::press_enter_key(false, target_str);
-                crate::sound::play_delivered_sound();
+                crate::utils::sound::play_delivered_sound();
 
                 state.is_typing.store(false, Ordering::SeqCst);
                 if let Ok(mut st) = state.client_active_state.lock() {

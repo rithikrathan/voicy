@@ -8,11 +8,12 @@ These instructions apply whenever a prompt arrives with `/btw` or voice instruct
   - `~/.gemini/antigravity-cli/rules/global_rules.md`: Global workspace interaction rules, TTS behaviors, and zero screen text rules.
   - `README.md`: Project purpose, architecture, and configuration defaults.
   - `CHANGELOG.md`: Recent updates and version history.
-- Always install binaries via `./install.sh`, never raw `cp` commands.
+- Never run `./install.sh` autonomously or unprompted. Running the installer restarts the active systemd daemon that powers user communication. Only run `./install.sh` when explicitly instructed by the user, and never test builds by installing them directly over the running setup. Use `cargo check` or `cargo test` for validation.
 
-## 1. Zero Verifications / Zero Probing
+## 1. Zero Verifications / Zero Probing & Fuzzy Search
 - Never waste turns checking if a tool, binary, daemon, or script exists (e.g. do not run `which`, `whereis`, `ps aux`, or `--help` just to see if a command is there). Assume all mentioned tools exist in `PATH` or `~/.local/bin/`.
 - Never verify preconditions unless an operation explicitly fails. Execute the requested action directly.
+- **Use Fuzzy Search Over Exact Names**: Do not take directory or file names too literally (e.g. casing differences like `audioProcessing` vs `audio_processing`, singular vs plural). Use case-insensitive fuzzy matching (`find -iname`, `fzf`, or glob patterns) instead of failing on rigid literal lookups and wasting turns.
 
 ## 2. Music & Media Playback
 - Assume music is already playing; do not check playback status or search for running Spotify processes before acting.
@@ -32,9 +33,10 @@ These instructions apply whenever a prompt arrives with `/btw` or voice instruct
   - On subsequent turns, always try the MCP tool again first (treat any MCP failure as a one-off harness hiccup and do not permanently abandon MCP).
 - Never print duplicated text to the screen when using TTS.
 
-## 4. Execution Style
+## 4. Execution Style & Token Efficiency
 - Execute requests directly and stop immediately.
 - Zero trailing talk, conversational closers, or sign-offs.
+- **Batch Pattern Automation via Commands**: When large or repetitive edits follow a consistent pattern across multiple files, NEVER make individual manual tool calls or waste tokens. Always write a concise command/script loop (e.g., Python/Bash/sed) to process all matching files in a single execution step.
 
 ## 5. File Header Banners
 - **Never create or add file header banners automatically**.

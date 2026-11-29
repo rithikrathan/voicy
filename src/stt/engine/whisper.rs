@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: whisper.rs
+// Version: 1.0.0 (insecure, unoptimized, untested)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: Offline Whisper STT engine wrapper using sherpa-rs ONNX runtime
+// -----------------------------------------------------------------------------
+
 #![allow(dead_code)]
 
 use crate::config::ModelProfile;

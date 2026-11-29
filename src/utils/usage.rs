@@ -1,7 +1,7 @@
 // INFO:
 // -----------------------------------------------------------------------------
 // Name: usage.rs
-// Version: 1.0.0 (insecure, unoptimized)
+// Version: 1.0.0 (insecure, unoptimized, untested)
 // Author: RITHIK RATHAN C. <github.com/rithikrathan>
 // License: GPL-3.0-only
 // Repository: rithikrathan/voicy.git

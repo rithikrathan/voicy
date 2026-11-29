@@ -1,6 +1,9 @@
 # Rust build artifacts
 /target
 Cargo.lock
+/src/assets/trash/
+/examples/
+/docs/
 
 # Local project agent & assistant caches
 .gemini/

@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: audio.rs
+// Version: 1.0.0 (insecure, unoptimized, untested)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: Audio hardware capture, resampling, and chunking
+// -----------------------------------------------------------------------------
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Stream;
 use rubato::{FastFixedIn, PolynomialDegree, Resampler};
@@ -89,7 +101,7 @@ impl AudioRecorder {
             const SILENCE_PAD_FRAMES: usize = 7;
             // Dispatch target: between 15s (240k samples) and max 24s (384k samples)
             const MIN_CHUNK_DISPATCH_SAMPLES: usize = 16000 * 12; // 12 seconds
-            const MAX_CHUNK_SAMPLES: usize = 16000 * 24;          // 24 seconds cap
+            const MAX_CHUNK_SAMPLES: usize = 16000 * 24; // 24 seconds cap
 
             let mut frame_acc: Vec<f32> = Vec::with_capacity(FRAME_SIZE);
 

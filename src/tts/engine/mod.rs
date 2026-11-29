@@ -1,1 +1,13 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: mod.rs
+// Version: 1.0.0 (insecure, unoptimized, untested)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: TTS engine implementations module exports
+// -----------------------------------------------------------------------------
+
 pub mod phonon;

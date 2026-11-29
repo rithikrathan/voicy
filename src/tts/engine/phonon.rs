@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: phonon.rs
+// Version: 1.0.0 (insecure, unoptimized, untested)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: Phonon-31M TTS engine manager with multi-voice synthesis and lookahead pipelining
+// -----------------------------------------------------------------------------
+
 use ptts::checkpoint::read_config;
 use ptts::preprocess::Lang;
 use ptts::synth::{SpeechOptions, Synth};
@@ -215,7 +227,7 @@ impl TtsManager {
                 if !media_is_paused {
                     pause_media();
                     media_is_paused = true;
-                    crate::sound::play_tts_start_sound();
+                    crate::utils::sound::play_tts_start_sound();
                 }
 
                 isp_clone.store(true, Ordering::SeqCst);

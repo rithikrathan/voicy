@@ -1,7 +1,7 @@
 // INFO:
 // -----------------------------------------------------------------------------
-// Name: post_processor.rs
-// Version: 1.0.0 (insecure, unoptimized)
+// Name: postprocess.rs
+// Version: 1.0.0 (insecure, unoptimized, untested)
 // Author: RITHIK RATHAN C. <github.com/rithikrathan>
 // License: GPL-3.0-only
 // Repository: rithikrathan/voicy.git
@@ -10,7 +10,7 @@
 // Description: Transcription post-processor, command macros, and rule router
 // -----------------------------------------------------------------------------
 
-use crate::prompts::{self, VOICY_SUFFIX};
+use crate::utils::prompts::{self, VOICY_SUFFIX};
 use lazy_static::lazy_static;
 use serde::Deserialize;
 use std::fs;

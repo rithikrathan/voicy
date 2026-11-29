@@ -79,6 +79,14 @@ pub struct AudioSettings {
     pub sample_rate: u32,
     #[serde(default = "default_silence_threshold")]
     pub silence_threshold: f32,
+    #[serde(default = "default_frame_ms")]
+    pub frame_ms: usize,
+    #[serde(default = "default_pad_ms")]
+    pub pad_ms: usize,
+    #[serde(default = "default_bool_false")]
+    pub compress_internal: bool,
+    #[serde(default = "default_max_pause_ms")]
+    pub max_pause_ms: usize,
     #[serde(default = "default_bool_true")]
     pub enable_high_pass: bool,
     #[serde(default = "default_high_pass_cutoff")]
@@ -134,7 +142,23 @@ fn default_sample_rate() -> u32 {
 }
 
 fn default_silence_threshold() -> f32 {
-    0.003
+    0.015
+}
+
+fn default_frame_ms() -> usize {
+    30
+}
+
+fn default_pad_ms() -> usize {
+    100
+}
+
+fn default_max_pause_ms() -> usize {
+    340
+}
+
+fn default_bool_false() -> bool {
+    false
 }
 
 fn default_bool_true() -> bool {
@@ -158,6 +182,10 @@ impl Default for AudioSettings {
         Self {
             sample_rate: default_sample_rate(),
             silence_threshold: default_silence_threshold(),
+            frame_ms: default_frame_ms(),
+            pad_ms: default_pad_ms(),
+            compress_internal: default_bool_false(),
+            max_pause_ms: default_max_pause_ms(),
             enable_high_pass: default_bool_true(),
             high_pass_cutoff: default_high_pass_cutoff(),
             enable_peak_norm: default_bool_true(),

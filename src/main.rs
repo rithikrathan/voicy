@@ -1,9 +1,9 @@
 // INFO:
 // -----------------------------------------------------------------------------
 // Name: main.rs
-// Version: 1.0.0 (insecure)
+// Version: 1.0.0 (insecure, unoptimized, untested)
 // Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License:
+// License: GPL-3.0-only
 // Repository: git@github.com:rithikrathan/voicy.git
 // Project: voicy
 // Created: 2026-11-25
@@ -13,11 +13,9 @@
 pub mod client;
 mod config;
 pub mod daemon;
-pub mod prompts;
-mod sound;
 pub mod stt;
 pub mod tts;
-pub mod usage;
+pub mod utils;
 
 use client::local::{ipc, tmux};
 use clap::{Parser, Subcommand};

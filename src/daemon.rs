@@ -9,9 +9,9 @@ use std::time::Duration;
 use crate::client::local::{broadcaster, ipc, output, sink};
 use crate::client::remote::ws_server;
 use crate::config;
-use crate::sound;
-use crate::stt::{self, audio, audio_preprocessor};
+use crate::stt::{self, audio, preprocess};
 use crate::tts;
+use crate::utils::{sound, usage};
 
 const SHARE_VOICES_JSON_PATH: &str = ".local/share/voicy/assets/voices.json";
 const LOCAL_VOICES_JSON_PATH: &str = "src/assets/voices.json";
@@ -42,6 +42,7 @@ enum SttWorkerTask {
 // speech to text worker thread
 fn start_stt_worker(
     model_profile: config::ModelProfile,
+    audio_settings: config::AudioSettings,
     rx: Receiver<SttWorkerTask>,
     is_transcribing: Arc<AtomicBool>,
     is_typing: Arc<AtomicBool>,
@@ -121,18 +122,18 @@ fn start_stt_worker(
                         continue;
                     }
 
-                    // WARN: this needs to be changed
-                    let samples = audio_preprocessor::process_audio(&raw_samples);
+                    // preprocess audio with loaded config settings
+                    let trim_cfg = preprocess::SilenceTrimConfig {
+                        threshold: audio_settings.silence_threshold,
+                        frame_ms: audio_settings.frame_ms,
+                        pad_ms: audio_settings.pad_ms,
+                        compress_internal: audio_settings.compress_internal,
+                        max_pause_ms: audio_settings.max_pause_ms,
+                    };
+                    let samples = preprocess::process_audio_with_config(&raw_samples, &trim_cfg);
                     if samples.len() < 3200 {
                         continue;
                     }
-
-                    let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
-                    let rms = (sum_sq / samples.len() as f32).sqrt();
-                    if rms < 0.003 {
-                        continue;
-                    }
-                    // WARN:
 
                     // Accumulate audio samples for dataset collection
                     session_audio_samples.extend_from_slice(&samples);
@@ -378,6 +379,7 @@ pub fn run_daemon(
     let log_file = voicy_cfg.output.log_file.clone();
     let _worker_handle = start_stt_worker(
         model_profile.clone(),
+        voicy_cfg.audio.clone(),
         rx,
         Arc::clone(&is_transcribing),
         Arc::clone(&is_typing),
@@ -943,7 +945,7 @@ pub fn run_daemon(
 
                 let target_state = config::TargetState::load();
                 let memory_usage =
-                    crate::usage::get_usage_summary(&model_profile.path, &voicy_cfg.tts.model_dir);
+                    usage::get_usage_summary(&model_profile.path, &voicy_cfg.tts.model_dir);
 
                 let d = dataset_settings.lock().unwrap();
                 let status_obj = serde_json::json!({

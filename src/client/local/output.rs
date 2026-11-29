@@ -6,8 +6,8 @@
 // they all go to trash.
 
 use super::tmux;
-use crate::prompts;
-use crate::stt::post_processor;
+use crate::stt::postprocess;
+use crate::utils::prompts;
 use lazy_static::lazy_static;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -318,7 +318,7 @@ pub fn deliver_text_with_mode(
         let delivered_text = if is_btw {
             format_btw_instruction(text)
         } else if is_first {
-            post_processor::post_process(text)
+            postprocess::post_process(text)
         } else {
             text.to_string()
         };
@@ -333,7 +333,7 @@ pub fn deliver_text_with_mode(
             let processed_text = if is_btw {
                 format_btw_instruction(text)
             } else if is_first {
-                post_processor::post_process(text)
+                postprocess::post_process(text)
             } else {
                 text.to_string()
             };
