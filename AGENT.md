@@ -27,3 +27,8 @@ These instructions apply whenever a prompt arrives with `/btw` or voice instruct
 ## 4. Execution Style
 - Execute requests directly and stop immediately.
 - Zero trailing talk, conversational closers, or sign-offs.
+
+## 5. File Header Banners
+- **Never create or add file header banners automatically**.
+- Banners signify human verification by the user (Rithik). Only the user writes banners to confirm that a file's code matches their exact mental model. Do not generate them on your own when creating or refactoring files.
+- **Never edit a file containing a header banner without explicit permission from the user**. If a file contains a header banner, stop and ask the user for confirmation before applying any changes.
