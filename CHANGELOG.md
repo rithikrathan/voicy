@@ -7,31 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [1.0.0 (insecure, unoptimized)] - 2026-11-28
+## [1.0.0 (insecure, unoptimized, untested)] - 2026-11-29
 
 ### Added
-- **Centralized Prompt Architecture (`src/prompts.rs`)**:
-  - Unified all agent prompt wrappers, `/btw` instructions, command macro prompts, and `VOICY_SUFFIX` into a single module.
-  - Reusable helper functions: `format_btw_instruction()`, `format_repeat_prompt()`, and `format_log_command_prompt()`.
+- **Audio Preprocessing Workbench (`trash/`)**:
+  - Interactive Python workbench with Gradio UI (`trash/app.py`), waveform comparisons, real-time gain staging, and playback volume enforcement.
+  - Automated noise signature analyzer (`trash/noise_analyzer.py`) computing noise floor RMS, speech SNR, spectral rumble ratio below 80 Hz, and advisory parameters.
+  - Speech pause distribution analyzer (`trash/analyze_pauses.py`) analyzing 3,000+ real voice dataset pauses to establish optimal pause thresholds.
+- **Dynamic Silence Trimming & Pause Compression (`src/stt/preprocess.rs`)**:
+  - Configurable RMS silence trimming with `SilenceTrimConfig` (threshold, frame size, padding).
+  - Internal pause compression reducing dead air between words/clauses down to `max_pause_ms` (default 340ms) without clipping sentence boundaries.
+- **Configurable Audio Settings (`src/config.rs`)**:
+  - Added `frame_ms`, `pad_ms`, `compress_internal`, and `max_pause_ms` to `AudioSettings` with defaults matching real-world speech benchmarks.
+  - Linked audio settings dynamically into `daemon.rs` STT worker pipeline.
+- **Centralized Prompt Architecture (`src/utils/prompts.rs`)**:
+  - Unified agent prompt wrappers, `/btw` instructions, command macro prompts, and `VOICY_SUFFIX` into a dedicated module.
+  - Helper functions: `format_btw_instruction()`, `format_repeat_prompt()`, and `format_log_command_prompt()`.
 - **First-Chunk Only Macro Triggering**:
   - Added `is_first` chunk tracking in `daemon.rs` and `output.rs`.
-  - Prefix macros (such as `log`, `status`, `repeat`) now only evaluate on the initial chunk of an utterance. Subsequent streaming chunks stream as raw text, preventing mid-speech silence breaks from triggering false command macros.
-- **Rule Engine `mtime` In-Memory Caching (`src/stt/post_processor.rs`)**:
-  - Implemented high-performance file timestamp (`mtime`) caching for `~/.config/voicy/rules.toml`.
-  - Replaced repetitive disk reads with nanosecond metadata checks, serving rules from memory and hot-reloading instantly upon file modification.
-- **Natural Language Intent Routing Specification**:
-  - Documented edge micro-model classification architecture using quantized sub-100M encoder models (`all-MiniLM-L6-v2`) for battery-conscious intent parsing without rigid regex rules.
+  - Prefix macros (e.g., `log`, `status`, `repeat`) evaluate only on the initial audio chunk of an utterance, allowing subsequent streaming chunks to pass as raw text without false triggers mid-sentence.
+- **Rule Engine `mtime` In-Memory Caching (`src/stt/postprocess.rs`)**:
+  - High-performance file timestamp (`mtime`) caching for `~/.config/voicy/rules.toml`.
+  - Replaced repetitive disk reads with metadata checks, serving rules from memory and hot-reloading upon file modification.
+- **Licensing & Header Standardization**:
+  - Added GNU General Public License Version 3 (`LICENSE`, GPL-3.0-only) to repository.
+  - Added file header banners with version and license across modules.
 - **Production `.gitignore`**:
-  - Comprehensive ignore patterns covering model weights (`*.onnx`, `*.gguf`), local agent and session directories (`.gemini/`, `.agents/`, `scratch/`, `trash/`), temporary audio caches, and editor swap files.
+  - Ignore patterns for model weights (`*.onnx`, `*.gguf`), agent directories (`.gemini/`, `.agents/`, `scratch/`, `trash/`), and audio temporary caches.
+
+### Refactored
+- **Modularized Utilities (`src/utils/`)**:
+  - Consolidated `prompts.rs`, `sound.rs`, and `usage.rs` into `src/utils/` module with clean root re-exports.
+- **Clean Naming & Module Structure**:
+  - Renamed `src/stt/audio_preprocessor.rs` $\to$ `src/stt/preprocess.rs`.
+  - Renamed `src/stt/post_processor.rs` $\to$ `src/stt/postprocess.rs`.
+  - Standardized module declarations across subdirectories with dedicated `mod.rs` files.
 
 ### Changed
 - **Punctuation Normalization**:
-  - Restored trailing punctuation trimming (`.`, `?`, `!`, `,`) before single-word command checks, preventing Whisper transcription artifacts (e.g., `"Status."`) from failing exact matches.
-- **Rule Data Structure Consolidation**:
+  - Trailing punctuation trimming (`.`, `?`, `!`, `,`) before single-word command checks, preventing transcription punctuation artifacts from failing exact rule matches.
+- **Rule Struct Consolidation**:
   - Merged identical `ExactRule` and `PrefixRule` definitions into a unified `Rule` struct.
-- **Licensing & Header Standardization**:
-  - Updated all codebase headers and metadata to **GNU General Public License Version 3 (GPL-3.0-only)**.
-  - Cleaned repository URLs to canonical format `rithikrathan/voicy.git`.
 
 ---
 

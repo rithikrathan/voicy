@@ -16,6 +16,11 @@
   <img src="https://img.shields.io/badge/Status-1.0.0_(insecure,_unoptimized)-red.svg" alt="Status">
 </p>
 
+<p align="center">
+  <a href="https://github.com/rithikrathan/voicyClient"><strong>📱 Mobile Client (voicyClient)</strong></a> &bull;
+  <a href="https://github.com/rithikrathan/mcp/tree/main/voicy-tts-mcp"><strong>🎙️ MCP Server (voicy-tts-mcp)</strong></a>
+</p>
+
 ---
 
 ## What is Voicy?
