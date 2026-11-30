@@ -25,7 +25,7 @@ impl Default for ModelProfile {
     fn default() -> Self {
         Self {
             engine: "whisper".to_string(),
-            path: PathBuf::from("models/sherpa-onnx-whisper-distil-small.en"),
+            path: PathBuf::new(),
             encoder: None,
             decoder: None,
             tokens: None,
@@ -49,10 +49,6 @@ pub struct AudioSettings {
     pub enable_peak_norm: bool,
     pub peak_target: f32,
     pub timeout_seconds: u64,
-    pub vad_model: PathBuf,
-    pub vad_min_silence_duration: f32,
-    pub vad_min_speech_duration: f32,
-    pub vad_threshold: f32,
 }
 
 impl Default for AudioSettings {
@@ -69,11 +65,6 @@ impl Default for AudioSettings {
             enable_peak_norm: true,
             peak_target: 0.90,
             timeout_seconds: 30,
-            // <question> where are these paths come from
-            vad_model: PathBuf::from("models/silero_vad.onnx"),
-            vad_min_silence_duration: 0.70,
-            vad_min_speech_duration: 0.40,
-            vad_threshold: 0.45,
         }
     }
 }
@@ -92,8 +83,7 @@ impl Default for DatasetSettings {
     fn default() -> Self {
         Self {
             audio_enabled: true,
-            // <question> where are these paths come from
-            audio_dir: PathBuf::from("dataset/audio"),
+            audio_dir: PathBuf::new(),
             embed_transcript: true,
             text_enabled: true,
             text_log_file: None,
@@ -106,11 +96,10 @@ impl Default for DatasetSettings {
 pub struct OutputSettings {
     pub typing_delay_ms: u64,
     pub copy_to_clipboard: bool,
-    // <question> will this setting conflict when the mode is target to a
     pub type_to_active_window: bool,
     pub append_to_file: bool,
     /// Path to append transcriptions for dataset collection. Set to "" or None to disable.
-    pub log_file: Option<PathBuf>,
+    pub log_file: Option<PathBuf>, //<instruction> move to dataset settings
 }
 
 impl Default for OutputSettings {
@@ -155,7 +144,7 @@ impl Default for TtsSettings {
         Self {
             engine: "phonon".to_string(),
             enabled: true,
-            model_dir: PathBuf::from("models/phonon-31m-en"),
+            model_dir: PathBuf::new(),
             default_voice: "Alba".to_string(),
         }
     }
@@ -180,8 +169,7 @@ impl Default for VoicyConfig {
             "distil-small.en".to_string(),
             ModelProfile {
                 engine: "whisper".to_string(),
-                // <question> where are these paths come from
-                path: PathBuf::from("models/sherpa-onnx-whisper-distil-small.en"),
+                path: PathBuf::new(),
                 encoder: None,
                 decoder: None,
                 tokens: None,
@@ -193,8 +181,8 @@ impl Default for VoicyConfig {
             "small.en".to_string(),
             ModelProfile {
                 engine: "whisper".to_string(),
-                // <question> where are these paths come from
-                path: PathBuf::from("models/sherpa-onnx-whisper-small.en"),
+                path: PathBuf::new(),
+                // magic models
                 encoder: Some("small.en-encoder.int8.onnx".to_string()),
                 decoder: Some("small.en-decoder.int8.onnx".to_string()),
                 tokens: Some("small.en-tokens.txt".to_string()),
@@ -204,6 +192,7 @@ impl Default for VoicyConfig {
         );
 
         Self {
+            // magic models
             active_model: "distil-small.en".to_string(),
             models,
             audio: AudioSettings::default(),
@@ -216,7 +205,8 @@ impl Default for VoicyConfig {
 }
 
 impl VoicyConfig {
-    // <question>what is this used for, will this write a default config when there is none found?
+    /// Serializes and writes current configuration to disk, current config
+    /// are like live reloading models and toggling dataset collection ... etc
     pub fn save(&self) -> Result<(), Box<dyn std::error::Error>> {
         let config_path = get_config_path();
         if let Some(parent) = config_path.parent() {
@@ -227,6 +217,7 @@ impl VoicyConfig {
         Ok(())
     }
 
+    /// Loads configuration from disk, creating and saving defaults if missing.
     pub fn load() -> Self {
         let config_path = get_config_path();
         if config_path.exists() {
@@ -273,6 +264,7 @@ impl VoicyConfig {
         VoicyConfig::default()
     }
 
+    /// Returns the active model profile and its identifier.
     pub fn get_active_model_profile(&self) -> Option<(String, ModelProfile)> {
         self.models
             .get(&self.active_model)
