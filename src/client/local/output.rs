@@ -1,3 +1,6 @@
+// WARN: risky!! and insecure:
+// Prone to Prompt Injection and command Injection
+
 use super::tmux;
 use crate::stt::postprocess;
 use crate::utils::prompts;
@@ -316,14 +319,9 @@ pub fn deliver_text_with_mode(
             } else {
                 text.to_string()
             };
-            let msg = crate::client::rain::rain::RainMessage::new("speech", &processed_text);
-            if let Ok(mut stream) =
-                std::os::unix::net::UnixStream::connect(crate::paths::get_rain_path())
-            {
-                let _ = std::io::Write::write_all(
-                    &mut stream,
-                    format!("{}\n", msg.to_json()).as_bytes(),
-                );
+            let payload = crate::client::rain::rain::RainMessage::speech(&processed_text);
+            if let Err(e) = crate::client::ipc::send_command(crate::client::ipc::Sockets::Rain, &payload) {
+                println!("[voicy] [output] Notice: Could not deliver to RAIN socket: {}", e);
             }
             return;
         }
