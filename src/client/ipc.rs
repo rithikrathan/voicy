@@ -7,16 +7,34 @@
 // Repository: git@github.com:rithikrathan/voicy.git
 // Project: voicy
 // Created: 2026-11-25
-// Description: Unix domain socket IPC for daemon control and client
-//      request-response communication
+// Description: Unix domain socket IPC for daemon control, events, and RAIN client
 // -----------------------------------------------------------------------------
 
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::paths::{get_events_socket_path, get_rain_path, get_socket_path};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sockets {
+    Voicy,
+    Events,
+    Rain,
+}
+
+impl Sockets {
+    pub fn path(&self) -> PathBuf {
+        match self {
+            Sockets::Voicy => get_socket_path(),
+            Sockets::Events => get_events_socket_path(),
+            Sockets::Rain => get_rain_path(),
+        }
+    }
+}
 
 // normal connection to the socket
 pub fn connect_or_clean(socket_path: &Path) -> Result<UnixListener, Box<dyn std::error::Error>> {
@@ -50,8 +68,14 @@ pub fn connect_or_clean(socket_path: &Path) -> Result<UnixListener, Box<dyn std:
     Ok(listener)
 }
 
-// sends the command string to the UNIX socket and returns the response
-pub fn send_command(socket_path: &Path, cmd: &str) -> Result<String, Box<dyn std::error::Error>> {
+// sends the command string to the specified socket enum and returns the response
+pub fn send_command(target: Sockets, cmd: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let socket_path = target.path();
+    send_command_to_path(&socket_path, cmd)
+}
+
+// helper to send command directly to a specific socket path
+pub fn send_command_to_path(socket_path: &Path, cmd: &str) -> Result<String, Box<dyn std::error::Error>> {
     let mut stream = UnixStream::connect(socket_path).map_err(|e| {
         format!(
             "Failed to connect to daemon at {}: {}. Is 'voicy daemon' running?",

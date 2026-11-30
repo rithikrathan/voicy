@@ -315,6 +315,25 @@ pub fn deliver_text_with_mode(
 
     append_to_dataset_log(text, log_file);
 
+    // Channel 0: Special RAIN Target Mode
+    if let Some(t) = target {
+        if t.eq_ignore_ascii_case("RAIN") {
+            println!("[voicy] [output] Delivering to special target RAIN...");
+            let processed_text = if is_btw {
+                format_btw_instruction(text)
+            } else if is_first {
+                postprocess::post_process(text)
+            } else {
+                text.to_string()
+            };
+            let msg = crate::client::RAIN::rain::RainMessage::new("speech", &processed_text);
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(crate::paths::get_rain_path()) {
+                let _ = std::io::Write::write_all(&mut stream, format!("{}\n", msg.to_json()).as_bytes());
+            }
+            return;
+        }
+    }
+
     // Channel 1: Dictation Mode (Active GUI Window typing)
     if is_dictate {
         println!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");

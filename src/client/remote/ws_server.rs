@@ -298,18 +298,18 @@ fn handle_client_message(json_str: &str, state: &SharedDaemonState) {
 fn dispatch_action(
     action: &str,
     payload: Option<&serde_json::Value>,
-    state: &SharedDaemonState,
+    _state: &SharedDaemonState,
 ) -> (bool, String) {
     let normalized = action.trim().to_lowercase();
     match normalized.as_str() {
         "stop_tts" | "stop-tts" | "tts_stop" => {
-            match crate::client::local::ipc::send_command(&state.socket_path, "STOP_TTS") {
+            match crate::client::ipc::send_command(crate::client::ipc::Sockets::Voicy, "STOP_TTS") {
                 Ok(resp) => (true, resp.trim().to_string()),
                 Err(e) => (false, e.to_string()),
             }
         }
         "queue_free" | "queue-free" | "tts_clear" | "clear_tts" => {
-            match crate::client::local::ipc::send_command(&state.socket_path, "TTS_CLEAR_AND_STOP")
+            match crate::client::ipc::send_command(crate::client::ipc::Sockets::Voicy, "TTS_CLEAR_AND_STOP")
             {
                 Ok(resp) => (true, resp.trim().to_string()),
                 Err(e) => (false, e.to_string()),
@@ -321,28 +321,28 @@ fn dispatch_action(
             } else {
                 return (false, "Missing payload for speak action".to_string());
             };
-            match crate::client::local::ipc::send_command(&state.socket_path, &cmd) {
+            match crate::client::ipc::send_command(crate::client::ipc::Sockets::Voicy, &cmd) {
                 Ok(resp) => (true, resp.trim().to_string()),
                 Err(e) => (false, e.to_string()),
             }
         }
-        "cancel" => match crate::client::local::ipc::send_command(&state.socket_path, "CANCEL") {
+        "cancel" => match crate::client::ipc::send_command(crate::client::ipc::Sockets::Voicy, "CANCEL") {
             Ok(resp) => (true, resp.trim().to_string()),
             Err(e) => (false, e.to_string()),
         },
-        "toggle" => match crate::client::local::ipc::send_command(&state.socket_path, "TOGGLE") {
+        "toggle" => match crate::client::ipc::send_command(crate::client::ipc::Sockets::Voicy, "TOGGLE") {
             Ok(resp) => (true, resp.trim().to_string()),
             Err(e) => (false, e.to_string()),
         },
         "status" => {
-            match crate::client::local::ipc::send_command(&state.socket_path, "STATUS_FULL") {
+            match crate::client::ipc::send_command(crate::client::ipc::Sockets::Voicy, "STATUS_FULL") {
                 Ok(resp) => (true, resp.trim().to_string()),
                 Err(e) => (false, e.to_string()),
             }
         }
         custom => {
             // Forward any other custom or raw daemon commands
-            match crate::client::local::ipc::send_command(&state.socket_path, custom) {
+            match crate::client::ipc::send_command(crate::client::ipc::Sockets::Voicy, custom) {
                 Ok(resp) => (true, resp.trim().to_string()),
                 Err(e) => (false, format!("Unknown action '{}': {}", custom, e)),
             }

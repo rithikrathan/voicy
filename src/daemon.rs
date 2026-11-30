@@ -6,8 +6,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::client::local::{broadcaster, ipc, output, sink, TargetState};
+use crate::client::ipc;
+use crate::client::local::{broadcaster, output, sink, TargetState};
 use crate::client::remote::ws_server;
+use crate::client::RAIN::rain::RainBroadcaster;
 use crate::config;
 use crate::stt::{self, audio, preprocess};
 use crate::tts;
@@ -373,6 +375,12 @@ pub fn run_daemon(
         eprintln!("[voicy] Warning: Failed to start event broadcaster: {}", e);
     }
 
+    // Initialize RAIN dedicated socket
+    let rain_broadcaster = Arc::new(RainBroadcaster::new());
+    if let Err(e) = rain_broadcaster.start() {
+        eprintln!("[voicy] Warning: Failed to start RAIN broadcaster: {}", e);
+    }
+
     // 3. Worker Channel & State
     let (tx, rx): (Sender<SttWorkerTask>, Receiver<SttWorkerTask>) = mpsc::channel();
     let is_transcribing = Arc::new(AtomicBool::new(false));
@@ -520,8 +528,8 @@ pub fn run_daemon(
         let base_cmd = clean_cmd.as_str();
 
         if base_cmd == "TARGET:RAIN" {
-            println!("[voicy] Rain target signal received! Broadcasting special message.");
-            event_broadcaster.broadcast_raw("{\"hala rain!\"}");
+            println!("[voicy] [RAIN] Rain target signal received! Sending greeting across RAIN socket.");
+            rain_broadcaster.send_greeting();
             let _ = stream.write_all(b"{\"hala rain!\"}\n");
             let _ = stream.flush();
             continue;

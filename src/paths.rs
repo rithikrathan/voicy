@@ -13,6 +13,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+pub const DEFAULT_RAIN_NAME: &str = "RAIN.sock"; // special ipc for our PROJECT RAIN
 pub const DEFAULT_SOCKET_NAME: &str = "voicy.sock";
 pub const DEFAULT_EVENTS_SOCKET: &str = "voicy-events.sock";
 pub const DEFAULT_TARGETS_FILENAME: &str = "targets.json";
@@ -27,6 +28,10 @@ pub fn get_runtime_dir() -> PathBuf {
     };
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+pub fn get_rain_path() -> PathBuf {
+    get_runtime_dir().join(DEFAULT_RAIN_NAME)
 }
 
 pub fn get_socket_path() -> PathBuf {
@@ -51,7 +56,7 @@ pub fn get_config_dir() -> PathBuf {
     } else if let Ok(home) = std::env::var("HOME") {
         PathBuf::from(home).join(".config").join("voicy")
     } else {
-        PathBuf::from(".config/voicy")
+        PathBuf::from("/etc/voicy")
     }
 }
 

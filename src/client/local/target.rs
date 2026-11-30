@@ -8,16 +8,28 @@ use crate::paths::get_runtime_target_file_path;
 pub struct TargetState {
     pub target: Option<String>,
     #[serde(default)]
-    pub slots: HashMap<u8, String>,
+    pub slots: HashMap<u8, String>, // 256 targets?
 }
 
 impl TargetState {
     pub fn load() -> Self {
         let runtime_path = get_runtime_target_file_path();
         if runtime_path.exists() {
-            if let Ok(content) = fs::read_to_string(&runtime_path) {
-                if let Ok(state) = serde_json::from_str::<TargetState>(&content) {
-                    return state;
+            match fs::read_to_string(&runtime_path) {
+                Ok(content) => match serde_json::from_str::<TargetState>(&content) {
+                    Ok(state) => return state,
+                    Err(e) => println!(
+                        "[voicy] Warning: Failed to parse {}: {}",
+                        runtime_path.display(),
+                        e
+                    ),
+                },
+                Err(e) => {
+                    println!(
+                        "[voicy] Warning: Failed to read {}: {}",
+                        runtime_path.display(),
+                        e
+                    )
                 }
             }
         }
@@ -25,12 +37,32 @@ impl TargetState {
     }
 
     pub fn save(&self) {
-        if let Ok(json_str) = serde_json::to_string_pretty(self) {
-            let runtime_path = get_runtime_target_file_path();
-            if let Some(parent) = runtime_path.parent() {
-                let _ = fs::create_dir_all(parent);
+        let runtime_path = get_runtime_target_file_path();
+        let json_str = match serde_json::to_string_pretty(self) {
+            Ok(s) => s,
+            Err(e) => {
+                println!("[voicy] Warning: Failed to serialize target state: {}", e);
+                return;
             }
-            let _ = fs::write(&runtime_path, &json_str);
+        };
+
+        if let Some(parent) = runtime_path.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                println!(
+                    "[voicy] Warning: Failed to create runtime dir {}: {}",
+                    parent.display(),
+                    e
+                );
+                return;
+            }
+        }
+
+        if let Err(e) = fs::write(&runtime_path, &json_str) {
+            println!(
+                "[voicy] Warning: Failed to write {}: {}",
+                runtime_path.display(),
+                e
+            );
         }
     }
 
@@ -43,32 +75,16 @@ impl TargetState {
         match target {
             Some(t) if !t.is_empty() && t != "none" => {
                 self.slots.insert(slot, t.to_string());
-                if slot == 0 {
-                    self.slots.insert(10, t.to_string());
-                } else if slot == 10 {
-                    self.slots.insert(0, t.to_string());
-                }
             }
             _ => {
                 self.slots.remove(&slot);
-                if slot == 0 {
-                    self.slots.remove(&10);
-                } else if slot == 10 {
-                    self.slots.remove(&0);
-                }
             }
         }
         self.save();
     }
 
     pub fn get_slot(&self, slot: u8) -> Option<&String> {
-        if slot == 0 {
-            self.slots.get(&0).or_else(|| self.slots.get(&10))
-        } else if slot == 10 {
-            self.slots.get(&10).or_else(|| self.slots.get(&0))
-        } else {
-            self.slots.get(&slot)
-        }
+        self.slots.get(&slot)
     }
 
     pub fn clear_all(&mut self) {

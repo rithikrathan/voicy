@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: main.rs
-// Version: 1.0.0 (insecure, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Main, Program entry point, handles cli args parsing and routing
-// -----------------------------------------------------------------------------
-
 pub mod client;
 pub mod config;
 pub mod daemon;
@@ -18,7 +6,8 @@ pub mod stt;
 pub mod tts;
 pub mod utils;
 
-use client::local::{ipc, tmux};
+use client::ipc::{self, Sockets};
+use client::local::tmux;
 use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
@@ -160,7 +149,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref s) = slot_str {
                 cmd = format!("{}:{}", cmd, s);
             }
-            match ipc::send_command(&socket_path, &cmd) {
+            match ipc::send_command(Sockets::Voicy, &cmd) {
                 Ok(resp) => {
                     let r = resp.trim();
                     if r == "recording" {
@@ -174,7 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
         }
-        Commands::Stop => match ipc::send_command(&socket_path, "STOP") {
+        Commands::Stop => match ipc::send_command(Sockets::Voicy, "STOP") {
             Ok(resp) => {
                 let r = resp.trim();
                 if r == "queued" {
@@ -199,7 +188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref s) = slot_str {
                 cmd = format!("{}:{}", cmd, s);
             }
-            match ipc::send_command(&socket_path, &cmd) {
+            match ipc::send_command(Sockets::Voicy, &cmd) {
                 Ok(resp) => {
                     let r = resp.trim();
                     if r == "recording" {
@@ -213,7 +202,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
         }
-        Commands::Cancel => match ipc::send_command(&socket_path, "CANCEL") {
+        Commands::Cancel => match ipc::send_command(Sockets::Voicy, "CANCEL") {
             Ok(resp) => {
                 let r = resp.trim();
                 if r == "canceled_recording" {
@@ -234,7 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rain,
         } => {
             if rain {
-                match ipc::send_command(&socket_path, "TARGET:RAIN") {
+                match ipc::send_command(Sockets::Voicy, "TARGET:RAIN") {
                     Ok(resp) => print!("{}", resp),
                     Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
                 }
@@ -264,7 +253,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 };
                 if let Some(cmd) = special {
-                    match ipc::send_command(&socket_path, cmd) {
+                    match ipc::send_command(Sockets::Voicy, cmd) {
                         Ok(resp) => print!("{}", resp),
                         Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
                     }
@@ -306,14 +295,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             };
 
-            match ipc::send_command(&socket_path, &cmd) {
+            match ipc::send_command(Sockets::Voicy, &cmd) {
                 Ok(resp) => print!("{}", resp),
                 Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
         }
         Commands::Status { short, json } => {
             let cmd = if short { "STATUS" } else { "STATUS_FULL" };
-            match ipc::send_command(&socket_path, cmd) {
+            match ipc::send_command(Sockets::Voicy, cmd) {
                 Ok(resp) => {
                     let r = resp.trim();
                     if short {
@@ -340,7 +329,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             volume,
         } => {
             if queue_free {
-                match ipc::send_command(&socket_path, "TTS_CLEAR_AND_STOP") {
+                match ipc::send_command(Sockets::Voicy, "TTS_CLEAR_AND_STOP") {
                     Ok(resp) => {
                         let r = resp.trim();
                         if r != "ok" {
@@ -350,7 +339,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
                 }
             } else if stop {
-                match ipc::send_command(&socket_path, "STOP_TTS") {
+                match ipc::send_command(Sockets::Voicy, "STOP_TTS") {
                     Ok(resp) => {
                         let r = resp.trim();
                         if r != "ok" {
@@ -366,7 +355,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "volume": volume,
                 });
                 let cmd = format!("SPEAK:{}", payload);
-                match ipc::send_command(&socket_path, &cmd) {
+                match ipc::send_command(Sockets::Voicy, &cmd) {
                     Ok(resp) => {
                         let r = resp.trim();
                         if r != "ok" {
@@ -390,7 +379,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "volume": volume,
             });
             let cmd = format!("SPEAK:{}", payload);
-            match ipc::send_command(&socket_path, &cmd) {
+            match ipc::send_command(Sockets::Voicy, &cmd) {
                 Ok(resp) => {
                     let r = resp.trim();
                     if r != "ok" {
@@ -400,7 +389,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
         }
-        Commands::StopTts => match ipc::send_command(&socket_path, "STOP_TTS") {
+        Commands::StopTts => match ipc::send_command(Sockets::Voicy, "STOP_TTS") {
             Ok(resp) => {
                 let r = resp.trim();
                 if r != "ok" {
@@ -409,7 +398,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
         },
-        Commands::ListVoices => match ipc::send_command(&socket_path, "LIST_VOICES") {
+        Commands::ListVoices => match ipc::send_command(Sockets::Voicy, "LIST_VOICES") {
             Ok(resp) => {
                 println!("{}", resp.trim());
             }
@@ -431,7 +420,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            match ipc::send_command(&socket_path, cmd) {
+            match ipc::send_command(Sockets::Voicy, cmd) {
                 Ok(resp) => {
                     let r = resp.trim();
                     if sub == "status" {
@@ -458,7 +447,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            match ipc::send_command(&socket_path, &cmd) {
+            match ipc::send_command(Sockets::Voicy, &cmd) {
                 Ok(resp) => print!("{}", resp),
                 Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
@@ -468,7 +457,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(ref n) => format!("MODEL:{}", n.trim()),
                 None => "MODEL".to_string(),
             };
-            match ipc::send_command(&socket_path, &cmd) {
+            match ipc::send_command(Sockets::Voicy, &cmd) {
                 Ok(resp) => print!("{}", resp),
                 Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
@@ -478,11 +467,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn watch_daemon_status(socket_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+fn watch_daemon_status(_socket_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut last_state = String::new();
 
     loop {
-        let current_state = match ipc::send_command(socket_path, "STATUS") {
+        let current_state = match ipc::send_command(Sockets::Voicy, "STATUS") {
             Ok(s) => s.trim().to_string(),
             Err(_) => "offline".to_string(),
         };
