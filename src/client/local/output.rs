@@ -1,9 +1,12 @@
 // WARN: risky!! and insecure:
 // Prone to Prompt Injection and command Injection
+
 // BUG: SINCE we are sending the chunks directly to be typed, we cant actually undo
 // if we cancell the recording session and other chunks are already processed
 // so the right thing to do is to push all chunks at once so that if cancelled
 // they all go to trash.
+// BUG:
+// 1. chunks are not spearated by space so its merged as one
 
 use super::tmux;
 use crate::stt::postprocess;

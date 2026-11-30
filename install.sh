@@ -153,8 +153,8 @@ fi
 # 8. Install assets
 echo "Installing assets to $SHARE_DIR..."
 mkdir -p "$SHARE_DIR/ui"
-cp -a src/assets/ui/* "$SHARE_DIR/ui/" 2>/dev/null || true
-cp -a src/assets/voices.json "$SHARE_DIR/" 2>/dev/null || true
+cp -a assets/ui/* "$SHARE_DIR/ui/" 2>/dev/null || true
+cp -a assets/voices.json "$SHARE_DIR/" 2>/dev/null || true
 
 # 9. Copy shared libraries
 echo "Setting up runtime shared libraries..."

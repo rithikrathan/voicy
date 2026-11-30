@@ -1,7 +1,7 @@
 # Rust build artifacts
 /target
 Cargo.lock
-/src/assets/trash/
+/assets/trash/
 /examples/
 /docs/
 
@@ -22,7 +22,7 @@ trash/dataset
 *.bin
 models/
 dataset/
-src/assets/*.mp3
+assets/*.mp3
 
 # Runtime, sockets & PIDs
 *.sock

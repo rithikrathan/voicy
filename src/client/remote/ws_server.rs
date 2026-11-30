@@ -1,4 +1,4 @@
-// INFO:  will be changed based on the changes made to the client not in scope
+// INFO:  will be changed based on the changes made to the client so this file is  not in scope
 // for this cleanup
 
 use serde::{Deserialize, Serialize};

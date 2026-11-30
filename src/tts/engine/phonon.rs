@@ -1,15 +1,4 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: phonon.rs
-// Version: 1.0.0 (insecure, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Phonon-31M TTS engine manager with multi-voice synthesis and lookahead pipelining
-// -----------------------------------------------------------------------------
-
+use crate::client::local::sink::{pause_media, resume_media};
 use ptts::checkpoint::read_config;
 use ptts::preprocess::Lang;
 use ptts::synth::{SpeechOptions, Synth};
@@ -20,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use crate::client::local::sink::{pause_media, resume_media};
 
 struct SynthesisJob {
     id: u64,
@@ -57,8 +45,8 @@ impl TtsManager {
         let voices_dir = model_dir.join("voices");
 
         let cfg = read_config(&config_path)?;
-        let mut builder = Synth::builder(cfg, &model_path, Lang::En)
-            .tokenizer_file(&tokenizer_path);
+        let mut builder =
+            Synth::builder(cfg, &model_path, Lang::En).tokenizer_file(&tokenizer_path);
 
         if default_voice_path.exists() {
             builder = builder.add_voice("default", &default_voice_path);
@@ -96,7 +84,8 @@ impl TtsManager {
         // Pipeline channels:
         // Client -> synth_tx -> [Synthesis Thread] -> playback_tx -> [Playback Thread]
         let (synth_tx, synth_rx): (Sender<SynthesisJob>, Receiver<SynthesisJob>) = mpsc::channel();
-        let (playback_tx, playback_rx): (Sender<PlaybackJob>, Receiver<PlaybackJob>) = mpsc::channel();
+        let (playback_tx, playback_rx): (Sender<PlaybackJob>, Receiver<PlaybackJob>) =
+            mpsc::channel();
 
         // 1. Pipeline Stage 1: Synthesis Thread (Synthesizes ahead into playback channel)
         let s_clone = Arc::clone(&synth_arc);
@@ -107,7 +96,10 @@ impl TtsManager {
             while let Ok(job) = synth_rx.recv() {
                 // Check if cancelled before starting synthesis
                 if job.id <= cancel_synth_clone.load(Ordering::SeqCst) {
-                    println!("[voicy] [tts] Skipping cancelled job #{} before synthesis.", job.id);
+                    println!(
+                        "[voicy] [tts] Skipping cancelled job #{} before synthesis.",
+                        job.id
+                    );
                     continue;
                 }
 
@@ -130,13 +122,17 @@ impl TtsManager {
                     post_process: None,
                 };
 
-                println!("[voicy] [tts] [pipeline] Synthesizing speech #{} ahead: \"{}\"...", job.id, job.text);
+                println!(
+                    "[voicy] [tts] [pipeline] Synthesizing speech #{} ahead: \"{}\"...",
+                    job.id, job.text
+                );
 
                 let synth_res: Result<(Vec<f32>, u32), String> = {
                     match s_clone.lock() {
                         Ok(synth) => {
                             let sr = synth.sample_rate();
-                            synth.say_with(&cleaned, &opts)
+                            synth
+                                .say_with(&cleaned, &opts)
                                 .map(|pcm| (pcm, sr))
                                 .map_err(|e| e.to_string())
                         }
@@ -146,7 +142,10 @@ impl TtsManager {
 
                 // Check again if cancelled while synthesizing
                 if job.id <= cancel_synth_clone.load(Ordering::SeqCst) {
-                    println!("[voicy] [tts] Discarding synthesized job #{} due to cancellation.", job.id);
+                    println!(
+                        "[voicy] [tts] Discarding synthesized job #{} due to cancellation.",
+                        job.id
+                    );
                     continue;
                 }
 
@@ -187,7 +186,10 @@ impl TtsManager {
             let (_stream, stream_handle) = match OutputStream::try_default() {
                 Ok(res) => res,
                 Err(e) => {
-                    eprintln!("[voicy] [tts] Fatal: Could not open default audio output stream: {}", e);
+                    eprintln!(
+                        "[voicy] [tts] Fatal: Could not open default audio output stream: {}",
+                        e
+                    );
                     return;
                 }
             };
@@ -215,7 +217,10 @@ impl TtsManager {
                 };
 
                 if job.id <= cancel_play_clone.load(Ordering::SeqCst) {
-                    println!("[voicy] [tts] Discarding queued playback for job #{}.", job.id);
+                    println!(
+                        "[voicy] [tts] Discarding queued playback for job #{}.",
+                        job.id
+                    );
                     continue;
                 }
 
@@ -258,7 +263,7 @@ impl TtsManager {
 
                 let source = rodio::buffer::SamplesBuffer::new(1, job.sample_rate, job.samples);
                 sink.append(source);
-                
+
                 // Sleep until end, but honor dynamic pause
                 while !sink.empty() {
                     if is_paused_clone.load(Ordering::SeqCst) {
@@ -357,7 +362,10 @@ impl TtsManager {
         }
         self.is_speaking.store(false, Ordering::SeqCst);
         resume_media();
-        println!("[voicy] [tts] Cancelled and cleared all TTS jobs up to #{}.", latest_id);
+        println!(
+            "[voicy] [tts] Cancelled and cleared all TTS jobs up to #{}.",
+            latest_id
+        );
     }
 
     pub fn is_speaking(&self) -> bool {
@@ -420,7 +428,10 @@ pub fn strip_markdown(text: &str) -> String {
         if clean_line.starts_with('>') {
             clean_line = clean_line.trim_start_matches('>').trim_start();
         }
-        if clean_line.starts_with("- ") || clean_line.starts_with("* ") || clean_line.starts_with("+ ") {
+        if clean_line.starts_with("- ")
+            || clean_line.starts_with("* ")
+            || clean_line.starts_with("+ ")
+        {
             clean_line = &clean_line[2..];
         }
 

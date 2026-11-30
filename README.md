@@ -160,7 +160,7 @@ default_voice = "Alba"
 
 ## Sound Effects & Copyright Notice
 
-The UI audio cues included in `src/assets/ui/` (`agentPop.mp3`, `delivered.mp3`, `timeout.mp3`) were collected from royalty-free public domain and Creative Commons community sound libraries (Pixabay, Freesound). 
+The UI audio cues included in `assets/ui/` (`agentPop.mp3`, `delivered.mp3`, `timeout.mp3`) were collected from royalty-free public domain and Creative Commons community sound libraries (Pixabay, Freesound). 
 
 Because I renamed the files during initial prototyping, I lost the original creator links and author tags. 
 

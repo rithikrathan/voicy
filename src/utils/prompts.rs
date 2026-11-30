@@ -12,6 +12,7 @@
 
 pub const DEFAULT_AGENT_RULES_PATH: &str = "~/.config/voicy/agent_rules.md";
 
+// BUG: things cut off
 pub const VOICY_SUFFIX: &str = "respond with the voicy mcp if configured, if not or the mcp failed dont try fixing it just use the \"voicy speak\" command which is already in ~/.local/bin/ for globall use";
 
 pub const PROMPT_STATUS: &str = "whats the status?";

@@ -129,9 +129,5 @@ impl Drop for EventBroadcaster {
 }
 
 pub fn get_events_socket_path() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime_dir).join(DEFAULT_EVENTS_SOCKET)
-    } else {
-        PathBuf::from("/tmp").join(DEFAULT_EVENTS_SOCKET)
-    }
+    crate::paths::get_events_socket_path()
 }

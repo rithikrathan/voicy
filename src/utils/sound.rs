@@ -26,7 +26,7 @@ fn get_sound_path(filename: &str) -> PathBuf {
             return path;
         }
     }
-    PathBuf::from("src/assets/ui").join(filename)
+    PathBuf::from("assets/ui").join(filename)
 }
 
 fn load_sound_bytes(filename: &str) -> Option<Vec<u8>> {

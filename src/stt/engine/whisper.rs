@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: whisper.rs
-// Version: 1.0.0 (insecure, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Offline Whisper STT engine wrapper using sherpa-rs ONNX runtime
-// -----------------------------------------------------------------------------
-
 #![allow(dead_code)]
 
 use crate::config::ModelProfile;
@@ -110,7 +98,7 @@ impl crate::stt::SttEngine for WhisperEngine {
     }
 }
 
-fn find_model_file(dir: &Path, kind: &str) -> Option<PathBuf> {
+pub(crate) fn find_model_file(dir: &Path, kind: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     let mut best_int8 = None;
     let mut fallback = None;
@@ -129,7 +117,7 @@ fn find_model_file(dir: &Path, kind: &str) -> Option<PathBuf> {
     best_int8.or(fallback)
 }
 
-fn find_tokens_file(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_tokens_file(dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();

@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::client::local::{broadcaster, ipc, output, sink};
+use crate::client::local::{broadcaster, ipc, output, sink, TargetState};
 use crate::client::remote::ws_server;
 use crate::config;
 use crate::stt::{self, audio, preprocess};
@@ -14,7 +14,7 @@ use crate::tts;
 use crate::utils::{sound, usage};
 
 const SHARE_VOICES_JSON_PATH: &str = ".local/share/voicy/assets/voices.json";
-const LOCAL_VOICES_JSON_PATH: &str = "src/assets/voices.json";
+const LOCAL_VOICES_JSON_PATH: &str = "assets/voices.json";
 const WS_PORT: u16 = 9099; // make this configurable
 
 // speech to text worker
@@ -326,7 +326,16 @@ pub fn run_daemon(
 
     // 1. Load Configuration, config.toml
     let mut voicy_cfg = config::VoicyConfig::load();
-    let (model_name, mut model_profile) = voicy_cfg.get_active_model_profile();
+    let (model_name, mut model_profile) = match voicy_cfg.get_active_model_profile() {
+        Some((name, prof)) => (name, prof),
+        None => {
+            eprintln!(
+                "[voicy] Fatal: Active model '{}' is not defined in config.toml.",
+                voicy_cfg.active_model
+            );
+            std::process::exit(1);
+        }
+    };
     if let Some(dir) = custom_model_dir {
         println!(
             "[voicy] Overriding model directory with CLI flag: {}",
@@ -334,6 +343,19 @@ pub fn run_daemon(
         );
         model_profile.path = dir;
     }
+
+    // Startup validation: strictly verify model files and exit immediately if missing
+    if let Err(missing) = stt::validate_model_files(&model_profile) {
+        eprintln!(
+            "[voicy] Fatal: Active model '{}' validation failed. Missing files:",
+            model_name
+        );
+        for item in &missing {
+            eprintln!("  - {}", item);
+        }
+        std::process::exit(1);
+    }
+
     println!("[voicy] Active model selected: '{}'", model_name);
     let mut active_model_name = model_name.clone();
     let dataset_settings = Arc::new(Mutex::new(voicy_cfg.dataset.clone()));
@@ -352,7 +374,7 @@ pub fn run_daemon(
     let task_counter = Arc::new(AtomicU64::new(0));
     let canceled_task_id = Arc::new(AtomicU64::new(0));
     // Targets persist in XDG_RUNTIME_DIR across daemon restarts, but clear on PC reboot (tmpfs)
-    let initial_target_state = config::TargetState::load();
+    let initial_target_state = TargetState::load();
     let active_target = Arc::new(Mutex::new(initial_target_state.target));
 
     let shared_state = Arc::new(ws_server::SharedDaemonState {
@@ -500,7 +522,7 @@ pub fn run_daemon(
         }
 
         if base_cmd == "TARGET:CLR_ALL" {
-            let mut state = config::TargetState::load();
+            let mut state = TargetState::load();
             state.clear_all();
             {
                 let mut lock = active_target.lock().unwrap();
@@ -519,7 +541,7 @@ pub fn run_daemon(
         }
 
         if base_cmd == "TARGET:LIST" {
-            let state = config::TargetState::load();
+            let state = TargetState::load();
             let mut lines = Vec::new();
             match &state.target {
                 Some(t) => lines.push(format!("Primary: {}", t)),
@@ -541,7 +563,7 @@ pub fn run_daemon(
         }
 
         if base_cmd.starts_with("TARGET") {
-            let mut state = config::TargetState::load();
+            let mut state = TargetState::load();
             let mut parts = base_cmd.splitn(2, ':');
             let _ = parts.next();
             if let Some(new_target) = parts.next() {
@@ -615,7 +637,7 @@ pub fn run_daemon(
         match base_cmd {
             "START" => {
                 if let Some(slot) = slot_opt {
-                    let state = config::TargetState::load();
+                    let state = TargetState::load();
                     if state.get_slot(slot).is_none() {
                         let msg = format!("There are no targets attached to target {}.", slot);
                         println!("[voicy] {}", msg);
@@ -740,7 +762,7 @@ pub fn run_daemon(
                     let _ = stream.flush();
                 } else {
                     if let Some(slot) = slot_opt {
-                        let state = config::TargetState::load();
+                        let state = TargetState::load();
                         if state.get_slot(slot).is_none() {
                             let msg = format!("There are no targets attached to target {}.", slot);
                             println!("[voicy] {}", msg);
@@ -943,7 +965,7 @@ pub fn run_daemon(
                     .map(|t| t.get_current_voice())
                     .unwrap_or_else(|| voicy_cfg.tts.default_voice.clone());
 
-                let target_state = config::TargetState::load();
+                let target_state = TargetState::load();
                 let memory_usage =
                     usage::get_usage_summary(&model_profile.path, &voicy_cfg.tts.model_dir);
 
@@ -1050,10 +1072,16 @@ pub fn run_daemon(
             cmd if cmd.starts_with("MODEL:") => {
                 let target_name = cmd.strip_prefix("MODEL:").unwrap_or("").trim();
                 if let Some(profile) = voicy_cfg.models.get(target_name).cloned() {
-                    if !profile.path.exists() {
+                    // Hot-swap validation: if files are missing, fall back to previous model and report error
+                    if let Err(missing) = stt::validate_model_files(&profile) {
+                        let missing_list = missing.join(", ");
+                        eprintln!(
+                            "[voicy] Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.",
+                            target_name, missing_list, active_model_name
+                        );
                         let msg = format!(
-                            "Error: Model path '{}' does not exist.\n",
-                            profile.path.display()
+                            "Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.\n",
+                            target_name, missing_list, active_model_name
                         );
                         let _ = stream.write_all(msg.as_bytes());
                         let _ = stream.flush();
@@ -1086,7 +1114,14 @@ pub fn run_daemon(
                             let _ = stream.write_all(msg.as_bytes());
                         }
                         Ok(Err(e)) => {
-                            let msg = format!("Failed to reload model '{}': {}\n", target_name, e);
+                            let msg = format!(
+                                "Failed to reload model '{}': {}. Falling back to active model '{}'.\n",
+                                target_name, e, active_model_name
+                            );
+                            eprintln!(
+                                "[voicy] Failed to reload model '{}': {}. Falling back to active model '{}'.",
+                                target_name, e, active_model_name
+                            );
                             let _ = stream.write_all(msg.as_bytes());
                         }
                         Err(e) => {
@@ -1095,7 +1130,14 @@ pub fn run_daemon(
                         }
                     }
                 } else {
-                    let msg = format!("Error: Model '{}' not found in config.toml.\n", target_name);
+                    let msg = format!(
+                        "Error: Model '{}' not found in config.toml. Falling back to active model '{}'.\n",
+                        target_name, active_model_name
+                    );
+                    eprintln!(
+                        "[voicy] Model '{}' not found in config.toml. Falling back to active model '{}'.",
+                        target_name, active_model_name
+                    );
                     let _ = stream.write_all(msg.as_bytes());
                 }
                 let _ = stream.flush();

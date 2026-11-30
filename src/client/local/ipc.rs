@@ -7,7 +7,8 @@
 // Repository: git@github.com:rithikrathan/voicy.git
 // Project: voicy
 // Created: 2026-11-25
-// Description: Basic unix socket stuff
+// Description: Unix domain socket IPC for daemon control and client
+//      request-response communication
 // -----------------------------------------------------------------------------
 
 use std::fs;

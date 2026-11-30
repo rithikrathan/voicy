@@ -11,8 +11,9 @@
 // -----------------------------------------------------------------------------
 
 pub mod client;
-mod config;
+pub mod config;
 pub mod daemon;
+pub mod paths;
 pub mod stt;
 pub mod tts;
 pub mod utils;
@@ -141,7 +142,7 @@ enum Commands {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let socket_path = config::get_socket_path();
+    let socket_path = paths::get_socket_path();
 
     match cli.command {
         Commands::Daemon { model_dir } => {
