@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: main.rs
+// Version: 1.0.0 (insecure, unoptimized, untested)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: Main CLI entry point, argument parsing, and command routing
+// -----------------------------------------------------------------------------
+
 pub mod client;
 pub mod config;
 pub mod daemon;
@@ -6,17 +18,17 @@ pub mod stt;
 pub mod tts;
 pub mod utils;
 
+use clap::{Parser, Subcommand};
 use client::ipc::{self, Sockets};
 use client::local::tmux;
-use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Parser)]
 #[command(name = "voicy")]
-#[command(author = "Rathan")]
-#[command(version = "0.2.0")]
+#[command(author = "RITHIK RATHAN C. <github.com/rithikrathan>")]
+#[command(version = "1.0.0")]
 #[command(
     about = "i speak, this type, agent type, this speak",
     long_about = None
@@ -223,7 +235,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rain,
         } => {
             if rain {
-                match ipc::send_command(Sockets::Voicy, "TARGET:RAIN") {
+                match ipc::send_command(Sockets::Rain, "TARGET:RAIN") {
                     Ok(resp) => print!("{}", resp),
                     Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
                 }
@@ -243,6 +255,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            // misnomer for using "destination" for "clra" not a destination
+            // voicy target <destination>=clra <slot>=None
             if let Some(ref dest) = destination {
                 let trimmed = dest.trim();
                 let special = if trimmed.eq_ignore_ascii_case("clra") {

@@ -13,6 +13,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 // TODO: fix the spacing issue with the status printing of the slot targets
+// need better status stats
 
 /// Prints the detailed human-readable status
 pub fn print_status(val: &Value) {

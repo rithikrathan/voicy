@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use crate::client::ipc;
 use crate::client::local::{broadcaster, output, sink, TargetState};
+use crate::client::rain::rain::RainBroadcaster;
 use crate::client::remote::ws_server;
-use crate::client::RAIN::rain::RainBroadcaster;
 use crate::config;
 use crate::stt::{self, audio, preprocess};
 use crate::tts;
@@ -23,9 +23,6 @@ const WS_PORT: u16 = 9099; // make this configurable
 enum SttWorkerTask {
     TranscribeChunk {
         samples: Vec<f32>,
-        is_dictate: bool,
-        is_btw: bool,
-        target_override: Option<String>,
         task_id: u64,
     },
     CommitSession {
@@ -108,9 +105,6 @@ fn start_stt_worker(
 
                 SttWorkerTask::TranscribeChunk {
                     samples: raw_samples,
-                    is_dictate,
-                    is_btw,
-                    target_override,
                     task_id,
                 } => {
                     // Cancellation check
@@ -170,39 +164,8 @@ fn start_stt_worker(
                                     trimmed
                                 );
                             } else {
-                                let is_first = session_transcript.is_empty();
                                 session_transcript.push(trimmed.to_string());
-                                let formatted_text = format!("{} ", trimmed);
                                 println!("[voicy] [worker] Chunk Result: \"{}\"", trimmed);
-
-                                if !is_btw {
-                                    let effective_target = match target_override.as_deref() {
-                                        Some(t) => Some(t.to_string()),
-                                        None => active_target.lock().ok().and_then(|t| t.clone()),
-                                    };
-                                    let target_str = effective_target.as_deref();
-
-                                    let (text_enabled, text_log) = {
-                                        let d = dataset_settings.lock().unwrap();
-                                        (d.text_enabled, d.log_file.clone())
-                                    };
-                                    let effective_log: Option<PathBuf> = if text_enabled {
-                                        text_log.or_else(|| log_file.clone())
-                                    } else {
-                                        None
-                                    };
-
-                                    is_typing.store(true, Ordering::SeqCst);
-                                    output::deliver_text(
-                                        &formatted_text,
-                                        is_dictate,
-                                        target_str,
-                                        effective_log.as_deref(),
-                                        is_first,
-                                        false,
-                                    );
-                                    is_typing.store(false, Ordering::SeqCst);
-                                }
                             }
                         }
                         Err(e) => {
@@ -263,7 +226,10 @@ fn start_stt_worker(
                         );
 
                         // Save audio dataset sample if audio_enabled
-                        if audio_enabled && !audio_dir.as_os_str().is_empty() && !session_samples.is_empty() {
+                        if audio_enabled
+                            && !audio_dir.as_os_str().is_empty()
+                            && !session_samples.is_empty()
+                        {
                             match output::save_audio_sample_with_metadata(
                                 &session_samples,
                                 16000,
@@ -291,20 +257,18 @@ fn start_stt_worker(
                         // Copy full accumulated session to clipboard
                         output::copy_to_clipboard(trimmed_session);
 
-                        // If in BTW mode, deliver the formatted /btw message before pressing enter
-                        if is_btw {
-                            is_typing.store(true, Ordering::SeqCst);
-                            output::deliver_text_with_mode(
-                                trimmed_session,
-                                is_dictate,
-                                true,
-                                true,
-                                target_str,
-                                effective_log.as_deref(),
-                                false,
-                            );
-                            is_typing.store(false, Ordering::SeqCst);
-                        }
+                        // Deliver full accumulated session text
+                        is_typing.store(true, Ordering::SeqCst);
+                        output::deliver_text_with_mode(
+                            trimmed_session,
+                            is_dictate,
+                            is_btw,
+                            true,
+                            target_str,
+                            effective_log.as_deref(),
+                            false,
+                        );
+                        is_typing.store(false, Ordering::SeqCst);
                     }
 
                     // Press Enter on target window / tmux pane
@@ -528,7 +492,9 @@ pub fn run_daemon(
         let base_cmd = clean_cmd.as_str();
 
         if base_cmd == "TARGET:RAIN" {
-            println!("[voicy] [RAIN] Rain target signal received! Sending greeting across RAIN socket.");
+            println!(
+                "[voicy] [RAIN] Rain target signal received! Sending greeting across RAIN socket."
+            );
             rain_broadcaster.send_greeting();
             let _ = stream.write_all(b"{\"hala rain!\"}\n");
             let _ = stream.flush();
@@ -689,18 +655,12 @@ pub fn run_daemon(
 
                             let tx_worker = tx.clone();
                             let tc = Arc::clone(&task_counter);
-                            let dictate_mode = active_recording_is_dictate;
-                            let btw_mode = active_recording_is_btw;
-                            let target_override = active_recording_target.clone();
 
                             vad_forwarder_thread = Some(std::thread::spawn(move || {
                                 while let Ok(chunk) = chunk_rx.recv() {
                                     let tid = tc.fetch_add(1, Ordering::SeqCst) + 1;
                                     let _ = tx_worker.send(SttWorkerTask::TranscribeChunk {
                                         samples: chunk,
-                                        is_dictate: dictate_mode,
-                                        is_btw: btw_mode,
-                                        target_override: target_override.clone(),
                                         task_id: tid,
                                     });
                                 }
@@ -813,18 +773,12 @@ pub fn run_daemon(
 
                             let tx_worker = tx.clone();
                             let tc = Arc::clone(&task_counter);
-                            let dictate_mode = active_recording_is_dictate;
-                            let btw_mode = active_recording_is_btw;
-                            let target_override = active_recording_target.clone();
 
                             vad_forwarder_thread = Some(std::thread::spawn(move || {
                                 while let Ok(chunk) = chunk_rx.recv() {
                                     let tid = tc.fetch_add(1, Ordering::SeqCst) + 1;
                                     let _ = tx_worker.send(SttWorkerTask::TranscribeChunk {
                                         samples: chunk,
-                                        is_dictate: dictate_mode,
-                                        is_btw: btw_mode,
-                                        target_override: target_override.clone(),
                                         task_id: tid,
                                     });
                                 }

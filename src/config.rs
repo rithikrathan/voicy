@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: config.rs
+// Version: 1.0.0 (insecure, unoptimized, untested)
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-11-25
+// Description: Manage and load configurations
+// -----------------------------------------------------------------------------
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -44,11 +56,6 @@ pub struct AudioSettings {
     pub pad_ms: usize,
     pub compress_internal: bool,
     pub max_pause_ms: usize,
-    pub enable_high_pass: bool,
-    pub high_pass_cutoff: f32,
-    pub enable_peak_norm: bool,
-    pub peak_target: f32,
-    pub timeout_seconds: u64,
 }
 
 impl Default for AudioSettings {
@@ -60,11 +67,6 @@ impl Default for AudioSettings {
             pad_ms: 100,
             compress_internal: false,
             max_pause_ms: 340,
-            enable_high_pass: true,
-            high_pass_cutoff: 80.0,
-            enable_peak_norm: true,
-            peak_target: 0.90,
-            timeout_seconds: 30,
         }
     }
 }
@@ -94,38 +96,20 @@ impl Default for DatasetSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OutputSettings {
-    pub typing_delay_ms: u64,
     pub copy_to_clipboard: bool,
-    pub type_to_active_window: bool,
-    pub append_to_file: bool,
 }
 
 impl Default for OutputSettings {
     fn default() -> Self {
         Self {
-            typing_delay_ms: 10,
             copy_to_clipboard: true,
-            type_to_active_window: true,
-            append_to_file: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct SoundSettings {
-    pub play_cues: bool,
-    pub mute_external_audio: bool,
-}
-
-impl Default for SoundSettings {
-    fn default() -> Self {
-        Self {
-            play_cues: true,
-            mute_external_audio: true,
-        }
-    }
-}
+pub struct SoundSettings {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
