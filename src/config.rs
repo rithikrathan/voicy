@@ -74,19 +74,19 @@ impl Default for AudioSettings {
 pub struct DatasetSettings {
     pub audio_enabled: bool,
     pub audio_dir: PathBuf,
-    pub embed_transcript: bool,
     pub text_enabled: bool,
-    pub text_log_file: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+    pub embed_transcript: bool,
 }
 
 impl Default for DatasetSettings {
     fn default() -> Self {
         Self {
-            audio_enabled: true,
+            audio_enabled: false,
             audio_dir: PathBuf::new(),
+            text_enabled: false,
+            log_file: None,
             embed_transcript: true,
-            text_enabled: true,
-            text_log_file: None,
         }
     }
 }
@@ -98,8 +98,6 @@ pub struct OutputSettings {
     pub copy_to_clipboard: bool,
     pub type_to_active_window: bool,
     pub append_to_file: bool,
-    /// Path to append transcriptions for dataset collection. Set to "" or None to disable.
-    pub log_file: Option<PathBuf>, //<instruction> move to dataset settings
 }
 
 impl Default for OutputSettings {
@@ -109,7 +107,6 @@ impl Default for OutputSettings {
             copy_to_clipboard: true,
             type_to_active_window: true,
             append_to_file: true,
-            log_file: None,
         }
     }
 }
@@ -164,37 +161,9 @@ pub struct VoicyConfig {
 
 impl Default for VoicyConfig {
     fn default() -> Self {
-        let mut models = HashMap::new();
-        models.insert(
-            "distil-small.en".to_string(),
-            ModelProfile {
-                engine: "whisper".to_string(),
-                path: PathBuf::new(),
-                encoder: None,
-                decoder: None,
-                tokens: None,
-                language: "en".to_string(),
-                num_threads: 4,
-            },
-        );
-        models.insert(
-            "small.en".to_string(),
-            ModelProfile {
-                engine: "whisper".to_string(),
-                path: PathBuf::new(),
-                // magic models
-                encoder: Some("small.en-encoder.int8.onnx".to_string()),
-                decoder: Some("small.en-decoder.int8.onnx".to_string()),
-                tokens: Some("small.en-tokens.txt".to_string()),
-                language: "en".to_string(),
-                num_threads: 4,
-            },
-        );
-
         Self {
-            // magic models
-            active_model: "distil-small.en".to_string(),
-            models,
+            active_model: String::new(),
+            models: HashMap::new(),
             audio: AudioSettings::default(),
             output: OutputSettings::default(),
             dataset: DatasetSettings::default(),

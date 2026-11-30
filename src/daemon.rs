@@ -182,7 +182,7 @@ fn start_stt_worker(
 
                                     let (text_enabled, text_log) = {
                                         let d = dataset_settings.lock().unwrap();
-                                        (d.text_enabled, d.text_log_file.clone())
+                                        (d.text_enabled, d.log_file.clone())
                                     };
                                     let effective_log: Option<PathBuf> = if text_enabled {
                                         text_log.or_else(|| log_file.clone())
@@ -236,7 +236,7 @@ fn start_stt_worker(
                             d.audio_dir.clone(),
                             d.embed_transcript,
                             d.text_enabled,
-                            d.text_log_file.clone(),
+                            d.log_file.clone(),
                         )
                     };
 
@@ -261,7 +261,7 @@ fn start_stt_worker(
                         );
 
                         // Save audio dataset sample if audio_enabled
-                        if audio_enabled && !session_samples.is_empty() {
+                        if audio_enabled && !audio_dir.as_os_str().is_empty() && !session_samples.is_empty() {
                             match output::save_audio_sample_with_metadata(
                                 &session_samples,
                                 16000,
@@ -326,6 +326,12 @@ pub fn run_daemon(
 
     // 1. Load Configuration, config.toml
     let mut voicy_cfg = config::VoicyConfig::load();
+    if voicy_cfg.active_model.is_empty() || voicy_cfg.models.is_empty() {
+        eprintln!(
+            "[voicy] Fatal: No STT model configured. Please configure an active model and model profiles in config.toml"
+        );
+        std::process::exit(1);
+    }
     let (model_name, mut model_profile) = match voicy_cfg.get_active_model_profile() {
         Some((name, prof)) => (name, prof),
         None => {
@@ -386,7 +392,7 @@ pub fn run_daemon(
         input_lock: Mutex::new(()),
         active_target: Arc::clone(&active_target),
         is_typing: Arc::clone(&is_typing),
-        log_file: voicy_cfg.output.log_file.clone(),
+        log_file: voicy_cfg.dataset.log_file.clone(),
         socket_path: socket_path.clone(),
     });
 
@@ -398,7 +404,7 @@ pub fn run_daemon(
         );
     }
 
-    let log_file = voicy_cfg.output.log_file.clone();
+    let log_file = voicy_cfg.dataset.log_file.clone();
     let _worker_handle = start_stt_worker(
         model_profile.clone(),
         voicy_cfg.audio.clone(),
@@ -987,7 +993,7 @@ pub fn run_daemon(
                         "audio_dir": d.audio_dir,
                         "embed_transcript": d.embed_transcript,
                         "text_enabled": d.text_enabled,
-                        "text_log_file": d.text_log_file,
+                        "log_file": d.log_file,
                     }
                 });
 
@@ -1150,7 +1156,7 @@ pub fn run_daemon(
                     if d.audio_enabled { "enabled" } else { "disabled" },
                     d.audio_dir.display(),
                     if d.text_enabled { "enabled" } else { "disabled" },
-                    d.text_log_file.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()),
+                    d.log_file.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()),
                     if d.embed_transcript { "enabled" } else { "disabled" }
                 );
                 let _ = stream.write_all(resp.as_bytes());
@@ -1225,7 +1231,7 @@ pub fn run_daemon(
                     } else {
                         "disabled"
                     },
-                    d.text_log_file
+                    d.log_file
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "none".to_string())
