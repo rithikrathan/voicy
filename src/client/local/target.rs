@@ -1,7 +1,7 @@
 // INFO:
 // -----------------------------------------------------------------------------
 // Name: target.rs
-// Version: 1.0.0 (insecure, unoptimized, untested)
+// Version: 1.0.0 (vulnerable, unoptimized, untested)
 // Author: RITHIK RATHAN C. <github.com/rithikrathan>
 // License: GPL-3.0-only
 // Repository: git@github.com:rithikrathan/voicy.git

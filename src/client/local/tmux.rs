@@ -1,10 +1,10 @@
-// WARN: risky!! and insecure:
+// WARN: risky!! and vulnerable:
 // Prone to Prompt Injection and command Injection
 
 // INFO:
 // -----------------------------------------------------------------------------
 // Name: tmux.rs
-// Version: 1.0.0 (insecure, unoptimized, untested)
+// Version: 1.0.0 (vulnerable, unoptimized, untested)
 // Author: RITHIK RATHAN C. <github.com/rithikrathan>
 // License: GPL-3.0-only
 // Repository: git@github.com:rithikrathan/voicy.git

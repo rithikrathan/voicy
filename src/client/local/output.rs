@@ -1,4 +1,4 @@
-// WARN: risky!! and insecure:
+// WARN: risky!! and vulnerable:
 // Prone to Prompt Injection and command Injection
 
 use super::tmux;
