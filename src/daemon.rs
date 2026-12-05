@@ -337,6 +337,360 @@ fn start_stt_worker(
     })
 }
 
+struct WorkerState {
+    tx: Sender<SttWorkerTask>,
+    is_transcribing: Arc<AtomicBool>,
+    is_typing: Arc<AtomicBool>,
+    task_counter: Arc<AtomicU64>,
+    canceled_task_id: Arc<AtomicU64>,
+    completed_task_id: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct RecordingState {
+    is_dictate: bool,
+    is_btw: bool,
+    target: Option<String>,
+    vad_forwarder: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RecordingState {
+    fn reset_flags(&mut self) {
+        self.is_dictate = false;
+        self.is_btw = false;
+        self.target = None;
+    }
+}
+
+struct ParsedCommand {
+    base: String,
+    slot: Option<u8>,
+    is_btw: bool,
+    is_dictate: bool,
+}
+
+fn parse_command(raw: &str) -> ParsedCommand {
+    let mut slot = None;
+    let mut clean_cmd = raw.trim().to_string();
+
+    if let Some(pos) = clean_cmd.rfind(":SLOT:") {
+        if let Ok(s) = clean_cmd[pos + 6..].parse::<u8>() {
+            slot = Some(s);
+        }
+        clean_cmd.truncate(pos);
+    }
+
+    let is_btw = clean_cmd.ends_with(":BTW");
+    if is_btw {
+        clean_cmd.truncate(clean_cmd.len() - 4);
+    }
+
+    let is_dictate = clean_cmd.ends_with(":DICTATE");
+    if is_dictate {
+        clean_cmd.truncate(clean_cmd.len() - 8);
+    }
+
+    ParsedCommand {
+        base: clean_cmd,
+        slot,
+        is_btw,
+        is_dictate,
+    }
+}
+
+fn resolve_recording_slot(slot_opt: Option<u8>) -> Result<Option<String>, String> {
+    let Some(slot) = slot_opt else {
+        return Ok(None);
+    };
+    let state = TargetState::load();
+    match state.get_slot(slot).cloned() {
+        Some(target) => Ok(Some(target)),
+        None => {
+            let msg = format!("There are no targets attached to target {}.", slot);
+            println!("[voicy] {}", msg);
+            sound::play_rejected_sound();
+            Err(format!("error: {}\n", msg))
+        }
+    }
+}
+
+fn pause_audio_outputs(tts_manager: &Option<Arc<dyn tts::TtsEngine>>) {
+    if let Some(ref tts) = tts_manager {
+        tts.pause_playback();
+    }
+    sink::pause_media();
+}
+
+fn resume_audio_outputs(tts_manager: &Option<Arc<dyn tts::TtsEngine>>) {
+    sink::resume_media();
+    if let Some(ref tts) = tts_manager {
+        tts.resume_playback();
+    }
+}
+
+fn start_recording(
+    recorder: &mut audio::AudioRecorder,
+    rec: &mut RecordingState,
+    worker: &WorkerState,
+    tts_manager: &Option<Arc<dyn tts::TtsEngine>>,
+    cmd: &ParsedCommand,
+    is_toggle: bool,
+) -> String {
+    let resolved_target = match resolve_recording_slot(cmd.slot) {
+        Ok(target) => target,
+        Err(err_resp) => return err_resp,
+    };
+
+    rec.target = resolved_target;
+    rec.is_dictate = cmd.is_dictate;
+    rec.is_btw = cmd.is_btw;
+
+    if is_toggle {
+        println!(
+            "[voicy] Start live dictation (toggle, dictate={}, btw={}, target={:?}).",
+            rec.is_dictate, rec.is_btw, rec.target
+        );
+    } else {
+        println!(
+            "[voicy] Start live dictation recording (dictate={}, btw={}, target={:?})...",
+            rec.is_dictate, rec.is_btw, rec.target
+        );
+    }
+
+    pause_audio_outputs(tts_manager);
+
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<f32>>();
+    match recorder.start_streaming(chunk_tx) {
+        Ok(_) => {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                sound::play_start_sound();
+            });
+
+            let tx_worker = worker.tx.clone();
+            let tc = Arc::clone(&worker.task_counter);
+            rec.vad_forwarder = Some(std::thread::spawn(move || {
+                while let Ok(chunk) = chunk_rx.recv() {
+                    let tid = tc.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = tx_worker.send(SttWorkerTask::TranscribeChunk {
+                        samples: chunk,
+                        task_id: tid,
+                    });
+                }
+            }));
+
+            "recording\n".to_string()
+        }
+        Err(e) => {
+            rec.reset_flags();
+            resume_audio_outputs(tts_manager);
+            eprintln!("[voicy] Failed to start recording: {}", e);
+            format!("error: {}\n", e)
+        }
+    }
+}
+
+fn stop_recording(
+    recorder: &mut audio::AudioRecorder,
+    rec: &mut RecordingState,
+    worker: &WorkerState,
+    tts_manager: &Option<Arc<dyn tts::TtsEngine>>,
+    is_toggle: bool,
+) -> String {
+    if is_toggle {
+        println!("[voicy] Stop live dictation (toggle). Draining speech pipeline...");
+    } else {
+        println!("[voicy] Stop live dictation. Draining speech pipeline...");
+    }
+
+    let _samples = recorder.stop();
+    resume_audio_outputs(tts_manager);
+
+    if let Some(h) = rec.vad_forwarder.take() {
+        let _ = h.join();
+    }
+
+    let session_dictate = std::mem::take(&mut rec.is_dictate);
+    let session_btw = std::mem::take(&mut rec.is_btw);
+    let session_target = rec.target.take();
+
+    let tid = worker.task_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = worker.tx.send(SttWorkerTask::CommitSession {
+        is_dictate: session_dictate,
+        is_btw: session_btw,
+        target_override: session_target,
+        task_id: tid,
+    });
+
+    "queued\n".to_string()
+}
+
+fn cancel_recording(
+    recorder: &mut audio::AudioRecorder,
+    rec: &mut RecordingState,
+    worker: &WorkerState,
+    tts_manager: &Option<Arc<dyn tts::TtsEngine>>,
+) -> &'static str {
+    if recorder.is_recording() {
+        recorder.cancel();
+        rec.reset_flags();
+        resume_audio_outputs(tts_manager);
+        if let Some(h) = rec.vad_forwarder.take() {
+            let _ = h.join();
+        }
+        let current_tid = worker.task_counter.load(Ordering::SeqCst);
+        worker.canceled_task_id.store(current_tid, Ordering::SeqCst);
+        println!("[voicy] [cancel] Top of stack: Active recording canceled and discarded.");
+        return "canceled_recording\n";
+    }
+
+    if worker.is_transcribing.load(Ordering::SeqCst)
+        || worker.completed_task_id.load(Ordering::SeqCst)
+            < worker.task_counter.load(Ordering::SeqCst)
+    {
+        let current_tid = worker.task_counter.load(Ordering::SeqCst);
+        worker.canceled_task_id.store(current_tid, Ordering::SeqCst);
+        println!(
+            "[voicy] [cancel] In-flight transcription task #{} marked canceled and output suppressed.",
+            current_tid
+        );
+        return "canceled_transcription\n";
+    }
+
+    "idle\n"
+}
+
+fn handle_target_command(
+    cmd: &ParsedCommand,
+    active_target: &Arc<Mutex<Option<String>>>,
+    ws_server_instance: &ws_server::WsServer,
+) -> Option<String> {
+    if cmd.base == "TARGET:CLR_ALL" {
+        let mut state = TargetState::load();
+        state.clear_all();
+        {
+            let mut lock = active_target.lock().unwrap_or_else(|e| e.into_inner());
+            *lock = None;
+        }
+        ws_server_instance.broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
+            target: None,
+            is_btw: false,
+        });
+        println!(
+            "[voicy] All targets cleared (primary and slots). Defaulting to dictation fallback."
+        );
+        return Some(
+            "All targets cleared (primary and slots). Defaulting to dictation fallback.\n"
+                .to_string(),
+        );
+    }
+
+    if cmd.base == "TARGET:LIST" {
+        let state = TargetState::load();
+        let mut lines = Vec::new();
+        match &state.target {
+            Some(t) => lines.push(format!("Primary: {}", t)),
+            None => lines.push("Primary: none (dictation fallback)".to_string()),
+        }
+        if state.slots.is_empty() {
+            lines.push("Slots: none".to_string());
+        } else {
+            let mut slots: Vec<_> = state.slots.iter().collect();
+            slots.sort_by_key(|(slot, _)| **slot);
+            for (slot, target) in slots {
+                lines.push(format!("Slot {}: {}", slot, target));
+            }
+        }
+        return Some(format!("{}\n", lines.join("\n")));
+    }
+
+    if !cmd.base.starts_with("TARGET") {
+        return None;
+    }
+
+    let mut state = TargetState::load();
+    let mut parts = cmd.base.splitn(2, ':');
+    let _ = parts.next();
+
+    if let Some(new_target) = parts.next() {
+        let trimmed = new_target.trim();
+        let mut lock = active_target.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = cmd.slot {
+            if trimmed == "none" || trimmed.is_empty() {
+                state.set_slot(slot, None);
+                Some(format!("Target slot {} cleared.\n", slot))
+            } else {
+                state.set_slot(slot, Some(trimmed));
+                Some(format!("Target slot {} set to: '{}'\n", slot, trimmed))
+            }
+        } else if trimmed == "none" || trimmed.is_empty() {
+            *lock = None;
+            state.set_primary(None);
+            println!("[voicy] Active target cleared (null). Defaulting to dictation fallback.");
+            ws_server_instance.broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
+                target: None,
+                is_btw: false,
+            });
+            Some("Target cleared (null). Defaulting to dictation fallback.\n".to_string())
+        } else {
+            *lock = Some(trimmed.to_string());
+            state.set_primary(Some(trimmed));
+            println!("[voicy] Active target set to: '{}'", trimmed);
+            ws_server_instance.broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
+                target: Some(trimmed.to_string()),
+                is_btw: false,
+            });
+            Some(format!("Active target set to: '{}'\n", trimmed))
+        }
+    } else if let Some(slot) = cmd.slot {
+        match state.get_slot(slot) {
+            Some(t) => Some(format!("Target slot {}: {}\n", slot, t)),
+            None => Some(format!("Target slot {}: none\n", slot)),
+        }
+    } else {
+        let lock = active_target.lock().unwrap_or_else(|e| e.into_inner());
+        match lock.as_deref() {
+            Some(t) => Some(format!("Target: {}\n", t)),
+            None => Some("Target: null (dictation fallback)\n".to_string()),
+        }
+    }
+}
+
+fn handle_recording_command(
+    cmd: &ParsedCommand,
+    recorder: &mut audio::AudioRecorder,
+    rec: &mut RecordingState,
+    worker: &WorkerState,
+    tts_manager: &Option<Arc<dyn tts::TtsEngine>>,
+) -> Option<String> {
+    let resp = match cmd.base.as_str() {
+        "START" => {
+            if recorder.is_recording() {
+                "already_recording\n".to_string()
+            } else {
+                start_recording(recorder, rec, worker, tts_manager, cmd, false)
+            }
+        }
+        "STOP" => {
+            if recorder.is_recording() {
+                stop_recording(recorder, rec, worker, tts_manager, false)
+            } else {
+                "idle\n".to_string()
+            }
+        }
+        "TOGGLE" => {
+            if recorder.is_recording() {
+                stop_recording(recorder, rec, worker, tts_manager, true)
+            } else {
+                start_recording(recorder, rec, worker, tts_manager, cmd, true)
+            }
+        }
+        "CANCEL" => cancel_recording(recorder, rec, worker, tts_manager).to_string(),
+        _ => return None,
+    };
+    Some(resp)
+}
+
 fn get_daemon_status(
     recorder: &audio::AudioRecorder,
     is_transcribing: &AtomicBool,
@@ -479,6 +833,15 @@ pub fn run_daemon(
     };
     let _worker_handle = start_stt_worker(model_profile.clone(), rx, worker_ctx);
 
+    let worker = WorkerState {
+        tx,
+        is_transcribing,
+        is_typing,
+        task_counter,
+        canceled_task_id,
+        completed_task_id,
+    };
+
     println!("[voicy] Initializing audio recorder with arithmetic chunker...");
     let mut recorder = audio::AudioRecorder::new(voicy_cfg.audio.silence_threshold)?;
 
@@ -540,10 +903,7 @@ pub fn run_daemon(
 
     listener.set_nonblocking(false)?;
 
-    let mut active_recording_is_dictate = false;
-    let mut active_recording_is_btw = false;
-    let mut active_recording_target: Option<String> = None;
-    let mut vad_forwarder_thread: Option<std::thread::JoinHandle<()>> = None;
+    let mut rec = RecordingState::default();
 
     for stream in listener.incoming() {
         if !running.load(Ordering::SeqCst) {
@@ -566,380 +926,33 @@ pub fn run_daemon(
             continue;
         }
 
-        let command = line.trim();
-        let mut slot_opt: Option<u8> = None;
-        let mut clean_cmd = command.to_string();
+        let parsed_cmd = parse_command(&line);
 
-        if let Some(pos) = clean_cmd.rfind(":SLOT:") {
-            let slot_str = &clean_cmd[pos + 6..];
-            if let Ok(s) = slot_str.parse::<u8>() {
-                slot_opt = Some(s);
-            }
-            clean_cmd.truncate(pos);
-        }
-
-        let is_btw_cmd = clean_cmd.ends_with(":BTW");
-        if is_btw_cmd {
-            clean_cmd.truncate(clean_cmd.len() - 4);
-        }
-        let is_dictate_cmd = clean_cmd.ends_with(":DICTATE");
-        if is_dictate_cmd {
-            clean_cmd.truncate(clean_cmd.len() - 8);
-        }
-        let base_cmd = clean_cmd.as_str();
-
-        if base_cmd == "TARGET:CLR_ALL" {
-            let mut state = TargetState::load();
-            state.clear_all();
-            {
-                let mut lock = active_target.lock().unwrap();
-                *lock = None;
-            }
-            ws_server_instance.broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
-                target: None,
-                is_btw: false,
-            });
-            println!("[voicy] All targets cleared (primary and slots). Defaulting to dictation fallback.");
-            let _ = stream.write_all(
-                b"All targets cleared (primary and slots). Defaulting to dictation fallback.\n",
-            );
+        if let Some(resp) = handle_target_command(&parsed_cmd, &active_target, &ws_server_instance)
+        {
+            let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
             continue;
         }
 
-        if base_cmd == "TARGET:LIST" {
-            let state = TargetState::load();
-            let mut lines = Vec::new();
-            match &state.target {
-                Some(t) => lines.push(format!("Primary: {}", t)),
-                None => lines.push("Primary: none (dictation fallback)".to_string()),
-            }
-            if state.slots.is_empty() {
-                lines.push("Slots: none".to_string());
-            } else {
-                let mut slots: Vec<_> = state.slots.iter().collect();
-                slots.sort_by_key(|(slot, _)| **slot);
-                for (slot, target) in slots {
-                    lines.push(format!("Slot {}: {}", slot, target));
-                }
-            }
-            let _ = stream.write_all(lines.join("\n").as_bytes());
-            let _ = stream.write_all(b"\n");
+        if let Some(resp) = handle_recording_command(
+            &parsed_cmd,
+            &mut recorder,
+            &mut rec,
+            &worker,
+            &tts_manager,
+        ) {
+            let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
             continue;
         }
 
-        if base_cmd.starts_with("TARGET") {
-            let mut state = TargetState::load();
-            let mut parts = base_cmd.splitn(2, ':');
-            let _ = parts.next();
-            if let Some(new_target) = parts.next() {
-                let trimmed = new_target.trim();
-                let mut lock = active_target.lock().unwrap();
-                if let Some(slot) = slot_opt {
-                    if trimmed == "none" || trimmed.is_empty() {
-                        state.set_slot(slot, None);
-                        let _ =
-                            stream.write_all(format!("Target slot {} cleared.\n", slot).as_bytes());
-                    } else {
-                        state.set_slot(slot, Some(trimmed));
-                        let _ = stream.write_all(
-                            format!("Target slot {} set to: '{}'\n", slot, trimmed).as_bytes(),
-                        );
-                    }
-                } else {
-                    if trimmed == "none" || trimmed.is_empty() {
-                        *lock = None;
-                        state.set_primary(None);
-                        println!(
-                            "[voicy] Active target cleared (null). Defaulting to dictation fallback."
-                        );
-                        ws_server_instance.broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
-                            target: None,
-                            is_btw: false,
-                        });
-                        let _ = stream.write_all(
-                            b"Target cleared (null). Defaulting to dictation fallback.\n",
-                        );
-                    } else {
-                        *lock = Some(trimmed.to_string());
-                        state.set_primary(Some(trimmed));
-                        println!("[voicy] Active target set to: '{}'", trimmed);
-                        ws_server_instance.broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
-                            target: Some(trimmed.to_string()),
-                            is_btw: false,
-                        });
-                        let _ = stream
-                            .write_all(format!("Active target set to: '{}'\n", trimmed).as_bytes());
-                    }
-                }
-            } else {
-                if let Some(slot) = slot_opt {
-                    match state.get_slot(slot) {
-                        Some(t) => {
-                            let _ = stream
-                                .write_all(format!("Target slot {}: {}\n", slot, t).as_bytes());
-                        }
-                        None => {
-                            let _ = stream
-                                .write_all(format!("Target slot {}: none\n", slot).as_bytes());
-                        }
-                    }
-                } else {
-                    let lock = active_target.lock().unwrap();
-                    match lock.as_deref() {
-                        Some(t) => {
-                            let _ = stream.write_all(format!("Target: {}\n", t).as_bytes());
-                        }
-                        None => {
-                            let _ = stream.write_all(b"Target: null (dictation fallback)\n");
-                        }
-                    }
-                }
-            }
-            let _ = stream.flush();
-            continue;
-        }
-
-        match base_cmd {
-            "START" => {
-                if recorder.is_recording() {
-                    let _ = stream.write_all(b"already_recording\n");
-                } else {
-                    if let Some(slot) = slot_opt {
-                        let state = TargetState::load();
-                        if state.get_slot(slot).is_none() {
-                            let msg = format!("There are no targets attached to target {}.", slot);
-                            println!("[voicy] {}", msg);
-                            sound::play_rejected_sound();
-                            let _ = stream.write_all(format!("error: {}\n", msg).as_bytes());
-                            let _ = stream.flush();
-                            continue;
-                        }
-                        active_recording_target = state.get_slot(slot).cloned();
-                    } else {
-                        active_recording_target = None;
-                    }
-
-                    active_recording_is_dictate = is_dictate_cmd;
-                    active_recording_is_btw = is_btw_cmd;
-                    println!(
-                        "[voicy] Start live dictation recording (dictate={}, btw={}, target={:?})...",
-                        active_recording_is_dictate, active_recording_is_btw, active_recording_target
-                    );
-                    if let Some(ref tts) = tts_manager {
-                        tts.pause_playback();
-                    }
-                    sink::pause_media();
-
-                    let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<f32>>();
-                    match recorder.start_streaming(chunk_tx) {
-                        Ok(_) => {
-                            std::thread::spawn(|| {
-                                std::thread::sleep(Duration::from_millis(500));
-                                sound::play_start_sound();
-                            });
-
-                            let tx_worker = tx.clone();
-                            let tc = Arc::clone(&task_counter);
-
-                            vad_forwarder_thread = Some(std::thread::spawn(move || {
-                                while let Ok(chunk) = chunk_rx.recv() {
-                                    let tid = tc.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let _ = tx_worker.send(SttWorkerTask::TranscribeChunk {
-                                        samples: chunk,
-                                        task_id: tid,
-                                    });
-                                }
-                            }));
-
-                            let _ = stream.write_all(b"recording\n");
-                        }
-                        Err(e) => {
-                            active_recording_is_dictate = false;
-                            active_recording_is_btw = false;
-                            active_recording_target = None;
-                            sink::resume_media();
-                            if let Some(ref tts) = tts_manager {
-                                tts.resume_playback();
-                            }
-                            eprintln!("[voicy] Failed to start recording: {}", e);
-                            let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
-                        }
-                    }
-                }
-                let _ = stream.flush();
-            }
-
-            "STOP" => {
-                if recorder.is_recording() {
-                    println!("[voicy] Stop live dictation. Draining speech pipeline...");
-                    let _samples = recorder.stop();
-                    sink::resume_media();
-                    if let Some(ref tts) = tts_manager {
-                        tts.resume_playback();
-                    }
-
-                    if let Some(h) = vad_forwarder_thread.take() {
-                        let _ = h.join();
-                    }
-
-                    let session_dictate = std::mem::take(&mut active_recording_is_dictate);
-                    let session_btw = std::mem::take(&mut active_recording_is_btw);
-                    let session_target = active_recording_target.take();
-
-                    // Enqueue final commit task
-                    let tid = task_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _ = tx.send(SttWorkerTask::CommitSession {
-                        is_dictate: session_dictate,
-                        is_btw: session_btw,
-                        target_override: session_target,
-                        task_id: tid,
-                    });
-
-                    let _ = stream.write_all(b"queued\n");
-                    let _ = stream.flush();
-                } else {
-                    let _ = stream.write_all(b"idle\n");
-                    let _ = stream.flush();
-                }
-            }
-
-            "TOGGLE" => {
-                if recorder.is_recording() {
-                    println!("[voicy] Stop live dictation (toggle). Draining speech pipeline...");
-                    let _samples = recorder.stop();
-                    sink::resume_media();
-                    if let Some(ref tts) = tts_manager {
-                        tts.resume_playback();
-                    }
-
-                    if let Some(h) = vad_forwarder_thread.take() {
-                        let _ = h.join();
-                    }
-
-                    let session_dictate = std::mem::take(&mut active_recording_is_dictate);
-                    let session_btw = std::mem::take(&mut active_recording_is_btw);
-                    let session_target = active_recording_target.take();
-
-                    let tid = task_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _ = tx.send(SttWorkerTask::CommitSession {
-                        is_dictate: session_dictate,
-                        is_btw: session_btw,
-                        target_override: session_target,
-                        task_id: tid,
-                    });
-
-                    let _ = stream.write_all(b"queued\n");
-                    let _ = stream.flush();
-                } else {
-                    if let Some(slot) = slot_opt {
-                        let state = TargetState::load();
-                        if state.get_slot(slot).is_none() {
-                            let msg = format!("There are no targets attached to target {}.", slot);
-                            println!("[voicy] {}", msg);
-                            sound::play_rejected_sound();
-                            let _ = stream.write_all(format!("error: {}\n", msg).as_bytes());
-                            let _ = stream.flush();
-                            continue;
-                        }
-                        active_recording_target = state.get_slot(slot).cloned();
-                    } else {
-                        active_recording_target = None;
-                    }
-
-                    active_recording_is_dictate = is_dictate_cmd;
-                    active_recording_is_btw = is_btw_cmd;
-                    println!(
-                        "[voicy] Start live dictation (toggle, dictate={}, btw={}, target={:?}).",
-                        active_recording_is_dictate,
-                        active_recording_is_btw,
-                        active_recording_target
-                    );
-                    if let Some(ref tts) = tts_manager {
-                        tts.pause_playback();
-                    }
-                    sink::pause_media();
-
-                    let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<f32>>();
-                    match recorder.start_streaming(chunk_tx) {
-                        Ok(_) => {
-                            std::thread::spawn(|| {
-                                std::thread::sleep(Duration::from_millis(500));
-                                sound::play_start_sound();
-                            });
-
-                            let tx_worker = tx.clone();
-                            let tc = Arc::clone(&task_counter);
-
-                            vad_forwarder_thread = Some(std::thread::spawn(move || {
-                                while let Ok(chunk) = chunk_rx.recv() {
-                                    let tid = tc.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let _ = tx_worker.send(SttWorkerTask::TranscribeChunk {
-                                        samples: chunk,
-                                        task_id: tid,
-                                    });
-                                }
-                            }));
-
-                            let _ = stream.write_all(b"recording\n");
-                        }
-                        Err(e) => {
-                            active_recording_is_dictate = false;
-                            active_recording_is_btw = false;
-                            active_recording_target = None;
-                            sink::resume_media();
-                            if let Some(ref tts) = tts_manager {
-                                tts.resume_playback();
-                            }
-                            eprintln!("[voicy] Failed to start recording: {}", e);
-                            let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
-                        }
-                    }
-                    let _ = stream.flush();
-                }
-            }
-
-            "CANCEL" => {
-                if recorder.is_recording() {
-                    recorder.cancel();
-                    active_recording_is_dictate = false;
-                    active_recording_is_btw = false;
-                    active_recording_target = None;
-                    sink::resume_media();
-                    if let Some(ref tts) = tts_manager {
-                        tts.resume_playback();
-                    }
-                    if let Some(h) = vad_forwarder_thread.take() {
-                        let _ = h.join();
-                    }
-                    let current_tid = task_counter.load(Ordering::SeqCst);
-                    canceled_task_id.store(current_tid, Ordering::SeqCst);
-                    println!(
-                        "[voicy] [cancel] Top of stack: Active recording canceled and discarded."
-                    );
-                    let _ = stream.write_all(b"canceled_recording\n");
-                } else if is_transcribing.load(Ordering::SeqCst)
-                    || completed_task_id.load(Ordering::SeqCst) < task_counter.load(Ordering::SeqCst)
-                {
-                    let current_tid = task_counter.load(Ordering::SeqCst);
-                    canceled_task_id.store(current_tid, Ordering::SeqCst);
-                    println!(
-                        "[voicy] [cancel] In-flight transcription task #{} marked canceled and output suppressed.",
-                        current_tid
-                    );
-                    let _ = stream.write_all(b"canceled_transcription\n");
-                } else {
-                    let _ = stream.write_all(b"idle\n");
-                }
-                let _ = stream.flush();
-            }
-
+        match parsed_cmd.base.as_str() {
             "STATUS" => {
                 let state = get_daemon_status(
                     &recorder,
-                    &is_transcribing,
-                    &is_typing,
+                    &worker.is_transcribing,
+                    &worker.is_typing,
                     &tts_manager,
                     &shared_state,
                 );
@@ -989,8 +1002,8 @@ pub fn run_daemon(
             "STATUS_FULL" => {
                 let state = get_daemon_status(
                     &recorder,
-                    &is_transcribing,
-                    &is_typing,
+                    &worker.is_transcribing,
+                    &worker.is_typing,
                     &tts_manager,
                     &shared_state,
                 );
@@ -1010,13 +1023,13 @@ pub fn run_daemon(
                 let memory_usage =
                     usage::get_usage_summary(&model_profile.path, &voicy_cfg.tts.model_dir);
 
-                let d = dataset_settings.lock().unwrap();
+                let d = dataset_settings.lock().unwrap_or_else(|e| e.into_inner());
                 let status_obj = serde_json::json!({
                     "state": state,
                     "target": target_val,
                     "slots": target_state.slots,
-                    "is_dictate": active_recording_is_dictate,
-                    "is_btw": active_recording_is_btw,
+                    "is_dictate": rec.is_dictate,
+                    "is_btw": rec.is_btw,
                     "whisper_model": active_model_name,
                     "tts_model": voicy_cfg.tts.engine,
                     "tts_enabled": tts_manager.is_some(),
@@ -1131,7 +1144,7 @@ pub fn run_daemon(
 
                     let new_profile = profile.clone();
                     let (resp_tx, resp_rx) = mpsc::channel();
-                    if let Err(e) = tx.send(SttWorkerTask::ReloadModel {
+                    if let Err(e) = worker.tx.send(SttWorkerTask::ReloadModel {
                         model_name: target_name.to_string(),
                         model_profile: profile,
                         resp_tx,
