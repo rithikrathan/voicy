@@ -1,19 +1,6 @@
 // WARN: risky!! and vulnerable:
 // Prone to Prompt Injection and command Injection
 
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: tmux.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: tmux handler for voicy, vociy uses this to send texts to agents
-//   running the tmux sessions
-// -----------------------------------------------------------------------------
-
 // #![allow(dead_code)]
 
 use std::process::Command;
