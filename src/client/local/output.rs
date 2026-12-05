@@ -97,15 +97,12 @@ pub fn format_btw_instruction(raw_text: &str) -> String {
 }
 
 pub fn press_enter_key(is_dictate: bool, target: Option<&str>) {
-    // if in Standard targeted mode
-    if !is_dictate {
-        if let Some(t) = target {
-            if t != "none" && !t.is_empty() {
-                if tmux::push_text(t, "", true).is_ok() {
-                    return;
-                }
-            }
-        }
+    if !is_dictate
+        && target
+            .filter(|t| *t != "none" && !t.is_empty())
+            .is_some_and(|t| tmux::push_text(t, "", true).is_ok())
+    {
+        return;
     }
 
     // Fallback to typing enter on active window
@@ -151,12 +148,10 @@ pub fn type_text(text: &str, press_enter: bool) {
     apply_display_env(&mut xdo_cmd);
     xdo_cmd.args(["type", "--clearmodifiers", text]);
     if let Ok(status) = xdo_cmd.status() {
-        if status.success() {
-            if press_enter {
-                let mut enter_cmd = Command::new("xdotool");
-                apply_display_env(&mut enter_cmd);
-                let _ = enter_cmd.args(["key", "Return"]).status();
-            }
+        if status.success() && press_enter {
+            let mut enter_cmd = Command::new("xdotool");
+            apply_display_env(&mut enter_cmd);
+            let _ = enter_cmd.args(["key", "Return"]).status();
         }
     }
 }
@@ -274,6 +269,16 @@ pub fn append_to_dataset_log(text: &str, log_file: Option<&Path>) {
 }
 
 /// Unified multi-channel delivery router
+fn format_delivered_text(text: &str, is_btw: bool, is_first: bool) -> String {
+    if is_btw {
+        format_btw_instruction(text)
+    } else if is_first {
+        postprocess::post_process(text)
+    } else {
+        text.to_string()
+    }
+}
+
 pub fn deliver_text(
     text: &str,
     is_dictate: bool,
@@ -308,35 +313,10 @@ pub fn deliver_text_with_mode(
 
     append_to_dataset_log(text, log_file);
 
-    // Channel 0: Special RAIN Target Mode
-    if let Some(t) = target {
-        if t.eq_ignore_ascii_case("RAIN") {
-            println!("[voicy] [output] Delivering to special target RAIN...");
-            let processed_text = if is_btw {
-                format_btw_instruction(text)
-            } else if is_first {
-                postprocess::post_process(text)
-            } else {
-                text.to_string()
-            };
-            let payload = crate::client::rain::rain::RainMessage::speech(&processed_text);
-            if let Err(e) = crate::client::ipc::send_command(crate::client::ipc::Sockets::Rain, &payload) {
-                println!("[voicy] [output] Notice: Could not deliver to RAIN socket: {}", e);
-            }
-            return;
-        }
-    }
-
     // Channel 1: Dictation Mode (Active GUI Window typing)
     if is_dictate {
         println!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
-        let delivered_text = if is_btw {
-            format_btw_instruction(text)
-        } else if is_first {
-            postprocess::post_process(text)
-        } else {
-            text.to_string()
-        };
+        let delivered_text = format_delivered_text(text, is_btw, is_first);
         type_text(&delivered_text, press_enter);
         return;
     }
@@ -345,13 +325,7 @@ pub fn deliver_text_with_mode(
     if let Some(t) = target {
         if t != "none" && !t.is_empty() {
             println!("[voicy] [output] Delivering to tmux target '{}'...", t);
-            let processed_text = if is_btw {
-                format_btw_instruction(text)
-            } else if is_first {
-                postprocess::post_process(text)
-            } else {
-                text.to_string()
-            };
+            let processed_text = format_delivered_text(text, is_btw, is_first);
 
             // Check for resend command
             let text_to_send = if processed_text.trim() == "__VOICY_RESEND__" {

@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: sound.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: plays notification sound effect for stt and tts interaction
-// -----------------------------------------------------------------------------
-
 use lazy_static::lazy_static;
 use rodio::{Decoder, OutputStream, Sink};
 use std::io::Cursor;
@@ -17,16 +5,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::thread;
 
-const SHARE_ASSETS_SUBDIR: &str = ".local/share/voicy/assets/ui";
-
 fn get_sound_path(filename: &str) -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        let path = PathBuf::from(home).join(SHARE_ASSETS_SUBDIR).join(filename);
-        if path.exists() {
-            return path;
-        }
-    }
-    PathBuf::from("assets/ui").join(filename)
+    crate::paths::get_ui_sound_path(filename)
 }
 
 fn load_sound_bytes(filename: &str) -> Option<Vec<u8>> {

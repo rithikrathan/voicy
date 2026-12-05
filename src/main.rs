@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: main.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Main CLI entry point, argument parsing, and command routing
-// -----------------------------------------------------------------------------
-
 pub mod client;
 pub mod config;
 pub mod daemon;
@@ -143,101 +131,67 @@ enum Commands {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let socket_path = paths::get_socket_path();
 
     match cli.command {
         Commands::Daemon { model_dir } => {
+            let socket_path = paths::get_socket_path();
             daemon::run_daemon(model_dir, socket_path)?;
         }
         Commands::Start { dictate, btw, slot } => {
-            let mut parts = vec!["START"];
-            if btw {
-                parts.push("BTW");
-            } else if dictate {
-                parts.push("DICTATE");
-            }
-            let slot_str = slot.map(|s| format!("SLOT:{}", s));
-            let mut cmd = parts.join(":");
-            if let Some(ref s) = slot_str {
-                cmd = format!("{}:{}", cmd, s);
-            }
-            match ipc::send_command(Sockets::Voicy, &cmd) {
-                Ok(resp) => {
-                    let r = resp.trim();
-                    if r == "recording" {
-                        println!("Recording started.");
-                    } else if r == "already_recording" {
-                        // Idempotent
-                    } else {
-                        println!("{}", r);
-                    }
+            let cmd = build_recording_command("START", dictate, btw, slot);
+            if let Some(resp) = send_daemon_command(&cmd) {
+                let r = resp.trim();
+                if r == "recording" {
+                    println!("Recording started.");
+                } else if r != "already_recording" {
+                    println!("{}", r);
                 }
-                Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
         }
-        Commands::Stop => match ipc::send_command(Sockets::Voicy, "STOP") {
-            Ok(resp) => {
+        Commands::Stop => {
+            if let Some(resp) = send_daemon_command("STOP") {
                 let r = resp.trim();
                 if r == "queued" {
                     println!("Recording stopped. Transcribing...");
-                } else if r == "idle" {
-                    // Safe no-op
-                } else {
+                } else if r != "idle" {
                     println!("{}", r);
                 }
-            }
-            Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
-        },
-        Commands::Toggle { dictate, btw, slot } => {
-            let mut parts = vec!["TOGGLE"];
-            if btw {
-                parts.push("BTW");
-            } else if dictate {
-                parts.push("DICTATE");
-            }
-            let slot_str = slot.map(|s| format!("SLOT:{}", s));
-            let mut cmd = parts.join(":");
-            if let Some(ref s) = slot_str {
-                cmd = format!("{}:{}", cmd, s);
-            }
-            match ipc::send_command(Sockets::Voicy, &cmd) {
-                Ok(resp) => {
-                    let r = resp.trim();
-                    if r == "recording" {
-                        println!("Recording started...");
-                    } else if r == "queued" {
-                        println!("Recording stopped. Transcribing...");
-                    } else {
-                        println!("{}", r);
-                    }
-                }
-                Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
         }
-        Commands::Cancel => match ipc::send_command(Sockets::Voicy, "CANCEL") {
-            Ok(resp) => {
+        Commands::Toggle { dictate, btw, slot } => {
+            let cmd = build_recording_command("TOGGLE", dictate, btw, slot);
+            if let Some(resp) = send_daemon_command(&cmd) {
                 let r = resp.trim();
-                if r == "canceled_recording" {
-                    println!("Recording canceled.");
-                } else if r == "canceled_transcription" {
-                    println!("In-flight transcription canceled.");
-                } else if r == "idle" {
-                    println!("Voicy is currently idle.");
+                if r == "recording" {
+                    println!("Recording started...");
+                } else if r == "queued" {
+                    println!("Recording stopped. Transcribing...");
                 } else {
                     println!("{}", r);
                 }
             }
-            Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
-        },
+        }
+        Commands::Cancel => {
+            if let Some(resp) = send_daemon_command("CANCEL") {
+                match resp.trim() {
+                    "canceled_recording" => println!("Recording canceled."),
+                    "canceled_transcription" => println!("In-flight transcription canceled."),
+                    "idle" => println!("Voicy is currently idle."),
+                    other => println!("{}", other),
+                }
+            }
+        }
         Commands::Target {
             mut destination,
             mut slot,
             rain,
         } => {
             if rain {
-                match ipc::send_command(Sockets::Rain, "TARGET:RAIN") {
-                    Ok(resp) => print!("{}", resp),
-                    Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
+                // TODO: --rain only emits "hala rain!" and is slated for future removal
+                let payload = client::rain::rain::RainMessage::greeting();
+                match ipc::send_fire_and_forget(Sockets::Rain, &payload) {
+                    Ok(()) => println!("{}", payload),
+                    Err(e) => eprintln!("Error communicating with RAIN socket: {}", e),
                 }
                 return Ok(());
             }
@@ -245,8 +199,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Convenience shortcut: `voicy target <number>` -> sets current pane `here` to `<number>`
             if slot.is_none() {
                 if let Some(ref dest) = destination {
-                    let trimmed = dest.trim();
-                    if let Ok(num) = trimmed.parse::<u8>() {
+                    if let Ok(num) = dest.trim().parse::<u8>() {
                         if num <= 10 {
                             destination = Some("here".to_string());
                             slot = Some(num);
@@ -267,9 +220,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None
                 };
                 if let Some(cmd) = special {
-                    match ipc::send_command(Sockets::Voicy, cmd) {
-                        Ok(resp) => print!("{}", resp),
-                        Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
+                    if let Some(resp) = send_daemon_command(cmd) {
+                        print!("{}", resp);
                     }
                     return Ok(());
                 }
@@ -309,9 +261,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
             };
 
-            match ipc::send_command(Sockets::Voicy, &cmd) {
-                Ok(resp) => print!("{}", resp),
-                Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
+            if let Some(resp) = send_daemon_command(&cmd) {
+                print!("{}", resp);
             }
         }
         Commands::Status { short, json } => {
@@ -319,9 +270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match ipc::send_command(Sockets::Voicy, cmd) {
                 Ok(resp) => {
                     let r = resp.trim();
-                    if short {
-                        println!("{}", r);
-                    } else if json {
+                    if short || json {
                         println!("{}", r);
                     } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(r) {
                         client::local::status::print_status(&val);
@@ -333,7 +282,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Watch => {
-            watch_daemon_status(&socket_path)?;
+            watch_daemon_status()?;
         }
         Commands::Tts {
             text,
@@ -343,41 +292,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             volume,
         } => {
             if queue_free {
-                match ipc::send_command(Sockets::Voicy, "TTS_CLEAR_AND_STOP") {
-                    Ok(resp) => {
-                        let r = resp.trim();
-                        if r != "ok" {
-                            println!("{}", r);
-                        }
-                    }
-                    Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
-                }
+                send_daemon_ok("TTS_CLEAR_AND_STOP");
             } else if stop {
-                match ipc::send_command(Sockets::Voicy, "STOP_TTS") {
-                    Ok(resp) => {
-                        let r = resp.trim();
-                        if r != "ok" {
-                            println!("{}", r);
-                        }
-                    }
-                    Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
-                }
+                send_daemon_ok("STOP_TTS");
             } else if let Some(t) = text {
-                let payload = serde_json::json!({
-                    "text": t,
-                    "voice": voice,
-                    "volume": volume,
-                });
-                let cmd = format!("SPEAK:{}", payload);
-                match ipc::send_command(Sockets::Voicy, &cmd) {
-                    Ok(resp) => {
-                        let r = resp.trim();
-                        if r != "ok" {
-                            println!("{}", r);
-                        }
-                    }
-                    Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
-                }
+                send_speak_command(t, voice, volume);
             } else {
                 eprintln!("Error: Please provide text to speak, or use --stop or --queue-free");
             }
@@ -387,37 +306,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             voice,
             volume,
         } => {
-            let payload = serde_json::json!({
-                "text": text,
-                "voice": voice,
-                "volume": volume,
-            });
-            let cmd = format!("SPEAK:{}", payload);
-            match ipc::send_command(Sockets::Voicy, &cmd) {
-                Ok(resp) => {
-                    let r = resp.trim();
-                    if r != "ok" {
-                        println!("{}", r);
-                    }
-                }
-                Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
-            }
+            send_speak_command(text, voice, volume);
         }
-        Commands::StopTts => match ipc::send_command(Sockets::Voicy, "STOP_TTS") {
-            Ok(resp) => {
-                let r = resp.trim();
-                if r != "ok" {
-                    println!("{}", r);
-                }
-            }
-            Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
-        },
-        Commands::ListVoices => match ipc::send_command(Sockets::Voicy, "LIST_VOICES") {
-            Ok(resp) => {
+        Commands::StopTts => {
+            send_daemon_ok("STOP_TTS");
+        }
+        Commands::ListVoices => {
+            if let Some(resp) = send_daemon_command("LIST_VOICES") {
                 println!("{}", resp.trim());
             }
-            Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
-        },
+        }
         Commands::Client { action } => {
             let sub = action.as_deref().unwrap_or("toggle").to_lowercase();
             let cmd = match sub.as_str() {
@@ -434,36 +332,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
 
-            match ipc::send_command(Sockets::Voicy, cmd) {
-                Ok(resp) => {
-                    let r = resp.trim();
-                    if sub == "status" {
-                        println!("{}", r);
-                    } else {
-                        println!("Client mode: {}", r);
-                    }
+            if let Some(resp) = send_daemon_command(cmd) {
+                let r = resp.trim();
+                if sub == "status" {
+                    println!("{}", r);
+                } else {
+                    println!("Client mode: {}", r);
                 }
-                Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
             }
         }
         Commands::Dataset { target, action } => {
             let cmd = match (target.as_deref(), action.as_deref()) {
-                (Some("audio"), Some("on")) => "DATASET:AUDIO:ON".to_string(),
-                (Some("audio"), Some("off")) => "DATASET:AUDIO:OFF".to_string(),
-                (Some("audio"), Some("status") | None) => "DATASET:AUDIO:STATUS".to_string(),
-                (Some("text"), Some("on")) => "DATASET:TEXT:ON".to_string(),
-                (Some("text"), Some("off")) => "DATASET:TEXT:OFF".to_string(),
-                (Some("text"), Some("status") | None) => "DATASET:TEXT:STATUS".to_string(),
-                (Some("status"), _) | (None, _) => "DATASET:STATUS".to_string(),
+                (Some("audio"), Some("on")) => "DATASET:AUDIO:ON",
+                (Some("audio"), Some("off")) => "DATASET:AUDIO:OFF",
+                (Some("audio"), Some("status") | None) => "DATASET:AUDIO:STATUS",
+                (Some("text"), Some("on")) => "DATASET:TEXT:ON",
+                (Some("text"), Some("off")) => "DATASET:TEXT:OFF",
+                (Some("text"), Some("status") | None) => "DATASET:TEXT:STATUS",
+                (Some("status"), _) | (None, _) => "DATASET:STATUS",
                 (Some(other), _) => {
                     eprintln!("Unknown dataset target: '{}'. Usage: voicy dataset [audio|text|status] [on|off]", other);
                     return Ok(());
                 }
             };
 
-            match ipc::send_command(Sockets::Voicy, &cmd) {
-                Ok(resp) => print!("{}", resp),
-                Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
+            if let Some(resp) = send_daemon_command(cmd) {
+                print!("{}", resp);
             }
         }
         Commands::Model { name } => {
@@ -471,9 +365,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(ref n) => format!("MODEL:{}", n.trim()),
                 None => "MODEL".to_string(),
             };
-            match ipc::send_command(Sockets::Voicy, &cmd) {
-                Ok(resp) => print!("{}", resp),
-                Err(e) => eprintln!("Error communicating with voicy daemon: {}", e),
+            if let Some(resp) = send_daemon_command(&cmd) {
+                print!("{}", resp);
             }
         }
     }
@@ -481,7 +374,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn watch_daemon_status(_socket_path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+fn send_daemon_command(cmd: &str) -> Option<String> {
+    match ipc::send_command(Sockets::Voicy, cmd) {
+        Ok(resp) => Some(resp),
+        Err(e) => {
+            eprintln!("Error communicating with voicy daemon: {}", e);
+            None
+        }
+    }
+}
+
+fn send_daemon_ok(cmd: &str) {
+    if let Some(resp) = send_daemon_command(cmd) {
+        let r = resp.trim();
+        if r != "ok" {
+            println!("{}", r);
+        }
+    }
+}
+
+fn build_recording_command(action: &str, dictate: bool, btw: bool, slot: Option<u8>) -> String {
+    let mut parts = vec![action];
+    if btw {
+        parts.push("BTW");
+    } else if dictate {
+        parts.push("DICTATE");
+    }
+    let mut cmd = parts.join(":");
+    if let Some(s) = slot {
+        cmd = format!("{}:SLOT:{}", cmd, s);
+    }
+    cmd
+}
+
+fn send_speak_command(text: String, voice: Option<String>, volume: Option<f32>) {
+    let payload = serde_json::json!({
+        "text": text,
+        "voice": voice,
+        "volume": volume,
+    });
+    send_daemon_ok(&format!("SPEAK:{}", payload));
+}
+
+fn watch_daemon_status() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_state = String::new();
 
     loop {

@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: postprocess.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-28
-// Description: Transcription post-processor, command macros, and rule router
-// -----------------------------------------------------------------------------
-
 use crate::utils::prompts::{self, VOICY_SUFFIX};
 use lazy_static::lazy_static;
 use serde::Deserialize;
@@ -19,7 +7,6 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 pub const RULES_CONFIG_FILENAME: &str = "rules.toml";
-pub const RELATIVE_RULES_PATH: &str = ".config/voicy/rules.toml";
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct RulesConfig {
@@ -50,13 +37,11 @@ lazy_static! {
 fn config_path() -> PathBuf {
     #[cfg(test)]
     {
-        return PathBuf::from("/nonexistent/path/for/voicy/rules.toml");
+        PathBuf::from("/nonexistent/path/for/voicy/rules.toml")
     }
-    #[allow(unreachable_code)]
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(RELATIVE_RULES_PATH)
-    } else {
-        PathBuf::from(RELATIVE_RULES_PATH)
+    #[cfg(not(test))]
+    {
+        crate::paths::get_rules_path()
     }
 }
 
@@ -214,7 +199,7 @@ mod tests {
         );
         assert_eq!(post_process("BTW, check this out"), "/btw check this out");
         assert_eq!(post_process("By the way: check"), "/btw check");
-        assert_eq!(post_process("btw"), format!("/btw"));
+        assert_eq!(post_process("btw"), "/btw");
     }
 
     #[test]
