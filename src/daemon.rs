@@ -6,18 +6,48 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::client::ipc::{self, Sockets};
+use crate::client::ipc;
 use crate::client::local::{broadcaster, output, sink, TargetState};
-use crate::client::rain::rain::RainMessage;
 use crate::client::remote::ws_server;
 use crate::config;
 use crate::stt::{self, audio, preprocess};
 use crate::tts;
 use crate::utils::{sound, usage};
 
-const SHARE_VOICES_JSON_PATH: &str = ".local/share/voicy/assets/voices.json";
-const LOCAL_VOICES_JSON_PATH: &str = "assets/voices.json";
 const WS_PORT: u16 = 9099; // make this configurable
+
+struct SttWorkerContext {
+    audio_settings: config::AudioSettings,
+    is_transcribing: Arc<AtomicBool>,
+    is_typing: Arc<AtomicBool>,
+    canceled_task_id: Arc<AtomicU64>,
+    completed_task_id: Arc<AtomicU64>,
+    active_target: Arc<Mutex<Option<String>>>,
+    broadcaster: broadcaster::EventBroadcaster,
+    log_file: Option<PathBuf>,
+    dataset_settings: Arc<Mutex<config::DatasetSettings>>,
+}
+
+#[derive(Default)]
+struct SttSession {
+    transcript: Vec<String>,
+    audio_samples: Vec<f32>,
+}
+
+impl SttSession {
+    fn clear(&mut self) {
+        self.transcript.clear();
+        self.audio_samples.clear();
+    }
+}
+
+struct TaskCompletionGuard<'a>(&'a AtomicU64, u64);
+
+impl Drop for TaskCompletionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(self.1, Ordering::SeqCst);
+    }
+}
 
 // speech to text worker
 enum SttWorkerTask {
@@ -38,18 +68,215 @@ enum SttWorkerTask {
     },
 }
 
+fn reload_worker_model(
+    model_name: String,
+    model_profile: &config::ModelProfile,
+    resp_tx: Sender<Result<String, String>>,
+) -> Option<Box<dyn stt::SttEngine>> {
+    println!(
+        "[voicy] [worker] Reloading Whisper model to '{}' from {}...",
+        model_name,
+        model_profile.path.display()
+    );
+    match stt::create_engine(model_profile) {
+        Ok(engine) => {
+            println!(
+                "[voicy] [worker] Whisper model '{}' reloaded successfully!",
+                model_name
+            );
+            let _ = resp_tx.send(Ok(model_name));
+            Some(engine)
+        }
+        Err(e) => {
+            eprintln!(
+                "[voicy] [worker] Failed to reload Whisper model '{}': {}",
+                model_name, e
+            );
+            let _ = resp_tx.send(Err(e.to_string()));
+            None
+        }
+    }
+}
+
+fn transcribe_chunk(
+    raw_samples: &[f32],
+    task_id: u64,
+    stt_engine: &mut dyn stt::SttEngine,
+    ctx: &SttWorkerContext,
+    session: &mut SttSession,
+) {
+    let _done = TaskCompletionGuard(&ctx.completed_task_id, task_id);
+
+    if task_id <= ctx.canceled_task_id.load(Ordering::SeqCst) {
+        println!(
+            "[voicy] [worker] Chunk #{} canceled prior to transcription, skipping.",
+            task_id
+        );
+        session.clear();
+        return;
+    }
+
+    let trim_cfg = preprocess::SilenceTrimConfig {
+        threshold: ctx.audio_settings.silence_threshold,
+        frame_ms: ctx.audio_settings.frame_ms,
+        pad_ms: ctx.audio_settings.pad_ms,
+        compress_internal: ctx.audio_settings.compress_internal,
+        max_pause_ms: ctx.audio_settings.max_pause_ms,
+    };
+    let samples = preprocess::process_audio_with_config(raw_samples, &trim_cfg);
+    if samples.len() < 3200 {
+        return;
+    }
+
+    session.audio_samples.extend_from_slice(&samples);
+
+    ctx.is_transcribing.store(true, Ordering::SeqCst);
+    println!(
+        "[voicy] [worker] Transcribing chunk #{} ({} samples, {:.2}s)...",
+        task_id,
+        samples.len(),
+        samples.len() as f32 / 16000.0
+    );
+
+    let transcribe_result = stt_engine.transcribe(&samples);
+    ctx.is_transcribing.store(false, Ordering::SeqCst);
+
+    if task_id <= ctx.canceled_task_id.load(Ordering::SeqCst) {
+        println!(
+            "[voicy] [worker] Chunk #{} canceled during transcription, output discarded.",
+            task_id
+        );
+        session.clear();
+        return;
+    }
+
+    match transcribe_result {
+        Ok(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                println!(
+                    "[voicy] [worker] Discarded hallucination token: \"{}\"",
+                    trimmed
+                );
+            } else {
+                session.transcript.push(trimmed.to_string());
+                println!("[voicy] [worker] Chunk Result: \"{}\"", trimmed);
+            }
+        }
+        Err(e) => {
+            eprintln!("[voicy] [worker] Transcription error: {}", e);
+        }
+    }
+}
+
+fn commit_session(
+    is_dictate: bool,
+    is_btw: bool,
+    target_override: Option<String>,
+    task_id: u64,
+    ctx: &SttWorkerContext,
+    session: &mut SttSession,
+) {
+    let _done = TaskCompletionGuard(&ctx.completed_task_id, task_id);
+
+    if task_id <= ctx.canceled_task_id.load(Ordering::SeqCst) {
+        println!(
+            "[voicy] [worker] Commit task #{} canceled, skipping Enter submission.",
+            task_id
+        );
+        session.clear();
+        return;
+    }
+
+    let full_session_text = session.transcript.join(" ");
+    let session_samples = std::mem::take(&mut session.audio_samples);
+    session.transcript.clear();
+
+    let (audio_enabled, audio_dir, embed_transcript, text_enabled, text_log) = {
+        let d = ctx
+            .dataset_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            d.audio_enabled,
+            d.audio_dir.clone(),
+            d.embed_transcript,
+            d.text_enabled,
+            d.log_file.clone(),
+        )
+    };
+
+    let effective_log: Option<PathBuf> = if text_enabled {
+        text_log.or_else(|| ctx.log_file.clone())
+    } else {
+        None
+    };
+
+    let effective_target = match target_override {
+        Some(t) => Some(t),
+        None => ctx.active_target.lock().ok().and_then(|t| t.clone()),
+    };
+    let target_str = effective_target.as_deref();
+
+    if !full_session_text.trim().is_empty() {
+        let trimmed_session = full_session_text.trim();
+        println!(
+            "[voicy] [worker] Session finished. Broadcasting full transcript ({} chars): \"{}\"",
+            trimmed_session.len(),
+            trimmed_session
+        );
+
+        if audio_enabled && !audio_dir.as_os_str().is_empty() && !session_samples.is_empty() {
+            match output::save_audio_sample_with_metadata(
+                &session_samples,
+                16000,
+                trimmed_session,
+                &audio_dir,
+                embed_transcript,
+            ) {
+                Ok(saved_path) => {
+                    println!(
+                        "[voicy] [worker] Saved audio dataset sample to: {}",
+                        saved_path.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[voicy] [worker] Failed to save dataset audio sample: {}",
+                        e
+                    );
+                }
+            }
+        }
+
+        ctx.broadcaster.broadcast_transcription(trimmed_session);
+        output::copy_to_clipboard(trimmed_session);
+
+        ctx.is_typing.store(true, Ordering::SeqCst);
+        output::deliver_text_with_mode(
+            trimmed_session,
+            is_dictate,
+            is_btw,
+            true,
+            target_str,
+            effective_log.as_deref(),
+            false,
+        );
+        ctx.is_typing.store(false, Ordering::SeqCst);
+    }
+
+    ctx.is_typing.store(true, Ordering::SeqCst);
+    output::press_enter_key(is_dictate, target_str);
+    ctx.is_typing.store(false, Ordering::SeqCst);
+
+    sound::play_delivered_sound();
+}
+
 // speech to text worker thread
 fn start_stt_worker(
     model_profile: config::ModelProfile,
-    audio_settings: config::AudioSettings,
     rx: Receiver<SttWorkerTask>,
-    is_transcribing: Arc<AtomicBool>,
-    is_typing: Arc<AtomicBool>,
-    canceled_task_id: Arc<AtomicU64>,
-    active_target: Arc<Mutex<Option<String>>>,
-    broadcaster: broadcaster::EventBroadcaster,
-    log_file: Option<PathBuf>,
-    dataset_settings: Arc<Mutex<config::DatasetSettings>>,
+    ctx: SttWorkerContext,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         println!(
@@ -67,10 +294,7 @@ fn start_stt_worker(
             }
         };
 
-        // transcript for the whole recording session
-        let mut session_transcript: Vec<String> = Vec::new();
-        // audio of the whole recording session
-        let mut session_audio_samples: Vec<f32> = Vec::new();
+        let mut session = SttSession::default();
 
         while let Ok(task) = rx.recv() {
             match task {
@@ -79,209 +303,79 @@ fn start_stt_worker(
                     model_profile,
                     resp_tx,
                 } => {
-                    println!(
-                        "[voicy] [worker] Reloading Whisper model to '{}' from {}...",
-                        model_name,
-                        model_profile.path.display()
-                    );
-                    match stt::create_engine(&model_profile) {
-                        Ok(engine) => {
-                            stt_engine = engine;
-                            println!(
-                                "[voicy] [worker] Whisper model '{}' reloaded successfully!",
-                                model_name
-                            );
-                            let _ = resp_tx.send(Ok(model_name));
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[voicy] [worker] Failed to reload Whisper model '{}': {}",
-                                model_name, e
-                            );
-                            let _ = resp_tx.send(Err(e.to_string()));
-                        }
+                    if let Some(new_engine) =
+                        reload_worker_model(model_name, &model_profile, resp_tx)
+                    {
+                        stt_engine = new_engine;
                     }
                 }
-
                 SttWorkerTask::TranscribeChunk {
                     samples: raw_samples,
                     task_id,
-                } => {
-                    // Cancellation check
-                    if task_id <= canceled_task_id.load(Ordering::SeqCst) {
-                        println!(
-                            "[voicy] [worker] Chunk #{} canceled prior to transcription, skipping.",
-                            task_id
-                        );
-                        session_transcript.clear();
-                        session_audio_samples.clear();
-                        continue;
-                    }
-
-                    // preprocess audio with loaded config settings
-                    let trim_cfg = preprocess::SilenceTrimConfig {
-                        threshold: audio_settings.silence_threshold,
-                        frame_ms: audio_settings.frame_ms,
-                        pad_ms: audio_settings.pad_ms,
-                        compress_internal: audio_settings.compress_internal,
-                        max_pause_ms: audio_settings.max_pause_ms,
-                    };
-                    let samples = preprocess::process_audio_with_config(&raw_samples, &trim_cfg);
-                    if samples.len() < 3200 {
-                        continue;
-                    }
-
-                    // Accumulate audio samples for dataset collection
-                    session_audio_samples.extend_from_slice(&samples);
-
-                    is_transcribing.store(true, Ordering::SeqCst);
-                    println!(
-                        "[voicy] [worker] Transcribing chunk #{} ({} samples, {:.2}s)...",
-                        task_id,
-                        samples.len(),
-                        samples.len() as f32 / 16000.0
-                    );
-
-                    let transcribe_result = stt_engine.transcribe(&samples);
-                    is_transcribing.store(false, Ordering::SeqCst);
-
-                    if task_id <= canceled_task_id.load(Ordering::SeqCst) {
-                        println!(
-                            "[voicy] [worker] Chunk #{} canceled during transcription, output discarded.",
-                            task_id
-                        );
-                        session_transcript.clear();
-                        session_audio_samples.clear();
-                        continue;
-                    }
-
-                    match transcribe_result {
-                        Ok(text) => {
-                            let trimmed = text.trim();
-                            if trimmed.is_empty() {
-                                println!(
-                                    "[voicy] [worker] Discarded hallucination token: \"{}\"",
-                                    trimmed
-                                );
-                            } else {
-                                session_transcript.push(trimmed.to_string());
-                                println!("[voicy] [worker] Chunk Result: \"{}\"", trimmed);
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[voicy] [worker] Transcription error: {}", e);
-                        }
-                    }
-                }
-
+                } => transcribe_chunk(
+                    &raw_samples,
+                    task_id,
+                    stt_engine.as_mut(),
+                    &ctx,
+                    &mut session,
+                ),
                 SttWorkerTask::CommitSession {
                     is_dictate,
                     is_btw,
                     target_override,
                     task_id,
-                } => {
-                    if task_id <= canceled_task_id.load(Ordering::SeqCst) {
-                        println!(
-                            "[voicy] [worker] Commit task #{} canceled, skipping Enter submission.",
-                            task_id
-                        );
-                        session_transcript.clear();
-                        session_audio_samples.clear();
-                        continue;
-                    }
-
-                    let full_session_text = session_transcript.join(" ");
-                    let session_samples = std::mem::take(&mut session_audio_samples);
-                    session_transcript.clear();
-
-                    let (audio_enabled, audio_dir, embed_transcript, text_enabled, text_log) = {
-                        let d = dataset_settings.lock().unwrap();
-                        (
-                            d.audio_enabled,
-                            d.audio_dir.clone(),
-                            d.embed_transcript,
-                            d.text_enabled,
-                            d.log_file.clone(),
-                        )
-                    };
-
-                    let effective_log: Option<PathBuf> = if text_enabled {
-                        text_log.or_else(|| log_file.clone())
-                    } else {
-                        None
-                    };
-
-                    let effective_target = match target_override.as_deref() {
-                        Some(t) => Some(t.to_string()),
-                        None => active_target.lock().ok().and_then(|t| t.clone()),
-                    };
-                    let target_str = effective_target.as_deref();
-
-                    if !full_session_text.trim().is_empty() {
-                        let trimmed_session = full_session_text.trim();
-                        println!(
-                            "[voicy] [worker] Session finished. Broadcasting full transcript ({} chars): \"{}\"",
-                            trimmed_session.len(),
-                            trimmed_session
-                        );
-
-                        // Save audio dataset sample if audio_enabled
-                        if audio_enabled
-                            && !audio_dir.as_os_str().is_empty()
-                            && !session_samples.is_empty()
-                        {
-                            match output::save_audio_sample_with_metadata(
-                                &session_samples,
-                                16000,
-                                trimmed_session,
-                                &audio_dir,
-                                embed_transcript,
-                            ) {
-                                Ok(saved_path) => {
-                                    println!(
-                                        "[voicy] [worker] Saved audio dataset sample to: {}",
-                                        saved_path.display()
-                                    );
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "[voicy] [worker] Failed to save dataset audio sample: {}",
-                                        e
-                                    );
-                                }
-                            }
-                        }
-
-                        // Broadcast full accumulated session to socket
-                        broadcaster.broadcast_transcription(trimmed_session);
-                        // Copy full accumulated session to clipboard
-                        output::copy_to_clipboard(trimmed_session);
-
-                        // Deliver full accumulated session text
-                        is_typing.store(true, Ordering::SeqCst);
-                        output::deliver_text_with_mode(
-                            trimmed_session,
-                            is_dictate,
-                            is_btw,
-                            true,
-                            target_str,
-                            effective_log.as_deref(),
-                            false,
-                        );
-                        is_typing.store(false, Ordering::SeqCst);
-                    }
-
-                    // Press Enter on target window / tmux pane
-                    is_typing.store(true, Ordering::SeqCst);
-                    output::press_enter_key(is_dictate, target_str);
-                    is_typing.store(false, Ordering::SeqCst);
-
-                    // Play delivered sound cue once on session completion
-                    sound::play_delivered_sound();
-                }
+                } => commit_session(
+                    is_dictate,
+                    is_btw,
+                    target_override,
+                    task_id,
+                    &ctx,
+                    &mut session,
+                ),
             }
         }
     })
+}
+
+fn get_daemon_status(
+    recorder: &audio::AudioRecorder,
+    is_transcribing: &AtomicBool,
+    is_typing: &AtomicBool,
+    tts_manager: &Option<Arc<dyn tts::TtsEngine>>,
+    shared_state: &ws_server::SharedDaemonState,
+) -> &'static str {
+    let client_state = if shared_state.client_mode_enabled.load(Ordering::SeqCst)
+        && shared_state.client_connected.load(Ordering::SeqCst)
+    {
+        shared_state
+            .client_active_state
+            .lock()
+            .ok()
+            .map(|s| s.clone())
+            .unwrap_or_else(|| "idle".to_string())
+    } else {
+        "idle".to_string()
+    };
+
+    if recorder.is_recording() {
+        "recording"
+    } else if client_state == "listening" {
+        "client_listening"
+    } else if is_transcribing.load(Ordering::SeqCst) {
+        "transcribing"
+    } else if client_state == "transmitting" {
+        "client_transmitting"
+    } else if is_typing.load(Ordering::SeqCst) {
+        "typing"
+    } else if tts_manager
+        .as_ref()
+        .map(|t| t.is_speaking())
+        .unwrap_or(false)
+    {
+        "speaking"
+    } else {
+        "idle"
+    }
 }
 
 pub fn run_daemon(
@@ -345,6 +439,7 @@ pub fn run_daemon(
     let is_typing = Arc::new(AtomicBool::new(false));
     let task_counter = Arc::new(AtomicU64::new(0));
     let canceled_task_id = Arc::new(AtomicU64::new(0));
+    let completed_task_id = Arc::new(AtomicU64::new(0));
     // Targets persist in XDG_RUNTIME_DIR across daemon restarts, but clear on PC reboot (tmpfs)
     let initial_target_state = TargetState::load();
     let active_target = Arc::new(Mutex::new(initial_target_state.target));
@@ -371,18 +466,18 @@ pub fn run_daemon(
     }
 
     let log_file = voicy_cfg.dataset.log_file.clone();
-    let _worker_handle = start_stt_worker(
-        model_profile.clone(),
-        voicy_cfg.audio.clone(),
-        rx,
-        Arc::clone(&is_transcribing),
-        Arc::clone(&is_typing),
-        Arc::clone(&canceled_task_id),
-        Arc::clone(&active_target),
-        event_broadcaster.clone(),
+    let worker_ctx = SttWorkerContext {
+        audio_settings: voicy_cfg.audio.clone(),
+        is_transcribing: Arc::clone(&is_transcribing),
+        is_typing: Arc::clone(&is_typing),
+        canceled_task_id: Arc::clone(&canceled_task_id),
+        completed_task_id: Arc::clone(&completed_task_id),
+        active_target: Arc::clone(&active_target),
+        broadcaster: event_broadcaster.clone(),
         log_file,
-        Arc::clone(&dataset_settings),
-    );
+        dataset_settings: Arc::clone(&dataset_settings),
+    };
+    let _worker_handle = start_stt_worker(model_profile.clone(), rx, worker_ctx);
 
     println!("[voicy] Initializing audio recorder with arithmetic chunker...");
     let mut recorder = audio::AudioRecorder::new(voicy_cfg.audio.silence_threshold)?;
@@ -410,7 +505,11 @@ pub fn run_daemon(
                 }
             }
         } else {
-            if !voicy_cfg.tts.model_dir.exists() {
+            if !voicy_cfg.tts.enabled {
+                println!("[voicy] TTS disabled in config.toml.");
+            } else if voicy_cfg.tts.model_dir.as_os_str().is_empty()
+                || !voicy_cfg.tts.model_dir.exists()
+            {
                 println!(
                     "[voicy] Phonon TTS model not found at {}. TTS disabled.",
                     voicy_cfg.tts.model_dir.display()
@@ -426,13 +525,15 @@ pub fn run_daemon(
     );
 
     let sock_for_cleanup = socket_path.clone();
+    let broadcaster_for_cleanup = broadcaster_socket.clone();
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
 
     ctrlc::set_handler(move || {
         println!("\n[voicy] Received termination signal. Cleaning up...");
-        sink::resume_media();
+        sink::force_resume_media();
         let _ = std::fs::remove_file(&sock_for_cleanup);
+        let _ = std::fs::remove_file(&broadcaster_for_cleanup);
         r.store(false, Ordering::SeqCst);
         std::process::exit(0);
     })?;
@@ -456,6 +557,8 @@ pub fn run_daemon(
                 continue;
             }
         };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         let mut reader = BufReader::new(&stream);
         let mut line = String::new();
@@ -484,19 +587,6 @@ pub fn run_daemon(
             clean_cmd.truncate(clean_cmd.len() - 8);
         }
         let base_cmd = clean_cmd.as_str();
-
-        if base_cmd == "TARGET:RAIN" {
-            println!(
-                "[voicy] [RAIN] Rain target signal received! Sending greeting across RAIN socket."
-            );
-            let payload = RainMessage::greeting();
-            if let Err(e) = ipc::send_command(Sockets::Rain, &payload) {
-                println!("[voicy] [RAIN] Notice: Could not deliver greeting to RAIN socket: {}", e);
-            }
-            let _ = stream.write_all(b"{\"hala rain!\"}\n");
-            let _ = stream.flush();
-            continue;
-        }
 
         if base_cmd == "TARGET:CLR_ALL" {
             let mut state = TargetState::load();
@@ -613,24 +703,24 @@ pub fn run_daemon(
 
         match base_cmd {
             "START" => {
-                if let Some(slot) = slot_opt {
-                    let state = TargetState::load();
-                    if state.get_slot(slot).is_none() {
-                        let msg = format!("There are no targets attached to target {}.", slot);
-                        println!("[voicy] {}", msg);
-                        sound::play_rejected_sound();
-                        let _ = stream.write_all(format!("error: {}\n", msg).as_bytes());
-                        let _ = stream.flush();
-                        continue;
-                    }
-                    active_recording_target = state.get_slot(slot).cloned();
-                } else {
-                    active_recording_target = None;
-                }
-
                 if recorder.is_recording() {
                     let _ = stream.write_all(b"already_recording\n");
                 } else {
+                    if let Some(slot) = slot_opt {
+                        let state = TargetState::load();
+                        if state.get_slot(slot).is_none() {
+                            let msg = format!("There are no targets attached to target {}.", slot);
+                            println!("[voicy] {}", msg);
+                            sound::play_rejected_sound();
+                            let _ = stream.write_all(format!("error: {}\n", msg).as_bytes());
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        active_recording_target = state.get_slot(slot).cloned();
+                    } else {
+                        active_recording_target = None;
+                    }
+
                     active_recording_is_dictate = is_dictate_cmd;
                     active_recording_is_btw = is_btw_cmd;
                     println!(
@@ -666,6 +756,9 @@ pub fn run_daemon(
                             let _ = stream.write_all(b"recording\n");
                         }
                         Err(e) => {
+                            active_recording_is_dictate = false;
+                            active_recording_is_btw = false;
+                            active_recording_target = None;
                             sink::resume_media();
                             if let Some(ref tts) = tts_manager {
                                 tts.resume_playback();
@@ -691,12 +784,16 @@ pub fn run_daemon(
                         let _ = h.join();
                     }
 
+                    let session_dictate = std::mem::take(&mut active_recording_is_dictate);
+                    let session_btw = std::mem::take(&mut active_recording_is_btw);
+                    let session_target = active_recording_target.take();
+
                     // Enqueue final commit task
                     let tid = task_counter.fetch_add(1, Ordering::SeqCst) + 1;
                     let _ = tx.send(SttWorkerTask::CommitSession {
-                        is_dictate: active_recording_is_dictate,
-                        is_btw: active_recording_is_btw,
-                        target_override: active_recording_target.take(),
+                        is_dictate: session_dictate,
+                        is_btw: session_btw,
+                        target_override: session_target,
                         task_id: tid,
                     });
 
@@ -721,11 +818,15 @@ pub fn run_daemon(
                         let _ = h.join();
                     }
 
+                    let session_dictate = std::mem::take(&mut active_recording_is_dictate);
+                    let session_btw = std::mem::take(&mut active_recording_is_btw);
+                    let session_target = active_recording_target.take();
+
                     let tid = task_counter.fetch_add(1, Ordering::SeqCst) + 1;
                     let _ = tx.send(SttWorkerTask::CommitSession {
-                        is_dictate: active_recording_is_dictate,
-                        is_btw: active_recording_is_btw,
-                        target_override: active_recording_target.take(),
+                        is_dictate: session_dictate,
+                        is_btw: session_btw,
+                        target_override: session_target,
                         task_id: tid,
                     });
 
@@ -784,6 +885,9 @@ pub fn run_daemon(
                             let _ = stream.write_all(b"recording\n");
                         }
                         Err(e) => {
+                            active_recording_is_dictate = false;
+                            active_recording_is_btw = false;
+                            active_recording_target = None;
                             sink::resume_media();
                             if let Some(ref tts) = tts_manager {
                                 tts.resume_playback();
@@ -799,6 +903,9 @@ pub fn run_daemon(
             "CANCEL" => {
                 if recorder.is_recording() {
                     recorder.cancel();
+                    active_recording_is_dictate = false;
+                    active_recording_is_btw = false;
+                    active_recording_target = None;
                     sink::resume_media();
                     if let Some(ref tts) = tts_manager {
                         tts.resume_playback();
@@ -812,7 +919,9 @@ pub fn run_daemon(
                         "[voicy] [cancel] Top of stack: Active recording canceled and discarded."
                     );
                     let _ = stream.write_all(b"canceled_recording\n");
-                } else if is_transcribing.load(Ordering::SeqCst) {
+                } else if is_transcribing.load(Ordering::SeqCst)
+                    || completed_task_id.load(Ordering::SeqCst) < task_counter.load(Ordering::SeqCst)
+                {
                     let current_tid = task_counter.load(Ordering::SeqCst);
                     canceled_task_id.store(current_tid, Ordering::SeqCst);
                     println!(
@@ -827,38 +936,13 @@ pub fn run_daemon(
             }
 
             "STATUS" => {
-                let client_state = if shared_state.client_mode_enabled.load(Ordering::SeqCst)
-                    && shared_state.client_connected.load(Ordering::SeqCst)
-                {
-                    shared_state
-                        .client_active_state
-                        .lock()
-                        .ok()
-                        .map(|s| s.clone())
-                        .unwrap_or_else(|| "idle".to_string())
-                } else {
-                    "idle".to_string()
-                };
-
-                let state = if recorder.is_recording() {
-                    "recording"
-                } else if client_state == "listening" {
-                    "client_listening"
-                } else if is_transcribing.load(Ordering::SeqCst) {
-                    "transcribing"
-                } else if client_state == "transmitting" {
-                    "client_transmitting"
-                } else if is_typing.load(Ordering::SeqCst) {
-                    "typing"
-                } else if tts_manager
-                    .as_ref()
-                    .map(|t| t.is_speaking())
-                    .unwrap_or(false)
-                {
-                    "speaking"
-                } else {
-                    "idle"
-                };
+                let state = get_daemon_status(
+                    &recorder,
+                    &is_transcribing,
+                    &is_typing,
+                    &tts_manager,
+                    &shared_state,
+                );
                 let _ = stream.write_all(format!("{}\n", state).as_bytes());
                 let _ = stream.flush();
             }
@@ -903,21 +987,13 @@ pub fn run_daemon(
             }
 
             "STATUS_FULL" => {
-                let state = if recorder.is_recording() {
-                    "recording"
-                } else if is_transcribing.load(Ordering::SeqCst) {
-                    "transcribing"
-                } else if is_typing.load(Ordering::SeqCst) {
-                    "typing"
-                } else if tts_manager
-                    .as_ref()
-                    .map(|t| t.is_speaking())
-                    .unwrap_or(false)
-                {
-                    "speaking"
-                } else {
-                    "idle"
-                };
+                let state = get_daemon_status(
+                    &recorder,
+                    &is_transcribing,
+                    &is_typing,
+                    &tts_manager,
+                    &shared_state,
+                );
 
                 let target_lock = active_target.lock().ok();
                 let target_val = target_lock.as_deref().and_then(|t| t.clone());
@@ -1053,6 +1129,7 @@ pub fn run_daemon(
                         continue;
                     }
 
+                    let new_profile = profile.clone();
                     let (resp_tx, resp_rx) = mpsc::channel();
                     if let Err(e) = tx.send(SttWorkerTask::ReloadModel {
                         model_name: target_name.to_string(),
@@ -1068,6 +1145,7 @@ pub fn run_daemon(
                     match resp_rx.recv_timeout(Duration::from_secs(30)) {
                         Ok(Ok(reloaded_name)) => {
                             active_model_name = reloaded_name.clone();
+                            model_profile = new_profile;
                             voicy_cfg.active_model = reloaded_name.clone();
                             if let Err(e) = voicy_cfg.save() {
                                 eprintln!("[voicy] Warning: Failed to persist config: {}", e);
@@ -1217,27 +1295,18 @@ pub fn run_daemon(
 fn get_voice_catalog_formatted() -> String {
     let mut out = String::from("Available On-Device Voices:\n");
 
-    let asset_paths = [
-        std::env::var("HOME")
-            .ok()
-            .map(|h| PathBuf::from(h).join(SHARE_VOICES_JSON_PATH)),
-        Some(PathBuf::from(LOCAL_VOICES_JSON_PATH)),
-    ];
-
     let mut loaded = false;
-    for path_opt in asset_paths {
-        if let Some(path) = path_opt {
-            if path.exists() {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(voices) = serde_json::from_str::<Vec<serde_json::Value>>(&content) {
-                        for v in voices {
-                            let name = v["name"].as_str().unwrap_or("Unknown");
-                            let desc = v["description"].as_str().unwrap_or("");
-                            out.push_str(&format!("- {}: {}\n", name, desc));
-                        }
-                        loaded = true;
-                        break;
+    for path in crate::paths::get_voices_json_paths() {
+        if path.exists() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(voices) = serde_json::from_str::<Vec<serde_json::Value>>(&content) {
+                    for v in voices {
+                        let name = v["name"].as_str().unwrap_or("Unknown");
+                        let desc = v["description"].as_str().unwrap_or("");
+                        out.push_str(&format!("- {}: {}\n", name, desc));
                     }
+                    loaded = true;
+                    break;
                 }
             }
         }
