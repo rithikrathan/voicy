@@ -41,7 +41,7 @@ enum Commands {
         #[arg(short, long)]
         btw: bool, // Prepend /btw and append with agent instruction context
         #[arg(short, long)]
-        slot: Option<u8>, // Target slot number (1-10)
+        slot: Option<u8>, // Target slot number (0-9, up to 255)
     },
 
     // Push-to-talk: stop recording, transcribe, and deliver text
@@ -53,14 +53,14 @@ enum Commands {
         #[arg(short, long)]
         btw: bool, // prepend /btw and append instructions
         #[arg(short, long)]
-        slot: Option<u8>, // Target slot number (1-10)
+        slot: Option<u8>, // Target slot number (0-9, up to 255)
     },
     Cancel,
-    /// Inspect or set tmux target panes ('here', 'clear', 'null', '<target>', 'clra', or 'list'), with optional slot (1-10) or special targets
+    /// Inspect or set tmux target panes ('here', 'clear', 'null', '<target>', 'clra', or 'list'), with optional slot (0-9, up to 255) or special targets
     Target {
         /// Target destination e.g. 'here', 'clear', 'null', 'none', 'clra', 'list', or 'session:window.pane'
         destination: Option<String>,
-        /// Optional target slot (1-10). If omitted, sets or queries primary target.
+        /// Optional target slot (0-9, up to 255). If omitted, sets or queries primary target.
         slot: Option<u8>,
         /// Special rain target trigger
         #[arg(long)]

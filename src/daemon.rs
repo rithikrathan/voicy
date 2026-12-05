@@ -782,7 +782,9 @@ fn initialize_tts(tts_cfg: &config::TtsSettings) -> Option<Arc<dyn tts::TtsEngin
     } else {
         if !tts_cfg.enabled {
             println!("[voicy] TTS disabled in config.toml.");
-        } else if tts_cfg.model_dir.as_os_str().is_empty() || !tts_cfg.model_dir.exists() {
+        } else if tts_cfg.model_dir.as_os_str().is_empty() {
+            println!("[voicy] Phonon TTS model_dir not configured. TTS disabled.");
+        } else if !tts_cfg.model_dir.exists() {
             println!(
                 "[voicy] Phonon TTS model not found at {}. TTS disabled.",
                 tts_cfg.model_dir.display()
