@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::config::ModelProfile;
 use sherpa_rs::whisper::{WhisperConfig, WhisperRecognizer};
 use std::fs;
@@ -67,19 +65,6 @@ impl WhisperEngine {
 
         let recognizer = WhisperRecognizer::new(config)?;
         Ok(Self { recognizer })
-    }
-
-    pub fn new<P: AsRef<Path>>(model_dir: P) -> Result<Self, Box<dyn std::error::Error>> {
-        let profile = ModelProfile {
-            engine: "whisper".to_string(),
-            path: model_dir.as_ref().to_path_buf(),
-            encoder: None,
-            decoder: None,
-            tokens: None,
-            language: "en".to_string(),
-            num_threads: 4,
-        };
-        Self::from_profile(&profile)
     }
 
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, Box<dyn std::error::Error>> {

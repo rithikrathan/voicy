@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: preprocess.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Audio preprocessing to remove silences in the audio chunk
-// -----------------------------------------------------------------------------
-
 pub const ENABLE_PREPROCESSING: bool = true; // Master switch to enable or disable audio pre-processing.
 pub const ENABLE_HIGH_PASS: bool = true;
 pub const ENABLE_SILENCE_TRIM: bool = true;
@@ -101,6 +89,17 @@ fn high_pass_80hz(samples: &mut [f32], sample_rate: f32) {
     }
 }
 
+fn detect_speech_frames(samples: &[f32], frame_size: usize, threshold: f32) -> Vec<bool> {
+    samples
+        .chunks_exact(frame_size)
+        .map(|frame| {
+            let sum_sq: f32 = frame.iter().map(|&x| x * x).sum();
+            let rms = (sum_sq / frame_size as f32).sqrt();
+            rms >= threshold
+        })
+        .collect()
+}
+
 /// Trims leading/trailing silence and optionally compresses long internal pauses.
 pub fn trim_silence(samples: &[f32], sample_rate: usize, config: &SilenceTrimConfig) -> Vec<f32> {
     let frame_size = (sample_rate * config.frame_ms) / 1000;
@@ -109,18 +108,7 @@ pub fn trim_silence(samples: &[f32], sample_rate: usize, config: &SilenceTrimCon
     }
 
     let pad_samples = (sample_rate * config.pad_ms) / 1000;
-    let num_frames = samples.len() / frame_size;
-
-    let mut is_speech = vec![false; num_frames];
-    for i in 0..num_frames {
-        let start = i * frame_size;
-        let frame = &samples[start..start + frame_size];
-        let sum_sq: f32 = frame.iter().map(|&x| x * x).sum();
-        let rms = (sum_sq / frame_size as f32).sqrt();
-        if rms >= config.threshold {
-            is_speech[i] = true;
-        }
-    }
+    let is_speech = detect_speech_frames(samples, frame_size, config.threshold);
 
     let first_speech = is_speech.iter().position(|&s| s);
     let last_speech = is_speech.iter().rposition(|&s| s);
@@ -141,26 +129,16 @@ pub fn trim_silence(samples: &[f32], sample_rate: usize, config: &SilenceTrimCon
 
     // Internal pause compression
     let max_pause_frames = (config.max_pause_ms / config.frame_ms).max(1);
-    let outer_num_frames = trimmed_outer.len() / frame_size;
-    let mut outer_speech = vec![false; outer_num_frames];
-
-    for i in 0..outer_num_frames {
-        let start = i * frame_size;
-        let frame = &trimmed_outer[start..start + frame_size];
-        let sum_sq: f32 = frame.iter().map(|&x| x * x).sum();
-        let rms = (sum_sq / frame_size as f32).sqrt();
-        if rms >= config.threshold {
-            outer_speech[i] = true;
-        }
-    }
+    let outer_speech = detect_speech_frames(trimmed_outer, frame_size, config.threshold);
+    let outer_num_frames = outer_speech.len();
 
     let mut keep_mask = vec![false; trimmed_outer.len()];
     let mut silence_run = 0;
 
-    for i in 0..outer_num_frames {
+    for (i, &speech) in outer_speech.iter().enumerate() {
         let start = i * frame_size;
         let end = start + frame_size;
-        if outer_speech[i] {
+        if speech {
             silence_run = 0;
             keep_mask[start..end].fill(true);
         } else {

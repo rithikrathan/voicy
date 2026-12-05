@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: config.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Manage and load configurations
-// -----------------------------------------------------------------------------
-
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -131,7 +119,7 @@ impl Default for TtsSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct VoicyConfig {
     pub active_model: String,
@@ -141,20 +129,6 @@ pub struct VoicyConfig {
     pub dataset: DatasetSettings,
     pub sound: SoundSettings,
     pub tts: TtsSettings,
-}
-
-impl Default for VoicyConfig {
-    fn default() -> Self {
-        Self {
-            active_model: String::new(),
-            models: HashMap::new(),
-            audio: AudioSettings::default(),
-            output: OutputSettings::default(),
-            dataset: DatasetSettings::default(),
-            sound: SoundSettings::default(),
-            tts: TtsSettings::default(),
-        }
-    }
 }
 
 impl VoicyConfig {

@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: broadcaster.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Handle writing into the unix socket for other processes to use
-// -----------------------------------------------------------------------------
-
 use std::fs;
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,8 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-
-pub const DEFAULT_EVENTS_SOCKET: &str = "voicy-events.sock";
 
 #[derive(Clone)]
 pub struct EventBroadcaster {

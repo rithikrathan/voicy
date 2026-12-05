@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: ipc.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Unix domain socket IPC for daemon control, events, and RAIN client
-// -----------------------------------------------------------------------------
-
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -90,4 +78,24 @@ pub fn send_command_to_path(socket_path: &Path, cmd: &str) -> Result<String, Box
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
     Ok(response)
+}
+
+/// Sends a one-way payload without waiting for an EOF response.
+pub fn send_fire_and_forget(
+    target: Sockets,
+    payload: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let socket_path = target.path();
+    let mut stream = UnixStream::connect(&socket_path).map_err(|e| {
+        format!(
+            "Failed to connect to socket at {}: {}",
+            socket_path.display(),
+            e
+        )
+    })?;
+    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+    stream.write_all(format!("{}\n", payload.trim()).as_bytes())?;
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    Ok(())
 }

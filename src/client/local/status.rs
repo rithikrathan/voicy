@@ -1,18 +1,5 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: status.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Prints voicy status text
-// -----------------------------------------------------------------------------
-
 use serde_json::Value;
-use std::collections::HashMap;
-// TODO: fix the spacing issue with the status printing of the slot targets
+use std::collections::BTreeMap;
 // need better status stats
 
 /// Prints the detailed human-readable status
@@ -68,7 +55,7 @@ pub fn print_status(val: &Value) {
     }
 
     // Print target configurations with clean indentation
-    let mut slots_map: HashMap<u8, String> = HashMap::new();
+    let mut slots_map: BTreeMap<u8, String> = BTreeMap::new();
     if let Some(slots_obj) = val.get("slots").and_then(|s| s.as_object()) {
         for (k, v) in slots_obj {
             if let Ok(slot_num) = k.parse::<u8>() {
@@ -82,9 +69,7 @@ pub fn print_status(val: &Value) {
     println!();
     println!("Target Configuration:");
     println!("  Primary:       {}", target);
-    for slot in 1..=10 {
-        if let Some(dest) = slots_map.get(&slot) {
-            println!("  Slot {:2}:      {}", slot, dest);
-        }
+    for (slot, dest) in &slots_map {
+        println!("  Slot {:<2}:       {}", slot, dest);
     }
 }

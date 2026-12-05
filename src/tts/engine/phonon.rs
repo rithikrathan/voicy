@@ -4,7 +4,7 @@ use ptts::preprocess::Lang;
 use ptts::synth::{SpeechOptions, Synth};
 use rodio::{OutputStream, Sink};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -25,9 +25,7 @@ struct PlaybackJob {
 }
 
 pub struct TtsManager {
-    _synth: Arc<Mutex<Synth>>,
     default_voice: Arc<Mutex<String>>,
-    _voices_dir: PathBuf,
     current_sink: Arc<Mutex<Option<Arc<Sink>>>>,
     is_speaking: Arc<AtomicBool>,
     is_paused: Arc<AtomicBool>,
@@ -110,7 +108,7 @@ impl TtsManager {
 
                 let chosen_voice = match job.voice {
                     Some(ref v) if !v.trim().is_empty() => v.trim().to_string(),
-                    _ => dv_clone.lock().unwrap().clone(),
+                    _ => dv_clone.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                 };
 
                 let opts = SpeechOptions {
@@ -257,7 +255,7 @@ impl TtsManager {
                 }
 
                 {
-                    let mut guard = cs_clone.lock().unwrap();
+                    let mut guard = cs_clone.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(Arc::clone(&sink));
                 }
 
@@ -277,7 +275,7 @@ impl TtsManager {
                 }
 
                 {
-                    let mut guard = cs_clone.lock().unwrap();
+                    let mut guard = cs_clone.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = None;
                 }
                 isp_clone.store(false, Ordering::SeqCst);
@@ -290,9 +288,7 @@ impl TtsManager {
         });
 
         Ok(Self {
-            _synth: synth_arc,
             default_voice: default_voice_arc,
-            _voices_dir: voices_dir,
             current_sink: current_sink_arc,
             is_speaking: is_speaking_arc,
             is_paused: is_paused_arc,
@@ -304,7 +300,7 @@ impl TtsManager {
 
     pub fn pause_playback(&self) {
         self.is_paused.store(true, Ordering::SeqCst);
-        let guard = self.current_sink.lock().unwrap();
+        let guard = self.current_sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref sink) = *guard {
             sink.pause();
         }
@@ -312,7 +308,7 @@ impl TtsManager {
 
     pub fn resume_playback(&self) {
         self.is_paused.store(false, Ordering::SeqCst);
-        let guard = self.current_sink.lock().unwrap();
+        let guard = self.current_sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref sink) = *guard {
             sink.play();
         }
@@ -344,7 +340,7 @@ impl TtsManager {
 
     /// Stop ongoing playback immediately, without clearing the queued speech jobs behind it
     pub fn stop_current(&self) {
-        let mut guard = self.current_sink.lock().unwrap();
+        let mut guard = self.current_sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sink) = guard.take() {
             sink.stop();
         }
@@ -356,12 +352,11 @@ impl TtsManager {
         let latest_id = self.job_counter.load(Ordering::SeqCst);
         self.cancelled_before_id.store(latest_id, Ordering::SeqCst);
 
-        let mut guard = self.current_sink.lock().unwrap();
+        let mut guard = self.current_sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sink) = guard.take() {
             sink.stop();
         }
         self.is_speaking.store(false, Ordering::SeqCst);
-        resume_media();
         println!(
             "[voicy] [tts] Cancelled and cleared all TTS jobs up to #{}.",
             latest_id
@@ -453,7 +448,7 @@ pub fn strip_markdown(text: &str) -> String {
     }
 
     let final_text = out.trim().to_string();
-    if !final_text.is_empty() && !final_text.ends_with(&['.', '!', '?']) {
+    if !final_text.is_empty() && !final_text.ends_with(['.', '!', '?']) {
         format!("{}.", final_text)
     } else {
         final_text

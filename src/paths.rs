@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: paths.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-30
-// Description: Centralized runtime, socket, and configuration path resolution
-// -----------------------------------------------------------------------------
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -18,6 +6,8 @@ pub const DEFAULT_SOCKET_NAME: &str = "voicy.sock";
 pub const DEFAULT_EVENTS_SOCKET: &str = "voicy-events.sock";
 pub const DEFAULT_TARGETS_FILENAME: &str = "targets.json";
 pub const DEFAULT_CONFIG_FILENAME: &str = "config.toml";
+pub const DEFAULT_RULES_FILENAME: &str = "rules.toml";
+pub const DEFAULT_VOICES_FILENAME: &str = "voices.json";
 
 // points to the tmp dir where we will place the additional runtime files like sock and targets.json
 pub fn get_runtime_dir() -> PathBuf {
@@ -62,4 +52,38 @@ pub fn get_config_dir() -> PathBuf {
 
 pub fn get_config_path() -> PathBuf {
     get_config_dir().join(DEFAULT_CONFIG_FILENAME)
+}
+
+pub fn get_rules_path() -> PathBuf {
+    get_config_dir().join(DEFAULT_RULES_FILENAME)
+}
+
+pub fn get_data_assets_dir() -> Option<PathBuf> {
+    if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
+        if !data_home.is_empty() {
+            return Some(PathBuf::from(data_home).join("voicy").join("assets"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".local").join("share").join("voicy").join("assets"))
+}
+
+pub fn get_voices_json_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = get_data_assets_dir() {
+        paths.push(dir.join(DEFAULT_VOICES_FILENAME));
+    }
+    paths.push(PathBuf::from("assets").join(DEFAULT_VOICES_FILENAME));
+    paths
+}
+
+pub fn get_ui_sound_path(filename: &str) -> PathBuf {
+    if let Some(dir) = get_data_assets_dir() {
+        let p = dir.join("ui").join(filename);
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from("assets").join("ui").join(filename)
 }

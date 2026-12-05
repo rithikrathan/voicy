@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: audio.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: Audio hardware capture, resampling, and chunking
-// -----------------------------------------------------------------------------
-
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Stream;
 use rubato::{FastFixedIn, PolynomialDegree, Resampler};
@@ -19,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 pub struct AudioRecorder {
     is_recording: Arc<AtomicBool>,
+    is_canceled: Arc<AtomicBool>,
     stream: Option<Stream>,
     sample_rate: u32,
     silence_threshold: f32,
@@ -39,6 +28,7 @@ impl AudioRecorder {
 
         Ok(Self {
             is_recording: Arc::new(AtomicBool::new(false)),
+            is_canceled: Arc::new(AtomicBool::new(false)),
             stream: None,
             sample_rate,
             silence_threshold,
@@ -73,6 +63,8 @@ impl AudioRecorder {
         self.pcm_sender = Some(pcm_tx.clone());
 
         self.is_recording.store(true, Ordering::SeqCst);
+        self.is_canceled.store(false, Ordering::SeqCst);
+        let is_canceled_chunker = Arc::clone(&self.is_canceled);
 
         let raw_session_clone = Arc::clone(&self.raw_session_buffer);
 
@@ -80,7 +72,7 @@ impl AudioRecorder {
         let handle = std::thread::spawn(move || {
             let mut resampler = if source_rate != 16000 {
                 FastFixedIn::<f32>::new(
-                    16000 as f64 / source_rate as f64,
+                    16000_f64 / source_rate as f64,
                     2.0,
                     PolynomialDegree::Linear,
                     1024,
@@ -186,12 +178,9 @@ impl AudioRecorder {
                 active_chunk.extend_from_slice(&frame_acc);
             }
 
-            // Flush final accumulated chunk on session stop
-            if !active_chunk.is_empty() {
-                // Must have at least 0.25 seconds of speech
-                if active_chunk.len() >= 4000 {
-                    let _ = chunk_sender.send(active_chunk);
-                }
+            // Flush final accumulated chunk only when stopped normally
+            if !is_canceled_chunker.load(Ordering::SeqCst) && active_chunk.len() >= 4000 {
+                let _ = chunk_sender.send(active_chunk);
             }
         });
 
@@ -272,6 +261,7 @@ impl AudioRecorder {
     }
 
     pub fn cancel(&mut self) {
+        self.is_canceled.store(true, Ordering::SeqCst);
         self.is_recording.store(false, Ordering::SeqCst);
         self.stream = None;
         self.pcm_sender = None;

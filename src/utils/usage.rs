@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: usage.rs
-// Version: 1.0.0 (vulnerable, unoptimized, untested)
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-11-25
-// Description: gets memory information of the loaded models and the daemon itself
-// -----------------------------------------------------------------------------
-
 use serde::Serialize;
 use std::fs;
 use std::path::Path;
@@ -74,10 +62,12 @@ pub fn get_models_memory_mb(stt_path: &Path, tts_path: &Path) -> (f64, f64) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if let Some(path) = parts.last() {
                     let p = path.to_lowercase();
-                    cur_is_stt =
-                        p.contains(&stt_str) || p.contains("sherpa") || p.contains("whisper");
-                    cur_is_tts =
-                        p.contains(&tts_str) || p.contains("phonon") || p.contains(".gguf");
+                    cur_is_stt = (!stt_str.is_empty() && p.contains(&stt_str))
+                        || p.contains("sherpa")
+                        || p.contains("whisper");
+                    cur_is_tts = (!tts_str.is_empty() && p.contains(&tts_str))
+                        || p.contains("phonon")
+                        || p.contains(".gguf");
                 }
             } else if line.starts_with("Rss:") {
                 let parts: Vec<&str> = line.split_whitespace().collect();
