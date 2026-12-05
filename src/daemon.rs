@@ -691,6 +691,107 @@ fn handle_recording_command(
     Some(resp)
 }
 
+struct DaemonContext {
+    voicy_cfg: config::VoicyConfig,
+    active_model_name: String,
+    model_profile: config::ModelProfile,
+    dataset_settings: Arc<Mutex<config::DatasetSettings>>,
+    active_target: Arc<Mutex<Option<String>>>,
+    shared_state: Arc<ws_server::SharedDaemonState>,
+    ws_server_instance: ws_server::WsServer,
+    worker: WorkerState,
+    recorder: audio::AudioRecorder,
+    tts_manager: Option<Arc<dyn tts::TtsEngine>>,
+    rec: RecordingState,
+}
+
+fn load_daemon_config(
+    custom_model_dir: Option<PathBuf>,
+) -> (config::VoicyConfig, String, config::ModelProfile) {
+    let voicy_cfg = config::VoicyConfig::load();
+    if voicy_cfg.active_model.is_empty() || voicy_cfg.models.is_empty() {
+        eprintln!(
+            "[voicy] Fatal: No STT model configured. Please configure an active model and model profiles in config.toml"
+        );
+        std::process::exit(1);
+    }
+    let (model_name, mut model_profile) = match voicy_cfg.get_active_model_profile() {
+        Some((name, prof)) => (name, prof),
+        None => {
+            eprintln!(
+                "[voicy] Fatal: Active model '{}' is not defined in config.toml.",
+                voicy_cfg.active_model
+            );
+            std::process::exit(1);
+        }
+    };
+    if let Some(dir) = custom_model_dir {
+        println!(
+            "[voicy] Overriding model directory with CLI flag: {}",
+            dir.display()
+        );
+        model_profile.path = dir;
+    }
+
+    // Startup validation: strictly verify model files and exit immediately if missing
+    if let Err(missing) = stt::validate_model_files(&model_profile) {
+        eprintln!(
+            "[voicy] Fatal: Active model '{}' validation failed. Missing files:",
+            model_name
+        );
+        for item in &missing {
+            eprintln!("  - {}", item);
+        }
+        std::process::exit(1);
+    }
+
+    println!("[voicy] Active model selected: '{}'", model_name);
+    (voicy_cfg, model_name, model_profile)
+}
+
+fn initialize_broadcaster() -> (PathBuf, broadcaster::EventBroadcaster) {
+    let broadcaster_socket = broadcaster::get_events_socket_path();
+    let event_broadcaster = broadcaster::EventBroadcaster::new(&broadcaster_socket);
+    if let Err(e) = event_broadcaster.start() {
+        eprintln!("[voicy] Warning: Failed to start event broadcaster: {}", e);
+    }
+    (broadcaster_socket, event_broadcaster)
+}
+
+fn initialize_tts(tts_cfg: &config::TtsSettings) -> Option<Arc<dyn tts::TtsEngine>> {
+    if tts_cfg.enabled && tts_cfg.model_dir.exists() {
+        println!(
+            "[voicy] Initializing local {} TTS engine from {}...",
+            tts_cfg.engine,
+            tts_cfg.model_dir.display()
+        );
+        match tts::create_engine(&tts_cfg.engine, &tts_cfg.model_dir) {
+            Ok(mgr) => {
+                mgr.set_default_voice(&tts_cfg.default_voice);
+                println!(
+                    "[voicy] TTS initialized successfully with default voice '{}'!",
+                    tts_cfg.default_voice
+                );
+                Some(mgr)
+            }
+            Err(e) => {
+                eprintln!("[voicy] Warning: Failed to initialize Phonon TTS: {}", e);
+                None
+            }
+        }
+    } else {
+        if !tts_cfg.enabled {
+            println!("[voicy] TTS disabled in config.toml.");
+        } else if tts_cfg.model_dir.as_os_str().is_empty() || !tts_cfg.model_dir.exists() {
+            println!(
+                "[voicy] Phonon TTS model not found at {}. TTS disabled.",
+                tts_cfg.model_dir.display()
+            );
+        }
+        None
+    }
+}
+
 fn get_daemon_status(
     recorder: &audio::AudioRecorder,
     is_transcribing: &AtomicBool,
@@ -732,62 +833,339 @@ fn get_daemon_status(
     }
 }
 
+fn handle_status_command(cmd: &str, ctx: &DaemonContext) -> Option<String> {
+    let state = get_daemon_status(
+        &ctx.recorder,
+        &ctx.worker.is_transcribing,
+        &ctx.worker.is_typing,
+        &ctx.tts_manager,
+        &ctx.shared_state,
+    );
+
+    match cmd {
+        "STATUS" => Some(format!("{}\n", state)),
+        "STATUS_FULL" => {
+            let target_val = ctx
+                .active_target
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let is_speaking = ctx
+                .tts_manager
+                .as_ref()
+                .map(|t| t.is_speaking())
+                .unwrap_or(false);
+            let current_voice = ctx
+                .tts_manager
+                .as_ref()
+                .map(|t| t.get_current_voice())
+                .unwrap_or_else(|| ctx.voicy_cfg.tts.default_voice.clone());
+
+            let target_state = TargetState::load();
+            let memory_usage = usage::get_usage_summary(
+                &ctx.model_profile.path,
+                &ctx.voicy_cfg.tts.model_dir,
+            );
+
+            let d = ctx
+                .dataset_settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let status_obj = serde_json::json!({
+                "state": state,
+                "target": target_val,
+                "slots": target_state.slots,
+                "is_dictate": ctx.rec.is_dictate,
+                "is_btw": ctx.rec.is_btw,
+                "whisper_model": ctx.active_model_name,
+                "tts_model": ctx.voicy_cfg.tts.engine,
+                "tts_enabled": ctx.tts_manager.is_some(),
+                "tts_speaking": is_speaking,
+                "voice": current_voice,
+                "memory": memory_usage,
+                "dataset": {
+                    "audio_enabled": d.audio_enabled,
+                    "audio_dir": d.audio_dir,
+                    "embed_transcript": d.embed_transcript,
+                    "text_enabled": d.text_enabled,
+                    "log_file": d.log_file,
+                }
+            });
+            Some(format!("{}\n", status_obj))
+        }
+        _ => None,
+    }
+}
+
+fn handle_client_command(cmd: &str, ctx: &DaemonContext) -> Option<String> {
+    let enabled = match cmd {
+        "CLIENT:STATUS" => {
+            let is_on = ctx.shared_state.client_mode_enabled.load(Ordering::SeqCst);
+            return Some(format!("{}\n", is_on));
+        }
+        "CLIENT:ON" => true,
+        "CLIENT:OFF" => false,
+        "CLIENT:TOGGLE" => !ctx.shared_state.client_mode_enabled.load(Ordering::SeqCst),
+        _ => return None,
+    };
+
+    ctx.shared_state
+        .client_mode_enabled
+        .store(enabled, Ordering::SeqCst);
+    ctx.ws_server_instance
+        .broadcast(&ws_server::DaemonOutMessage::ClientStatus { enabled });
+    Some(if enabled { "on\n" } else { "off\n" }.to_string())
+}
+
+fn handle_tts_command(cmd: &str, ctx: &DaemonContext) -> Option<String> {
+    if let Some(raw_json) = cmd.strip_prefix("SPEAK:") {
+        let json_str = raw_json.trim();
+        #[derive(serde::Deserialize)]
+        struct SpeakPayload {
+            text: String,
+            voice: Option<String>,
+            volume: Option<f32>,
+        }
+
+        let (text_to_speak, voice_opt, volume_opt) =
+            if let Ok(parsed) = serde_json::from_str::<SpeakPayload>(json_str) {
+                (parsed.text, parsed.voice, parsed.volume)
+            } else {
+                (json_str.to_string(), None, None)
+            };
+
+        let should_route_to_phone = ctx.shared_state.route_tts_to_phone.load(Ordering::SeqCst)
+            && ctx.shared_state.client_connected.load(Ordering::SeqCst);
+
+        if should_route_to_phone {
+            // Send directly to connected mobile client; skip enqueuing desktop TTS model
+            ctx.ws_server_instance
+                .broadcast(&ws_server::DaemonOutMessage::TtsPrompt {
+                    text: text_to_speak,
+                });
+        } else if let Some(ref tts) = ctx.tts_manager {
+            tts.enqueue_speech(text_to_speak, voice_opt, volume_opt);
+        }
+        return Some("ok\n".to_string());
+    }
+
+    match cmd {
+        "STOP_TTS" => {
+            if let Some(ref tts) = ctx.tts_manager {
+                tts.stop_current();
+            }
+            Some("ok\n".to_string())
+        }
+        "TTS_CLEAR_AND_STOP" => {
+            if let Some(ref tts) = ctx.tts_manager {
+                tts.clear_and_stop();
+            }
+            Some("ok\n".to_string())
+        }
+        "LIST_VOICES" => Some(get_voice_catalog_formatted()),
+        _ => None,
+    }
+}
+
+fn handle_model_command(cmd: &str, ctx: &mut DaemonContext) -> Option<String> {
+    if cmd == "MODEL" {
+        let mut available: Vec<_> = ctx.voicy_cfg.models.keys().cloned().collect();
+        available.sort();
+        return Some(format!(
+            "Active STT model: {}\nAvailable models: {}\n",
+            ctx.active_model_name,
+            available.join(", ")
+        ));
+    }
+
+    let target_name = cmd.strip_prefix("MODEL:")?.trim();
+    let Some(profile) = ctx.voicy_cfg.models.get(target_name).cloned() else {
+        eprintln!(
+            "[voicy] Model '{}' not found in config.toml. Falling back to active model '{}'.",
+            target_name, ctx.active_model_name
+        );
+        return Some(format!(
+            "Error: Model '{}' not found in config.toml. Falling back to active model '{}'.\n",
+            target_name, ctx.active_model_name
+        ));
+    };
+
+    // Hot-swap validation: if files are missing, fall back to previous model and report error
+    if let Err(missing) = stt::validate_model_files(&profile) {
+        let missing_list = missing.join(", ");
+        eprintln!(
+            "[voicy] Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.",
+            target_name, missing_list, ctx.active_model_name
+        );
+        return Some(format!(
+            "Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.\n",
+            target_name, missing_list, ctx.active_model_name
+        ));
+    }
+
+    let new_profile = profile.clone();
+    let (resp_tx, resp_rx) = mpsc::channel();
+    if let Err(e) = ctx.worker.tx.send(SttWorkerTask::ReloadModel {
+        model_name: target_name.to_string(),
+        model_profile: profile,
+        resp_tx,
+    }) {
+        return Some(format!("Error sending reload task to worker: {}\n", e));
+    }
+
+    match resp_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(reloaded_name)) => {
+            ctx.active_model_name = reloaded_name.clone();
+            ctx.model_profile = new_profile;
+            ctx.voicy_cfg.active_model = reloaded_name.clone();
+            if let Err(e) = ctx.voicy_cfg.save() {
+                eprintln!("[voicy] Warning: Failed to persist config: {}", e);
+            }
+            Some(format!(
+                "Successfully switched active STT model to '{}'.\n",
+                reloaded_name
+            ))
+        }
+        Ok(Err(e)) => {
+            eprintln!(
+                "[voicy] Failed to reload model '{}': {}. Falling back to active model '{}'.",
+                target_name, e, ctx.active_model_name
+            );
+            Some(format!(
+                "Failed to reload model '{}': {}. Falling back to active model '{}'.\n",
+                target_name, e, ctx.active_model_name
+            ))
+        }
+        Err(e) => Some(format!("Timeout waiting for model reload: {}\n", e)),
+    }
+}
+
+fn handle_dataset_command(cmd: &str, ctx: &mut DaemonContext) -> Option<String> {
+    let resp = match cmd {
+        "DATASET:STATUS" => {
+            let d = ctx
+                .dataset_settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            format!(
+                "Audio Dataset: {} (Dir: {})\nText Dataset:  {} (Log: {})\nMetadata Embed: {}\n",
+                if d.audio_enabled { "enabled" } else { "disabled" },
+                d.audio_dir.display(),
+                if d.text_enabled { "enabled" } else { "disabled" },
+                d.log_file
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".to_string()),
+                if d.embed_transcript { "enabled" } else { "disabled" }
+            )
+        }
+        "DATASET:AUDIO:ON" | "DATASET:AUDIO:OFF" => {
+            let enabled = cmd == "DATASET:AUDIO:ON";
+            ctx.dataset_settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .audio_enabled = enabled;
+            ctx.voicy_cfg.dataset.audio_enabled = enabled;
+            let _ = ctx.voicy_cfg.save();
+            if enabled {
+                "Audio dataset collection enabled.\n"
+            } else {
+                "Audio dataset collection disabled.\n"
+            }
+            .to_string()
+        }
+        "DATASET:AUDIO:STATUS" => {
+            let d = ctx
+                .dataset_settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            format!(
+                "Audio Dataset: {} (Dir: {})\n",
+                if d.audio_enabled { "enabled" } else { "disabled" },
+                d.audio_dir.display()
+            )
+        }
+        "DATASET:TEXT:ON" | "DATASET:TEXT:OFF" => {
+            let enabled = cmd == "DATASET:TEXT:ON";
+            ctx.dataset_settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .text_enabled = enabled;
+            ctx.voicy_cfg.dataset.text_enabled = enabled;
+            let _ = ctx.voicy_cfg.save();
+            if enabled {
+                "Text dataset collection enabled.\n"
+            } else {
+                "Text dataset collection disabled.\n"
+            }
+            .to_string()
+        }
+        "DATASET:TEXT:STATUS" => {
+            let d = ctx
+                .dataset_settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            format!(
+                "Text Dataset: {} (Log: {})\n",
+                if d.text_enabled { "enabled" } else { "disabled" },
+                d.log_file
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".to_string())
+            )
+        }
+        _ => return None,
+    };
+    Some(resp)
+}
+
+fn dispatch_command(raw_line: &str, ctx: &mut DaemonContext) -> String {
+    let parsed_cmd = parse_command(raw_line);
+    let base = &parsed_cmd.base;
+
+    if let Some(resp) = handle_target_command(&parsed_cmd, &ctx.active_target, &ctx.ws_server_instance)
+    {
+        return resp;
+    }
+    if let Some(resp) = handle_recording_command(
+        &parsed_cmd,
+        &mut ctx.recorder,
+        &mut ctx.rec,
+        &ctx.worker,
+        &ctx.tts_manager,
+    ) {
+        return resp;
+    }
+    if let Some(resp) = handle_status_command(base, ctx) {
+        return resp;
+    }
+    if let Some(resp) = handle_client_command(base, ctx) {
+        return resp;
+    }
+    if let Some(resp) = handle_tts_command(base, ctx) {
+        return resp;
+    }
+    if let Some(resp) = handle_model_command(base, ctx) {
+        return resp;
+    }
+    if let Some(resp) = handle_dataset_command(base, ctx) {
+        return resp;
+    }
+
+    eprintln!("[voicy] Unknown command received: {}", base);
+    "unknown command\n".to_string()
+}
+
 pub fn run_daemon(
     custom_model_dir: Option<PathBuf>,
     socket_path: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("[voicy] Starting daemon with streaming VAD & live dictation router...");
 
-    // 1. Load Configuration, config.toml
-    let mut voicy_cfg = config::VoicyConfig::load();
-    if voicy_cfg.active_model.is_empty() || voicy_cfg.models.is_empty() {
-        eprintln!(
-            "[voicy] Fatal: No STT model configured. Please configure an active model and model profiles in config.toml"
-        );
-        std::process::exit(1);
-    }
-    let (model_name, mut model_profile) = match voicy_cfg.get_active_model_profile() {
-        Some((name, prof)) => (name, prof),
-        None => {
-            eprintln!(
-                "[voicy] Fatal: Active model '{}' is not defined in config.toml.",
-                voicy_cfg.active_model
-            );
-            std::process::exit(1);
-        }
-    };
-    if let Some(dir) = custom_model_dir {
-        println!(
-            "[voicy] Overriding model directory with CLI flag: {}",
-            dir.display()
-        );
-        model_profile.path = dir;
-    }
-
-    // Startup validation: strictly verify model files and exit immediately if missing
-    if let Err(missing) = stt::validate_model_files(&model_profile) {
-        eprintln!(
-            "[voicy] Fatal: Active model '{}' validation failed. Missing files:",
-            model_name
-        );
-        for item in &missing {
-            eprintln!("  - {}", item);
-        }
-        std::process::exit(1);
-    }
-
-    println!("[voicy] Active model selected: '{}'", model_name);
-    let mut active_model_name = model_name.clone();
+    let (voicy_cfg, active_model_name, model_profile) = load_daemon_config(custom_model_dir);
     let dataset_settings = Arc::new(Mutex::new(voicy_cfg.dataset.clone()));
+    let (broadcaster_socket, event_broadcaster) = initialize_broadcaster();
 
-    // 2. Initialize Broadcaster Socket
-    let broadcaster_socket = broadcaster::get_events_socket_path();
-    let event_broadcaster = broadcaster::EventBroadcaster::new(&broadcaster_socket);
-    if let Err(e) = event_broadcaster.start() {
-        eprintln!("[voicy] Warning: Failed to start event broadcaster: {}", e);
-    }
-
-    // 3. Worker Channel & State
     let (tx, rx): (Sender<SttWorkerTask>, Receiver<SttWorkerTask>) = mpsc::channel();
     let is_transcribing = Arc::new(AtomicBool::new(false));
     let is_typing = Arc::new(AtomicBool::new(false));
@@ -819,7 +1197,6 @@ pub fn run_daemon(
         );
     }
 
-    let log_file = voicy_cfg.dataset.log_file.clone();
     let worker_ctx = SttWorkerContext {
         audio_settings: voicy_cfg.audio.clone(),
         is_transcribing: Arc::clone(&is_transcribing),
@@ -827,59 +1204,36 @@ pub fn run_daemon(
         canceled_task_id: Arc::clone(&canceled_task_id),
         completed_task_id: Arc::clone(&completed_task_id),
         active_target: Arc::clone(&active_target),
-        broadcaster: event_broadcaster.clone(),
-        log_file,
+        broadcaster: event_broadcaster,
+        log_file: voicy_cfg.dataset.log_file.clone(),
         dataset_settings: Arc::clone(&dataset_settings),
     };
     let _worker_handle = start_stt_worker(model_profile.clone(), rx, worker_ctx);
 
-    let worker = WorkerState {
-        tx,
-        is_transcribing,
-        is_typing,
-        task_counter,
-        canceled_task_id,
-        completed_task_id,
-    };
-
     println!("[voicy] Initializing audio recorder with arithmetic chunker...");
-    let mut recorder = audio::AudioRecorder::new(voicy_cfg.audio.silence_threshold)?;
+    let recorder = audio::AudioRecorder::new(voicy_cfg.audio.silence_threshold)?;
+    let tts_manager = initialize_tts(&voicy_cfg.tts);
 
-    // 4. Initialize TTS Engine (if enabled)
-    let tts_manager: Option<Arc<dyn tts::TtsEngine>> =
-        if voicy_cfg.tts.enabled && voicy_cfg.tts.model_dir.exists() {
-            println!(
-                "[voicy] Initializing local {} TTS engine from {}...",
-                voicy_cfg.tts.engine,
-                voicy_cfg.tts.model_dir.display()
-            );
-            match tts::create_engine(&voicy_cfg.tts.engine, &voicy_cfg.tts.model_dir) {
-                Ok(mgr) => {
-                    mgr.set_default_voice(&voicy_cfg.tts.default_voice);
-                    println!(
-                        "[voicy] TTS initialized successfully with default voice '{}'!",
-                        voicy_cfg.tts.default_voice
-                    );
-                    Some(mgr)
-                }
-                Err(e) => {
-                    eprintln!("[voicy] Warning: Failed to initialize Phonon TTS: {}", e);
-                    None
-                }
-            }
-        } else {
-            if !voicy_cfg.tts.enabled {
-                println!("[voicy] TTS disabled in config.toml.");
-            } else if voicy_cfg.tts.model_dir.as_os_str().is_empty()
-                || !voicy_cfg.tts.model_dir.exists()
-            {
-                println!(
-                    "[voicy] Phonon TTS model not found at {}. TTS disabled.",
-                    voicy_cfg.tts.model_dir.display()
-                );
-            }
-            None
-        };
+    let mut ctx = DaemonContext {
+        voicy_cfg,
+        active_model_name,
+        model_profile,
+        dataset_settings,
+        active_target,
+        shared_state,
+        ws_server_instance,
+        worker: WorkerState {
+            tx,
+            is_transcribing,
+            is_typing,
+            task_counter,
+            canceled_task_id,
+            completed_task_id,
+        },
+        recorder,
+        tts_manager,
+        rec: RecordingState::default(),
+    };
 
     let listener = ipc::connect_or_clean(&socket_path)?;
     println!(
@@ -903,8 +1257,6 @@ pub fn run_daemon(
 
     listener.set_nonblocking(false)?;
 
-    let mut rec = RecordingState::default();
-
     for stream in listener.incoming() {
         if !running.load(Ordering::SeqCst) {
             break;
@@ -926,376 +1278,9 @@ pub fn run_daemon(
             continue;
         }
 
-        let parsed_cmd = parse_command(&line);
-
-        if let Some(resp) = handle_target_command(&parsed_cmd, &active_target, &ws_server_instance)
-        {
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-            continue;
-        }
-
-        if let Some(resp) = handle_recording_command(
-            &parsed_cmd,
-            &mut recorder,
-            &mut rec,
-            &worker,
-            &tts_manager,
-        ) {
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.flush();
-            continue;
-        }
-
-        match parsed_cmd.base.as_str() {
-            "STATUS" => {
-                let state = get_daemon_status(
-                    &recorder,
-                    &worker.is_transcribing,
-                    &worker.is_typing,
-                    &tts_manager,
-                    &shared_state,
-                );
-                let _ = stream.write_all(format!("{}\n", state).as_bytes());
-                let _ = stream.flush();
-            }
-
-            "CLIENT:STATUS" => {
-                let is_on = shared_state.client_mode_enabled.load(Ordering::SeqCst);
-                let _ = stream.write_all(format!("{}\n", is_on).as_bytes());
-                let _ = stream.flush();
-            }
-
-            "CLIENT:ON" => {
-                shared_state
-                    .client_mode_enabled
-                    .store(true, Ordering::SeqCst);
-                ws_server_instance
-                    .broadcast(&ws_server::DaemonOutMessage::ClientStatus { enabled: true });
-                let _ = stream.write_all(b"on\n");
-                let _ = stream.flush();
-            }
-
-            "CLIENT:OFF" => {
-                shared_state
-                    .client_mode_enabled
-                    .store(false, Ordering::SeqCst);
-                ws_server_instance
-                    .broadcast(&ws_server::DaemonOutMessage::ClientStatus { enabled: false });
-                let _ = stream.write_all(b"off\n");
-                let _ = stream.flush();
-            }
-
-            "CLIENT:TOGGLE" => {
-                let current = shared_state.client_mode_enabled.load(Ordering::SeqCst);
-                let new_val = !current;
-                shared_state
-                    .client_mode_enabled
-                    .store(new_val, Ordering::SeqCst);
-                ws_server_instance
-                    .broadcast(&ws_server::DaemonOutMessage::ClientStatus { enabled: new_val });
-                let resp = if new_val { "on\n" } else { "off\n" };
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-
-            "STATUS_FULL" => {
-                let state = get_daemon_status(
-                    &recorder,
-                    &worker.is_transcribing,
-                    &worker.is_typing,
-                    &tts_manager,
-                    &shared_state,
-                );
-
-                let target_lock = active_target.lock().ok();
-                let target_val = target_lock.as_deref().and_then(|t| t.clone());
-                let is_speaking = tts_manager
-                    .as_ref()
-                    .map(|t| t.is_speaking())
-                    .unwrap_or(false);
-                let current_voice = tts_manager
-                    .as_ref()
-                    .map(|t| t.get_current_voice())
-                    .unwrap_or_else(|| voicy_cfg.tts.default_voice.clone());
-
-                let target_state = TargetState::load();
-                let memory_usage =
-                    usage::get_usage_summary(&model_profile.path, &voicy_cfg.tts.model_dir);
-
-                let d = dataset_settings.lock().unwrap_or_else(|e| e.into_inner());
-                let status_obj = serde_json::json!({
-                    "state": state,
-                    "target": target_val,
-                    "slots": target_state.slots,
-                    "is_dictate": rec.is_dictate,
-                    "is_btw": rec.is_btw,
-                    "whisper_model": active_model_name,
-                    "tts_model": voicy_cfg.tts.engine,
-                    "tts_enabled": tts_manager.is_some(),
-                    "tts_speaking": is_speaking,
-                    "voice": current_voice,
-                    "memory": memory_usage,
-                    "dataset": {
-                        "audio_enabled": d.audio_enabled,
-                        "audio_dir": d.audio_dir,
-                        "embed_transcript": d.embed_transcript,
-                        "text_enabled": d.text_enabled,
-                        "log_file": d.log_file,
-                    }
-                });
-
-                let _ = stream.write_all(format!("{}\n", status_obj).as_bytes());
-                let _ = stream.flush();
-            }
-
-            cmd if cmd.starts_with("SPEAK:") => {
-                let json_str = cmd.strip_prefix("SPEAK:").unwrap_or("").trim();
-                #[derive(serde::Deserialize)]
-                struct SpeakPayload {
-                    text: String,
-                    voice: Option<String>,
-                    volume: Option<f32>,
-                }
-
-                let (text_to_speak, voice_opt, volume_opt) =
-                    if let Ok(parsed) = serde_json::from_str::<SpeakPayload>(json_str) {
-                        (parsed.text, parsed.voice, parsed.volume)
-                    } else {
-                        (json_str.to_string(), None, None)
-                    };
-
-                let should_route_to_phone = shared_state.route_tts_to_phone.load(Ordering::SeqCst)
-                    && shared_state.client_connected.load(Ordering::SeqCst);
-
-                if should_route_to_phone {
-                    // Send directly to connected mobile client; skip enqueuing desktop TTS model
-                    ws_server_instance.broadcast(&ws_server::DaemonOutMessage::TtsPrompt {
-                        text: text_to_speak,
-                    });
-                    let _ = stream.write_all(b"ok\n");
-                } else {
-                    if let Some(ref tts) = tts_manager {
-                        tts.enqueue_speech(text_to_speak, voice_opt, volume_opt);
-                        let _ = stream.write_all(b"ok\n");
-                    } else {
-                        let _ = stream.write_all(b"ok\n");
-                    }
-                }
-                let _ = stream.flush();
-            }
-
-            "STOP_TTS" => {
-                if let Some(ref tts) = tts_manager {
-                    tts.stop_current();
-                    let _ = stream.write_all(b"ok\n");
-                } else {
-                    let _ = stream.write_all(b"ok\n");
-                }
-                let _ = stream.flush();
-            }
-
-            "TTS_CLEAR_AND_STOP" => {
-                if let Some(ref tts) = tts_manager {
-                    tts.clear_and_stop();
-                    let _ = stream.write_all(b"ok\n");
-                } else {
-                    let _ = stream.write_all(b"ok\n");
-                }
-                let _ = stream.flush();
-            }
-
-            "LIST_VOICES" => {
-                let catalog_text = get_voice_catalog_formatted();
-                let _ = stream.write_all(catalog_text.as_bytes());
-                let _ = stream.flush();
-            }
-
-            "MODEL" => {
-                let mut available: Vec<_> = voicy_cfg.models.keys().cloned().collect();
-                available.sort();
-                let resp = format!(
-                    "Active STT model: {}\nAvailable models: {}\n",
-                    active_model_name,
-                    available.join(", ")
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-
-            cmd if cmd.starts_with("MODEL:") => {
-                let target_name = cmd.strip_prefix("MODEL:").unwrap_or("").trim();
-                if let Some(profile) = voicy_cfg.models.get(target_name).cloned() {
-                    // Hot-swap validation: if files are missing, fall back to previous model and report error
-                    if let Err(missing) = stt::validate_model_files(&profile) {
-                        let missing_list = missing.join(", ");
-                        eprintln!(
-                            "[voicy] Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.",
-                            target_name, missing_list, active_model_name
-                        );
-                        let msg = format!(
-                            "Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.\n",
-                            target_name, missing_list, active_model_name
-                        );
-                        let _ = stream.write_all(msg.as_bytes());
-                        let _ = stream.flush();
-                        continue;
-                    }
-
-                    let new_profile = profile.clone();
-                    let (resp_tx, resp_rx) = mpsc::channel();
-                    if let Err(e) = worker.tx.send(SttWorkerTask::ReloadModel {
-                        model_name: target_name.to_string(),
-                        model_profile: profile,
-                        resp_tx,
-                    }) {
-                        let msg = format!("Error sending reload task to worker: {}\n", e);
-                        let _ = stream.write_all(msg.as_bytes());
-                        let _ = stream.flush();
-                        continue;
-                    }
-
-                    match resp_rx.recv_timeout(Duration::from_secs(30)) {
-                        Ok(Ok(reloaded_name)) => {
-                            active_model_name = reloaded_name.clone();
-                            model_profile = new_profile;
-                            voicy_cfg.active_model = reloaded_name.clone();
-                            if let Err(e) = voicy_cfg.save() {
-                                eprintln!("[voicy] Warning: Failed to persist config: {}", e);
-                            }
-                            let msg = format!(
-                                "Successfully switched active STT model to '{}'.\n",
-                                reloaded_name
-                            );
-                            let _ = stream.write_all(msg.as_bytes());
-                        }
-                        Ok(Err(e)) => {
-                            let msg = format!(
-                                "Failed to reload model '{}': {}. Falling back to active model '{}'.\n",
-                                target_name, e, active_model_name
-                            );
-                            eprintln!(
-                                "[voicy] Failed to reload model '{}': {}. Falling back to active model '{}'.",
-                                target_name, e, active_model_name
-                            );
-                            let _ = stream.write_all(msg.as_bytes());
-                        }
-                        Err(e) => {
-                            let msg = format!("Timeout waiting for model reload: {}\n", e);
-                            let _ = stream.write_all(msg.as_bytes());
-                        }
-                    }
-                } else {
-                    let msg = format!(
-                        "Error: Model '{}' not found in config.toml. Falling back to active model '{}'.\n",
-                        target_name, active_model_name
-                    );
-                    eprintln!(
-                        "[voicy] Model '{}' not found in config.toml. Falling back to active model '{}'.",
-                        target_name, active_model_name
-                    );
-                    let _ = stream.write_all(msg.as_bytes());
-                }
-                let _ = stream.flush();
-            }
-
-            "DATASET:STATUS" => {
-                let d = dataset_settings.lock().unwrap();
-                let resp = format!(
-                    "Audio Dataset: {} (Dir: {})\nText Dataset:  {} (Log: {})\nMetadata Embed: {}\n",
-                    if d.audio_enabled { "enabled" } else { "disabled" },
-                    d.audio_dir.display(),
-                    if d.text_enabled { "enabled" } else { "disabled" },
-                    d.log_file.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".to_string()),
-                    if d.embed_transcript { "enabled" } else { "disabled" }
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-
-            "DATASET:AUDIO:ON" => {
-                {
-                    let mut d = dataset_settings.lock().unwrap();
-                    d.audio_enabled = true;
-                }
-                voicy_cfg.dataset.audio_enabled = true;
-                let _ = voicy_cfg.save();
-                let _ = stream.write_all(b"Audio dataset collection enabled.\n");
-                let _ = stream.flush();
-            }
-
-            "DATASET:AUDIO:OFF" => {
-                {
-                    let mut d = dataset_settings.lock().unwrap();
-                    d.audio_enabled = false;
-                }
-                voicy_cfg.dataset.audio_enabled = false;
-                let _ = voicy_cfg.save();
-                let _ = stream.write_all(b"Audio dataset collection disabled.\n");
-                let _ = stream.flush();
-            }
-
-            "DATASET:AUDIO:STATUS" => {
-                let d = dataset_settings.lock().unwrap();
-                let resp = format!(
-                    "Audio Dataset: {} (Dir: {})\n",
-                    if d.audio_enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    },
-                    d.audio_dir.display()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-
-            "DATASET:TEXT:ON" => {
-                {
-                    let mut d = dataset_settings.lock().unwrap();
-                    d.text_enabled = true;
-                }
-                voicy_cfg.dataset.text_enabled = true;
-                let _ = voicy_cfg.save();
-                let _ = stream.write_all(b"Text dataset collection enabled.\n");
-                let _ = stream.flush();
-            }
-
-            "DATASET:TEXT:OFF" => {
-                {
-                    let mut d = dataset_settings.lock().unwrap();
-                    d.text_enabled = false;
-                }
-                voicy_cfg.dataset.text_enabled = false;
-                let _ = voicy_cfg.save();
-                let _ = stream.write_all(b"Text dataset collection disabled.\n");
-                let _ = stream.flush();
-            }
-
-            "DATASET:TEXT:STATUS" => {
-                let d = dataset_settings.lock().unwrap();
-                let resp = format!(
-                    "Text Dataset: {} (Log: {})\n",
-                    if d.text_enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    },
-                    d.log_file
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "none".to_string())
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-
-            other => {
-                eprintln!("[voicy] Unknown command received: {}", other);
-                let _ = stream.write_all(b"unknown command\n");
-                let _ = stream.flush();
-            }
-        }
+        let resp = dispatch_command(&line, &mut ctx);
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
     }
 
     sink::force_resume_media();
