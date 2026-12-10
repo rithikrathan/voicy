@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **`target.rs`**: `set_slot` no longer clears slots; `voicy target clear <primary|slot_number>` now handles clearing targets.
+
+---
+
 ## [1.0.0 (insecure, unoptimized, untested)] - 2026-11-29
 
 ### Added

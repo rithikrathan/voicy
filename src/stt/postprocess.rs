@@ -1,3 +1,16 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: postprocess.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-10
+// Description: Transcription post-processing, built-in voice macros, and
+//              mtime-cached user rules from rules.toml.
+// -----------------------------------------------------------------------------
+
 use crate::utils::prompts::{self, VOICY_SUFFIX};
 use lazy_static::lazy_static;
 use serde::Deserialize;

@@ -1,3 +1,16 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: output.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-10
+// Description: Text delivery, clipboard copy, and keystroke injection helpers
+//              for Wayland, X11, tmux, and RAIN targets.
+// -----------------------------------------------------------------------------
+
 // WARN: risky!! and vulnerable:
 // Prone to Prompt Injection and command Injection
 
@@ -15,16 +28,20 @@ lazy_static! {
     static ref LAST_DELIVERED: Mutex<Option<String>> = Mutex::new(None);
 }
 
+/// Needed for repeat/inspection commands or avoiding duplicate deliveries.
 pub fn get_last_delivered() -> Option<String> {
     LAST_DELIVERED.lock().ok().and_then(|guard| guard.clone())
 }
 
+/// Needed so later actions can reference or replay the last output.
 pub fn set_last_delivered(text: &str) {
     if let Ok(mut guard) = LAST_DELIVERED.lock() {
         *guard = Some(text.to_string());
     }
 }
 
+/// Resolves the active Wayland display socket name from env or XDG_RUNTIME_DIR.
+/// Needed because background daemons may lack WAYLAND_DISPLAY in their environment.
 fn get_wayland_display() -> Option<String> {
     if let Ok(disp) = std::env::var("WAYLAND_DISPLAY") {
         if !disp.is_empty() {
@@ -43,6 +60,8 @@ fn get_wayland_display() -> Option<String> {
     None
 }
 
+/// Propagates Wayland/X11 display environment variables to a spawned command.
+/// Needed so clipboard and typing tools (`wl-copy`, `wtype`, `xdotool`) can connect to the compositor.
 fn apply_display_env(cmd: &mut Command) {
     if let Some(disp) = get_wayland_display() {
         cmd.env("WAYLAND_DISPLAY", disp);
@@ -55,6 +74,8 @@ fn apply_display_env(cmd: &mut Command) {
     }
 }
 
+/// Copies text to the system clipboard using `wl-copy` (Wayland) or `xclip` (X11).
+/// Needed so users can paste transcribed text even if direct typing or tmux delivery is unavailable.
 pub fn copy_to_clipboard(text: &str) {
     // 1. Try wl-copy (Wayland default)
     let mut wl_cmd = Command::new("wl-copy");
@@ -92,10 +113,12 @@ pub fn copy_to_clipboard(text: &str) {
     }
 }
 
+/// Formats a `/btw` agent instruction prompt from raw transcribed text.
 pub fn format_btw_instruction(raw_text: &str) -> String {
     prompts::format_btw_instruction(raw_text)
 }
 
+/// Sends an Enter keystroke to the tmux target (if active) or the focused window.
 pub fn press_enter_key(is_dictate: bool, target: Option<&str>) {
     if !is_dictate
         && target
@@ -109,7 +132,7 @@ pub fn press_enter_key(is_dictate: bool, target: Option<&str>) {
     type_text("", true);
 }
 
-// normal typing
+/// Types text into the active window using `wtype`, `ydotool`, or `xdotool`.
 pub fn type_text(text: &str, press_enter: bool) {
     // 1. Try wtype (Wayland wlroots compositor default: Hyprland, Sway, River)
     let mut wtype_cmd = Command::new("wtype");

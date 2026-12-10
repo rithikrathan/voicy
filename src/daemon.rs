@@ -6,9 +6,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::client::ipc;
-use crate::client::local::{broadcaster, output, sink, TargetState};
-use crate::client::remote::ws_server;
+use crate::comms::ipc;
+use crate::comms::remote::ws_server;
+use crate::host::{output, sink, TargetState};
 use crate::config;
 use crate::stt::{self, audio, preprocess};
 use crate::tts;
@@ -23,7 +23,6 @@ struct SttWorkerContext {
     canceled_task_id: Arc<AtomicU64>,
     completed_task_id: Arc<AtomicU64>,
     active_target: Arc<Mutex<Option<String>>>,
-    broadcaster: broadcaster::EventBroadcaster,
     log_file: Option<PathBuf>,
     dataset_settings: Arc<Mutex<config::DatasetSettings>>,
 }
@@ -249,7 +248,6 @@ fn commit_session(
             }
         }
 
-        ctx.broadcaster.broadcast_transcription(trimmed_session);
         output::copy_to_clipboard(trimmed_session);
 
         ctx.is_typing.store(true, Ordering::SeqCst);
@@ -585,6 +583,31 @@ fn handle_target_command(
         );
     }
 
+    if cmd.base == "TARGET:CLR_PRIMARY" {
+        let mut state = TargetState::load();
+        state.clear_primary();
+        {
+            let mut lock = active_target.lock().unwrap_or_else(|e| e.into_inner());
+            *lock = None;
+        }
+        ws_server_instance.broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
+            target: None,
+            is_btw: false,
+        });
+        println!("[voicy] Primary target cleared. Defaulting to dictation fallback.");
+        return Some("Primary target cleared. Defaulting to dictation fallback.\n".to_string());
+    }
+
+    if cmd.base == "TARGET:CLR_SLOT" {
+        if let Some(slot) = cmd.slot {
+            let mut state = TargetState::load();
+            state.clear_slot(slot);
+            println!("[voicy] Target slot {} cleared.", slot);
+            return Some(format!("Target slot {} cleared.\n", slot));
+        }
+        return Some("Error: No slot specified for TARGET:CLR_SLOT.\n".to_string());
+    }
+
     if cmd.base == "TARGET:LIST" {
         let state = TargetState::load();
         let mut lines = Vec::new();
@@ -747,15 +770,6 @@ fn load_daemon_config(
 
     println!("[voicy] Active model selected: '{}'", model_name);
     (voicy_cfg, model_name, model_profile)
-}
-
-fn initialize_broadcaster() -> (PathBuf, broadcaster::EventBroadcaster) {
-    let broadcaster_socket = broadcaster::get_events_socket_path();
-    let event_broadcaster = broadcaster::EventBroadcaster::new(&broadcaster_socket);
-    if let Err(e) = event_broadcaster.start() {
-        eprintln!("[voicy] Warning: Failed to start event broadcaster: {}", e);
-    }
-    (broadcaster_socket, event_broadcaster)
 }
 
 fn initialize_tts(tts_cfg: &config::TtsSettings) -> Option<Arc<dyn tts::TtsEngine>> {
@@ -1166,7 +1180,6 @@ pub fn run_daemon(
 
     let (voicy_cfg, active_model_name, model_profile) = load_daemon_config(custom_model_dir);
     let dataset_settings = Arc::new(Mutex::new(voicy_cfg.dataset.clone()));
-    let (broadcaster_socket, event_broadcaster) = initialize_broadcaster();
 
     let (tx, rx): (Sender<SttWorkerTask>, Receiver<SttWorkerTask>) = mpsc::channel();
     let is_transcribing = Arc::new(AtomicBool::new(false));
@@ -1206,7 +1219,6 @@ pub fn run_daemon(
         canceled_task_id: Arc::clone(&canceled_task_id),
         completed_task_id: Arc::clone(&completed_task_id),
         active_target: Arc::clone(&active_target),
-        broadcaster: event_broadcaster,
         log_file: voicy_cfg.dataset.log_file.clone(),
         dataset_settings: Arc::clone(&dataset_settings),
     };
@@ -1244,7 +1256,6 @@ pub fn run_daemon(
     );
 
     let sock_for_cleanup = socket_path.clone();
-    let broadcaster_for_cleanup = broadcaster_socket.clone();
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
 
@@ -1252,7 +1263,6 @@ pub fn run_daemon(
         println!("\n[voicy] Received termination signal. Cleaning up...");
         sink::force_resume_media();
         let _ = std::fs::remove_file(&sock_for_cleanup);
-        let _ = std::fs::remove_file(&broadcaster_for_cleanup);
         r.store(false, Ordering::SeqCst);
         std::process::exit(0);
     })?;
@@ -1287,7 +1297,6 @@ pub fn run_daemon(
 
     sink::force_resume_media();
     let _ = std::fs::remove_file(&socket_path);
-    let _ = std::fs::remove_file(&broadcaster_socket);
     Ok(())
 }
 

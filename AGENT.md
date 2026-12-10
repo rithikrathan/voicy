@@ -64,7 +64,13 @@
   files.
 - **Never edit a file containing a header banner without explicit permission from the user**. If a file
   contains a header banner, stop and ask the user for confirmation before applying any changes.
+- **Remove the banner when editing**: If a file with a banner is approved for editing, remove the banner
+  entirely because the file is now unreviewed. Never add banners back or add new banners on your own.
 
 ## 6. Remote Directory Scope Exclusion
 
-- Files within `src/client/remote/` (including `ws_server.rs`) are strictly out of scope for general cleanups and refactoring. They are tightly coupled with external mobile/remote client implementations and must remain untouched unless explicitly instructed.
+- Files within `src/comms/remote/` (including `ws_server.rs`) are strictly out of scope for general cleanups and refactoring. They are tightly coupled with external mobile/remote client implementations and must remain untouched unless explicitly instructed.
+
+## 7. Inline Review Tags
+
+- `<changelog>`: Indicates that the accompanying note describes a change that must be logged in `CHANGELOG.md`. Once logged, remove the `<changelog>` comment from the source file.

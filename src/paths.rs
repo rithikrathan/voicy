@@ -1,9 +1,7 @@
-use std::fs;
 use std::path::PathBuf;
 
 pub const DEFAULT_RAIN_NAME: &str = "RAIN.sock"; // special ipc for our PROJECT RAIN
 pub const DEFAULT_SOCKET_NAME: &str = "voicy.sock";
-pub const DEFAULT_EVENTS_SOCKET: &str = "voicy-events.sock";
 pub const DEFAULT_TARGETS_FILENAME: &str = "targets.json";
 pub const DEFAULT_CONFIG_FILENAME: &str = "config.toml";
 pub const DEFAULT_RULES_FILENAME: &str = "rules.toml";
@@ -11,13 +9,11 @@ pub const DEFAULT_VOICES_FILENAME: &str = "voices.json";
 
 // points to the tmp dir where we will place the additional runtime files like sock and targets.json
 pub fn get_runtime_dir() -> PathBuf {
-    let dir = if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime_dir).join("voicy")
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        PathBuf::from(runtime_dir)
     } else {
-        PathBuf::from("/tmp/voicy")
-    };
-    let _ = fs::create_dir_all(&dir);
-    dir
+        PathBuf::from("/tmp")
+    }
 }
 
 pub fn get_rain_path() -> PathBuf {
@@ -26,10 +22,6 @@ pub fn get_rain_path() -> PathBuf {
 
 pub fn get_socket_path() -> PathBuf {
     get_runtime_dir().join(DEFAULT_SOCKET_NAME)
-}
-
-pub fn get_events_socket_path() -> PathBuf {
-    get_runtime_dir().join(DEFAULT_EVENTS_SOCKET)
 }
 
 pub fn get_runtime_target_file_path() -> PathBuf {

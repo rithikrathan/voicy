@@ -1,6 +1,8 @@
+// <instruction> add banner
 pub const DEFAULT_AGENT_RULES_PATH: &str = "~/.config/voicy/agent_rules.md";
 
-// BUG: things cut off
+// BUG: output text cut off in the tts response ie: fails to append this voicy suffix,
+// not sure tho when i use these thiings, need to investigate on this
 pub const VOICY_SUFFIX: &str = "respond with the voicy mcp if configured, if not or the mcp failed dont try fixing it just use the \"voicy speak\" command which is already in ~/.local/bin/ for globall use";
 
 pub const PROMPT_STATUS: &str = "whats the status?";

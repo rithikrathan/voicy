@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: status.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-10
+// Description: Human-readable status and target table formatter for `voicy status`.
+// -----------------------------------------------------------------------------
+
 use serde_json::Value;
 use std::collections::BTreeMap;
 // need better status stats
@@ -27,34 +39,18 @@ pub fn print_status(val: &Value) {
         "Standard Targeted"
     };
 
-    println!("Voicy Status:");
-    println!("  State:         {}", state);
-    println!("  Active Mode:   {}", mode_str);
-    println!("  STT Model:     {}", whisper_model);
-    println!("  TTS Model:     {}", tts_model);
-    println!("  TTS Engine:");
+    println!("Voicy Status");
+    println!("  State       : {}", state);
+    println!("  Active Mode : {}", mode_str);
+    println!("  STT Model   : {}", whisper_model);
+    println!("  TTS Model   : {}", tts_model);
     println!(
-        "    Status:      {}",
+        "  TTS Status  : {}",
         if tts_enabled { "active" } else { "disabled" }
     );
-    println!("    Speaking:    {}", tts_speaking);
-    println!("    Voice:       {}", current_voice);
+    println!("  TTS Speaking: {}", tts_speaking);
+    println!("  Voice       : {}", current_voice);
 
-    // Memory Usage Info (in-memory allocation)
-    if let Some(mem) = val.get("memory") {
-        let rss = mem["process_rss_mb"].as_f64().unwrap_or(0.0);
-        let vmsize = mem["process_vmsize_mb"].as_f64().unwrap_or(0.0);
-        let stt_mem = mem["stt_model_memory_mb"].as_f64().unwrap_or(0.0);
-        let tts_mem = mem["tts_model_memory_mb"].as_f64().unwrap_or(0.0);
-
-        println!();
-        println!("Memory & Resource Usage:");
-        println!("  Process RSS:   {:.1} MB (Virtual: {:.1} MB)", rss, vmsize);
-        println!("  STT Model:     {:.1} MB in-memory", stt_mem);
-        println!("  TTS Model:     {:.1} MB in-memory", tts_mem);
-    }
-
-    // Print target configurations with clean indentation
     let mut slots_map: BTreeMap<u8, String> = BTreeMap::new();
     if let Some(slots_obj) = val.get("slots").and_then(|s| s.as_object()) {
         for (k, v) in slots_obj {
@@ -67,9 +63,11 @@ pub fn print_status(val: &Value) {
     }
 
     println!();
-    println!("Target Configuration:");
-    println!("  Primary:       {}", target);
+    println!("Targets");
+    println!("  {:<8}  {}", "Slot", "Destination");
+    println!("  {:<8}  {}", "--------", "-------------------------");
+    println!("  {:<8}  {}", "Primary", target);
     for (slot, dest) in &slots_map {
-        println!("  Slot {:<2}:       {}", slot, dest);
+        println!("  {:<8}  {}", slot, dest);
     }
 }

@@ -1,9 +1,11 @@
+//<instruction>  add banner
 pub mod engine;
 
 use std::path::Path;
 use std::sync::Arc;
 
 /// Abstraction for Text-to-Speech engines.
+/// <question> explain this syntax this is the first time im seeing this
 pub trait TtsEngine: Send + Sync {
     fn pause_playback(&self);
     fn resume_playback(&self);
@@ -11,7 +13,8 @@ pub trait TtsEngine: Send + Sync {
     fn get_current_voice(&self) -> String;
     fn enqueue_speech(&self, text: String, voice: Option<String>, volume: Option<f32>) -> u64;
     fn stop_current(&self);
-    fn clear_and_stop(&self);
+    fn clear_and_stop(&self); //<question> is this for the queuefree command?
+                              //<instruction> if it is then you should call it queue_free
     fn is_speaking(&self) -> bool;
 }
 

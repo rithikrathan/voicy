@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: target.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-10
+// Description: Persistent primary and slot-based target state management.
+// -----------------------------------------------------------------------------
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -8,7 +20,7 @@ use crate::paths::get_runtime_target_file_path;
 pub struct TargetState {
     pub target: Option<String>,
     #[serde(default)]
-    pub slots: HashMap<u8, String>, // 256 targets? i believe yes
+    pub slots: HashMap<u8, String>, // 256 unique slots
 }
 
 impl TargetState {
@@ -36,6 +48,7 @@ impl TargetState {
         TargetState::default()
     }
 
+    // save current target configuration so this persist across daemon restart
     pub fn save(&self) {
         let runtime_path = get_runtime_target_file_path();
         let json_str = match serde_json::to_string_pretty(self) {
@@ -85,6 +98,16 @@ impl TargetState {
 
     pub fn get_slot(&self, slot: u8) -> Option<&String> {
         self.slots.get(&slot)
+    }
+
+    pub fn clear_slot(&mut self, slot: u8) {
+        self.slots.remove(&slot);
+        self.save();
+    }
+
+    pub fn clear_primary(&mut self) {
+        self.target = None;
+        self.save();
     }
 
     pub fn clear_all(&mut self) {

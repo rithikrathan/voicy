@@ -1,4 +1,4 @@
-use crate::client::local::sink::{pause_media, resume_media};
+use crate::host::sink::{pause_media, resume_media};
 use ptts::checkpoint::read_config;
 use ptts::preprocess::Lang;
 use ptts::synth::{SpeechOptions, Synth};

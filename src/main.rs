@@ -1,14 +1,15 @@
-pub mod client;
+pub mod comms;
 pub mod config;
 pub mod daemon;
+pub mod host;
 pub mod paths;
 pub mod stt;
 pub mod tts;
 pub mod utils;
 
 use clap::{Parser, Subcommand};
-use client::ipc::{self, Sockets};
-use client::local::tmux;
+use comms::ipc::{self, Sockets};
+use host::tmux;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -188,8 +189,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             if rain {
                 // TODO: --rain only emits "hala rain!" and is slated for future removal
-                let payload = client::rain::rain::RainMessage::greeting();
-                match ipc::send_fire_and_forget(Sockets::Rain, &payload) {
+                let payload = comms::rain::rain::RainMessage::greeting();
+                match ipc::message_rain(&payload) {
                     Ok(()) => println!("{}", payload),
                     Err(e) => eprintln!("Error communicating with RAIN socket: {}", e),
                 }
@@ -199,8 +200,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Convenience shortcut: `voicy target <number>` -> sets current pane `here` to `<number>`
             if slot.is_none() {
                 if let Some(ref dest) = destination {
+                    // INFO: destination here is the place where the number occupies, not meant the
+                    // destination literally
                     if let Ok(num) = dest.trim().parse::<u8>() {
                         if num <= 10 {
+                            // <question> why is this less than 10 this is a u8 right?
+                            // i want all 256 slots
                             destination = Some("here".to_string());
                             slot = Some(num);
                         }
@@ -213,14 +218,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref dest) = destination {
                 let trimmed = dest.trim();
                 let special = if trimmed.eq_ignore_ascii_case("clra") {
-                    Some("TARGET:CLR_ALL")
+                    Some("TARGET:CLR_ALL".to_string())
                 } else if trimmed.eq_ignore_ascii_case("list") {
-                    Some("TARGET:LIST")
+                    Some("TARGET:LIST".to_string())
+                } else if trimmed.eq_ignore_ascii_case("clear") {
+                    if let Some(s) = slot {
+                        Some(format!("TARGET:CLR_SLOT:SLOT:{}", s))
+                    } else {
+                        Some("TARGET:CLR_PRIMARY".to_string())
+                    }
                 } else {
                     None
                 };
                 if let Some(cmd) = special {
-                    if let Some(resp) = send_daemon_command(cmd) {
+                    if let Some(resp) = send_daemon_command(&cmd) {
                         print!("{}", resp);
                     }
                     return Ok(());
@@ -273,7 +284,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if short || json {
                         println!("{}", r);
                     } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(r) {
-                        client::local::status::print_status(&val);
+                        host::status::print_status(&val);
                     } else {
                         println!("{}", r);
                     }

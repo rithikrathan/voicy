@@ -14,7 +14,7 @@ use std::time::Duration;
 use tungstenite::protocol::WebSocket;
 use tungstenite::{accept, Message};
 
-use crate::client::local::target::TargetState;
+use crate::host::target::TargetState;
 
 fn default_true() -> bool {
     true
@@ -494,7 +494,7 @@ fn handle_client_message(
                 // to delivery modes (dictate / slot / none) that would type it literally.
                 let is_resend = text.trim() == "__VOICY_RESEND__";
                 let (effective_text, run_postprocess, effective_btw) = if is_resend {
-                    match crate::client::local::output::get_last_delivered() {
+                    match crate::host::output::get_last_delivered() {
                         Some(prev) => (prev, false, false),
                         None => {
                             send_to_client(
@@ -552,7 +552,7 @@ fn handle_client_message(
                     },
                 );
 
-                crate::client::local::output::deliver_text_with_mode(
+                crate::host::output::deliver_text_with_mode(
                     &effective_text,
                     is_dictate_eff,
                     effective_btw,
@@ -563,7 +563,7 @@ fn handle_client_message(
                 );
 
                 if press_enter {
-                    crate::client::local::output::press_enter_key(
+                    crate::host::output::press_enter_key(
                         is_dictate_eff,
                         target_str.as_deref(),
                     );
@@ -619,7 +619,7 @@ fn handle_client_message(
                     .filter(|t| *t != "none" && !t.is_empty());
 
                 let result = match tmux_target {
-                    Some(t) => crate::client::local::tmux::send_key(t, &norm_key),
+                    Some(t) => crate::host::tmux::send_key(t, &norm_key),
                     None => send_desktop_key(&norm_key),
                 };
 
@@ -696,7 +696,7 @@ fn handle_client_message(
 // =-=-=-=-=-=-=-= [ ACTION DISPATCHER ] =-=-=-=-=-=-=-=
 
 fn ipc(state: &SharedDaemonState, cmd: &str) -> Result<String, String> {
-    crate::client::ipc::send_command_to_path(&state.socket_path, cmd).map_err(|e| e.to_string())
+    crate::comms::ipc::send_command_to_path(&state.socket_path, cmd).map_err(|e| e.to_string())
 }
 
 fn payload_str(payload: Option<&Value>, key: &str) -> Option<String> {
