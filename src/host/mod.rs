@@ -10,7 +10,6 @@
 // Description: Host integration modules: MCP, output, sink, status, target, and tmux.
 // -----------------------------------------------------------------------------
 
-pub mod mcp;
 pub mod output;
 pub mod sink;
 pub mod status;

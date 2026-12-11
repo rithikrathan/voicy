@@ -195,13 +195,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Target {
-            mut destination,
-            mut slot,
+            destination,
+            slot,
             rain,
         } => {
             if rain {
                 // TODO: --rain only emits "hala rain!" and is slated for future removal
-                let payload = comms::rain::rain::RainMessage::greeting();
+                let payload = comms::rain::RainMessage::greeting();
                 match ipc::message_rain(&payload) {
                     Ok(()) => println!("{}", payload),
                     Err(e) => eprintln!("Error communicating with RAIN socket: {}", e),

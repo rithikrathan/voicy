@@ -77,6 +77,7 @@ pub struct DatasetSettings {
     pub audio_enabled: bool,
     pub audio_dir: PathBuf,
     pub text_enabled: bool,
+    // <instruction:1>  need to rename this to transcription_dataset
     pub log_file: Option<PathBuf>,
     pub embed_transcript: bool,
 }
@@ -141,6 +142,24 @@ pub struct VoicyConfig {
     pub dataset: DatasetSettings,
     pub sound: SoundSettings,
     pub tts: TtsSettings,
+    #[serde(default = "default_ws_port")]
+    pub ws_port: u16,
+    #[serde(default = "default_share_voices_json_path")]
+    pub share_voices_json_path: String,
+    #[serde(default = "default_local_voices_json_path")]
+    pub local_voices_json_path: String,
+}
+
+fn default_ws_port() -> u16 {
+    9099
+}
+
+fn default_share_voices_json_path() -> String {
+    ".local/share/voicy/assets/voices.json".to_string()
+}
+
+fn default_local_voices_json_path() -> String {
+    "assets/voices.json".to_string()
 }
 
 impl VoicyConfig {
