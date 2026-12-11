@@ -3,7 +3,6 @@
 SESSION="voicy"
 TARGET_DIR="$(pwd)"
 CLIENT_DIR="/mnt/sda4/projects/voicyClient"
-LESTRADE_DIR="/mnt/sda4/projects/Lestrade"
 
 
 tmux kill-session -t "$SESSION" 2>/dev/null
@@ -15,13 +14,9 @@ tmux send-keys -t "$SESSION:editor" "nvim" C-m
 tmux new-window -t "$SESSION" -n "client" -c "$CLIENT_DIR"
 # tmux send-keys -t "$SESSION:client" "cd /mnt/sda4/projects/voicyClient" C-m
 
-# agent window (coding with opencode free models)
+# agent window 
 tmux new-window -t "$SESSION" -n "agent" -c "$TARGET_DIR"
 tmux send-keys -t "$SESSION:agent" " voicy target here 0 && sleep 2 && opencode" C-m
-
-# for lestrade and its stuff
-tmux new-window -t "$SESSION" -n "Lestrade" -c "$LESTRADE_DIR"
-tmux send-keys -t "$SESSION:Lestrade" " voicy target here 9 && sleep 2 && opencode -s ses_d9f3fc563ffe8m0l0sTxlD08gM" C-m
 
 # # agent window (using big models for good planning)
 tmux new-window -t "$SESSION" -n "agy" -c "$TARGET_DIR"

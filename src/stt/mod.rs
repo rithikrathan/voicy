@@ -1,4 +1,5 @@
-// <instruction> add banner here
+//! Speech-to-Text (STT) pipeline, audio processing, and engine traits.
+
 pub mod audio;
 pub mod engine;
 pub mod postprocess;

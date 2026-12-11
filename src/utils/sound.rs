@@ -1,4 +1,5 @@
-// <instruction> add banner here
+//! UI sound effect loading and playback utilities.
+
 use lazy_static::lazy_static;
 use rodio::{Decoder, OutputStream, Sink};
 use std::io::Cursor;

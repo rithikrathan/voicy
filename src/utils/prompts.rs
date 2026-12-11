@@ -1,4 +1,5 @@
-// <instruction> add banner
+//! Agent prompt templates, rules paths, and `/btw` formatting helpers.
+
 pub const DEFAULT_AGENT_RULES_PATH: &str = "~/.config/voicy/agent_rules.md";
 
 // BUG: output text cut off in the tts response ie: fails to append this voicy suffix,

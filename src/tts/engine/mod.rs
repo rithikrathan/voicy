@@ -1,2 +1,3 @@
-// <instruction> add banner here
+//! Text-to-Speech engine implementations.
+
 pub mod phonon;

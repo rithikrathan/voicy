@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: main.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-11
+// Description: Voicy CLI entry point, subcommands, and daemon launcher.
+// -----------------------------------------------------------------------------
+
 pub mod comms;
 pub mod config;
 pub mod daemon;
@@ -37,9 +49,9 @@ enum Commands {
 
     // Push-to-talk: start recording
     Start {
-        #[arg(long)]
         dictate: bool, // dictation mode
         #[arg(short, long)]
+        #[arg(long)]
         btw: bool, // Prepend /btw and append with agent instruction context
         #[arg(short, long)]
         slot: Option<u8>, // Target slot number (0-9, up to 255)

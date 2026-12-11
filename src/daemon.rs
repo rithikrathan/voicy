@@ -969,7 +969,7 @@ fn handle_tts_command(cmd: &str, ctx: &DaemonContext) -> Option<String> {
         }
         "TTS_CLEAR_AND_STOP" => {
             if let Some(ref tts) = ctx.tts_manager {
-                tts.clear_and_stop();
+                tts.queue_free();
             }
             Some("ok\n".to_string())
         }

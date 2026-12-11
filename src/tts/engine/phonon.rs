@@ -348,7 +348,7 @@ impl TtsManager {
     }
 
     /// Stop ongoing playback AND cancel/clear all pending queued speech jobs
-    pub fn clear_and_stop(&self) {
+    pub fn queue_free(&self) {
         let latest_id = self.job_counter.load(Ordering::SeqCst);
         self.cancelled_before_id.store(latest_id, Ordering::SeqCst);
 
@@ -393,8 +393,8 @@ impl crate::tts::TtsEngine for TtsManager {
         TtsManager::stop_current(self);
     }
 
-    fn clear_and_stop(&self) {
-        TtsManager::clear_and_stop(self);
+    fn queue_free(&self) {
+        TtsManager::queue_free(self);
     }
 
     fn is_speaking(&self) -> bool {

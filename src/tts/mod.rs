@@ -1,4 +1,5 @@
-//<instruction>  add banner
+//! Text-to-Speech (TTS) engine traits and factory.
+
 pub mod engine;
 
 use std::path::Path;
@@ -13,8 +14,7 @@ pub trait TtsEngine: Send + Sync {
     fn get_current_voice(&self) -> String;
     fn enqueue_speech(&self, text: String, voice: Option<String>, volume: Option<f32>) -> u64;
     fn stop_current(&self);
-    fn clear_and_stop(&self); //<question> is this for the queuefree command?
-                              //<instruction> if it is then you should call it queue_free
+    fn queue_free(&self); //<question> is this for the queuefree command?
     fn is_speaking(&self) -> bool;
 }
 

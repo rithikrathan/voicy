@@ -1,2 +1,3 @@
-// <instruction> add banner here
+//! Speech-to-Text engine implementations.
+
 pub mod whisper;

@@ -1,4 +1,5 @@
-//<instruction> add banner
+//! Communication modules (IPC, rain, remote, and master-slave).
+
 pub mod ipc;
 pub mod rain;
 pub mod remote;
