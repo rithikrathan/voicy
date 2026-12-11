@@ -9,8 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Module Banners**: Standardized `// INFO:` header banners across `comms`, `rain`, `stt`, `tts`, `prompts.rs`, `sound.rs`, `config.rs`, and `main.rs`.
+
+### Refactored
+- **RAIN & IPC Socket Communication**: Consolidated socket paths under `ipc::Sockets`, stripped duplicate `RainBroadcaster` thread/socket logic from `rain.rs`, and routed `TARGET:RAIN` payloads cleanly through `ipc::send_command`.
+
 ### Changed
 - **`target.rs`**: `set_slot` no longer clears slots; `voicy target clear <primary|slot_number>` now handles clearing targets.
+- **`tts/mod.rs`, `phonon.rs`, `daemon.rs`**: Renamed `TtsEngine::clear_and_stop` to `queue_free`.
 
 ---
 
