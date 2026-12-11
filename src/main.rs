@@ -197,22 +197,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            // Convenience shortcut: `voicy target <number>` -> sets current pane `here` to `<number>`
-            if slot.is_none() {
-                if let Some(ref dest) = destination {
-                    // INFO: destination here is the place where the number occupies, not meant the
-                    // destination literally
-                    if let Ok(num) = dest.trim().parse::<u8>() {
-                        if num <= 10 {
-                            // <question> why is this less than 10 this is a u8 right?
-                            // i want all 256 slots
-                            destination = Some("here".to_string());
-                            slot = Some(num);
-                        }
-                    }
-                }
-            }
-
             // misnomer for using "destination" for "clra" not a destination
             // voicy target <destination>=clra <slot>=None
             if let Some(ref dest) = destination {

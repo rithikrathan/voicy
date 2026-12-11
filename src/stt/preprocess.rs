@@ -1,3 +1,16 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: preprocess.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-10
+// Description: Modular 16 kHz audio pre-processing pipeline (high-pass filter,
+//              RMS silence trimming, pause compression, normalization).
+// -----------------------------------------------------------------------------
+
 pub const ENABLE_PREPROCESSING: bool = true; // Master switch to enable or disable audio pre-processing.
 pub const ENABLE_HIGH_PASS: bool = true;
 pub const ENABLE_SILENCE_TRIM: bool = true;
@@ -27,11 +40,7 @@ impl Default for SilenceTrimConfig {
 
 /// Runs the modular pre-processing pipeline on 16kHz mono audio samples.
 /// Returns the processed samples.
-pub fn process_audio(samples: &[f32]) -> Vec<f32> {
-    process_audio_with_config(samples, &SilenceTrimConfig::default())
-}
-
-pub fn process_audio_with_config(samples: &[f32], trim_cfg: &SilenceTrimConfig) -> Vec<f32> {
+pub fn process_audio(samples: &[f32], trim_cfg: &SilenceTrimConfig) -> Vec<f32> {
     if !ENABLE_PREPROCESSING || samples.is_empty() {
         return samples.to_vec();
     }
@@ -170,8 +179,8 @@ fn normalize_peak(samples: &mut [f32], target_peak: f32) {
 
     // Only boost if there is actual signal above minimum noise floor
     if max_peak > 0.005 && max_peak < target_peak {
-        let gain = (target_peak / max_peak).min(10.0); // Maximum 10x (+20dB) gain safety limit
         for s in samples.iter_mut() {
+            let gain = (target_peak / max_peak).min(10.0); // Maximum 10x (+20dB) gain safety limit
             *s *= gain;
         }
     } else if max_peak > 1.0 {

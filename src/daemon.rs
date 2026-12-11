@@ -12,7 +12,7 @@ use crate::host::{output, sink, TargetState};
 use crate::config;
 use crate::stt::{self, audio, preprocess};
 use crate::tts;
-use crate::utils::{sound, usage};
+use crate::utils::sound;
 
 const WS_PORT: u16 = 9099; // make this configurable
 
@@ -122,7 +122,7 @@ fn transcribe_chunk(
         compress_internal: ctx.audio_settings.compress_internal,
         max_pause_ms: ctx.audio_settings.max_pause_ms,
     };
-    let samples = preprocess::process_audio_with_config(raw_samples, &trim_cfg);
+    let samples = preprocess::process_audio(raw_samples, &trim_cfg);
     if samples.len() < 3200 {
         return;
     }
@@ -878,10 +878,6 @@ fn handle_status_command(cmd: &str, ctx: &DaemonContext) -> Option<String> {
                 .unwrap_or_else(|| ctx.voicy_cfg.tts.default_voice.clone());
 
             let target_state = TargetState::load();
-            let memory_usage = usage::get_usage_summary(
-                &ctx.model_profile.path,
-                &ctx.voicy_cfg.tts.model_dir,
-            );
 
             let d = ctx
                 .dataset_settings
@@ -898,7 +894,6 @@ fn handle_status_command(cmd: &str, ctx: &DaemonContext) -> Option<String> {
                 "tts_enabled": ctx.tts_manager.is_some(),
                 "tts_speaking": is_speaking,
                 "voice": current_voice,
-                "memory": memory_usage,
                 "dataset": {
                     "audio_enabled": d.audio_enabled,
                     "audio_dir": d.audio_dir,

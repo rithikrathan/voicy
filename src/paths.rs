@@ -1,3 +1,15 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: paths.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-10
+// Description: XDG-compliant runtime, config, and data path resolution.
+// -----------------------------------------------------------------------------
+
 use std::path::PathBuf;
 
 pub const DEFAULT_RAIN_NAME: &str = "RAIN.sock"; // special ipc for our PROJECT RAIN

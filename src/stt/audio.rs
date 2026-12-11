@@ -1,3 +1,27 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: audio.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-10
+// Description: Live microphone audio capture via cpal and 16 kHz resampling.
+// -----------------------------------------------------------------------------
+
+// TODO: Ambient Noise Floor Auto-Calibration — on daemon startup, manual "voicy calibrate" command or mic
+// activation, sample 200-500ms of ambient room audio to dynamically calibrate
+// `silence_threshold`.
+
+// NOTE: the pipeline is this for the future, arithmetic chunking output > VAD for realtime asr
+// #  3 ways, only arithmetic, only vad or both
+//      - only arithmetic : current way where it just chunks based on rms energy shii
+//      - just vad: so the words type as we speak
+//      - both: 30 and rms energy trimmed chunk and the chunk is passed to vad so its not reatime
+//      - note the vad configurations needs to be tuned so that model has enough context to make
+//      words that mean as a whole sentence
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Stream;
 use rubato::{FastFixedIn, PolynomialDegree, Resampler};
