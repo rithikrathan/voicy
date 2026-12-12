@@ -11,7 +11,7 @@ tmux new-session -d -s "$SESSION" -n "editor" -c "$TARGET_DIR"
 tmux send-keys -t "$SESSION:editor" "nvim" C-m
 
 # voicy client dir
-tmux new-window -t "$SESSION" -n "client" -c "$CLIENT_DIR"
+# tmux new-window -t "$SESSION" -n "client" -c "$CLIENT_DIR"
 # tmux send-keys -t "$SESSION:client" "cd /mnt/sda4/projects/voicyClient" C-m
 
 # agent window 
