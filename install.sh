@@ -75,20 +75,6 @@ else
     echo "Model ready at $FALLBACK_STT_DIR"
 fi
 
-# Silero VAD verification
-VAD_MODEL_PATH="/mnt/sda4/models/sherpa-onnx/silero_vad.onnx"
-FALLBACK_VAD_PATH="$MODELS_DIR/silero_vad.onnx"
-if [ -f "$VAD_MODEL_PATH" ]; then
-    echo "Found Silero VAD model in $VAD_MODEL_PATH"
-elif [ -f "$FALLBACK_VAD_PATH" ]; then
-    echo "Found Silero VAD model in $FALLBACK_VAD_PATH"
-else
-    echo "Silero VAD model not found locally. Downloading (~640KB)..."
-    VAD_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
-    curl -L -o "$FALLBACK_VAD_PATH" "$VAD_URL"
-    echo "Silero VAD ready at $FALLBACK_VAD_PATH"
-fi
-
 # 5. Phonon TTS Models & 102 Voices
 PHONON_HOST_DIR="/mnt/sda4/models/phonon-31m-en"
 FALLBACK_TTS_DIR="$MODELS_DIR/phonon-31m-en"
@@ -145,16 +131,18 @@ echo "Building Voicy in release mode..."
 cargo build --release
 
 # 7. Install agent rules & default configuration
-echo "Installing agent rules to $CONFIG_DIR/agent_rules.md..."
 if [ -f "agent_rules.md" ]; then
+    echo "Installing agent rules to $CONFIG_DIR/agent_rules.md..."
     cp -a agent_rules.md "$CONFIG_DIR/agent_rules.md"
+else
+    echo "Skipping agent_rules.md (not present in workspace root)."
 fi
 
 # 8. Install assets
 echo "Installing assets to $SHARE_DIR..."
 mkdir -p "$SHARE_DIR/ui"
-cp -a src/assets/ui/* "$SHARE_DIR/ui/" 2>/dev/null || true
-cp -a src/assets/voices.json "$SHARE_DIR/" 2>/dev/null || true
+cp -a assets/ui/* "$SHARE_DIR/ui/" 2>/dev/null || true
+cp -a assets/voices.json "$SHARE_DIR/" 2>/dev/null || true
 
 # 9. Copy shared libraries
 echo "Setting up runtime shared libraries..."

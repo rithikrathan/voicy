@@ -1,30 +1,48 @@
-# Rust
+# Rust build artifacts
 /target
 Cargo.lock
+/assets/trash/
+/examples/
+/docs/
 
-# Temporary & audio caches
+# Local project agent & assistant caches
+.gemini/
+.agents/
+scratch/
+trash/venv/
+trash/__pycache__/
+trash/dataset
+
+# Audio, models & dataset caches
 *.wav
 *.flac
+*.mp3
+*.onnx
+*.gguf
+*.bin
+models/
+dataset/
+assets/*.mp3
+
+# Runtime, sockets & PIDs
 *.sock
 *.pid
+*.log
 *.tmp
 *.bak
+
+# Editors & IDEs
 *.swp
 *.swo
-*.log
+*~
+.vscode/
+.idea/
 
-# Ignore extra audio experiment files in assets except ui/
-src/assets/*.mp3
-
-# System files
+# OS metadata
 .DS_Store
 Thumbs.db
 *.~lock.*
 
-# OS/Environment
+# Local environment & secrets
 .env
 *.local
-
-# Gemini / Agent configuration
-.gemini/
-

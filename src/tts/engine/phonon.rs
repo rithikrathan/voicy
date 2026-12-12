@@ -1,14 +1,14 @@
+use crate::host::sink::{pause_media, resume_media};
 use ptts::checkpoint::read_config;
 use ptts::preprocess::Lang;
 use ptts::synth::{SpeechOptions, Synth};
 use rodio::{OutputStream, Sink};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use crate::sink::{pause_media, resume_media};
 
 struct SynthesisJob {
     id: u64,
@@ -25,9 +25,7 @@ struct PlaybackJob {
 }
 
 pub struct TtsManager {
-    _synth: Arc<Mutex<Synth>>,
     default_voice: Arc<Mutex<String>>,
-    _voices_dir: PathBuf,
     current_sink: Arc<Mutex<Option<Arc<Sink>>>>,
     is_speaking: Arc<AtomicBool>,
     is_paused: Arc<AtomicBool>,
@@ -45,8 +43,8 @@ impl TtsManager {
         let voices_dir = model_dir.join("voices");
 
         let cfg = read_config(&config_path)?;
-        let mut builder = Synth::builder(cfg, &model_path, Lang::En)
-            .tokenizer_file(&tokenizer_path);
+        let mut builder =
+            Synth::builder(cfg, &model_path, Lang::En).tokenizer_file(&tokenizer_path);
 
         if default_voice_path.exists() {
             builder = builder.add_voice("default", &default_voice_path);
@@ -84,7 +82,8 @@ impl TtsManager {
         // Pipeline channels:
         // Client -> synth_tx -> [Synthesis Thread] -> playback_tx -> [Playback Thread]
         let (synth_tx, synth_rx): (Sender<SynthesisJob>, Receiver<SynthesisJob>) = mpsc::channel();
-        let (playback_tx, playback_rx): (Sender<PlaybackJob>, Receiver<PlaybackJob>) = mpsc::channel();
+        let (playback_tx, playback_rx): (Sender<PlaybackJob>, Receiver<PlaybackJob>) =
+            mpsc::channel();
 
         // 1. Pipeline Stage 1: Synthesis Thread (Synthesizes ahead into playback channel)
         let s_clone = Arc::clone(&synth_arc);
@@ -95,7 +94,10 @@ impl TtsManager {
             while let Ok(job) = synth_rx.recv() {
                 // Check if cancelled before starting synthesis
                 if job.id <= cancel_synth_clone.load(Ordering::SeqCst) {
-                    println!("[voicy] [tts] Skipping cancelled job #{} before synthesis.", job.id);
+                    println!(
+                        "[voicy] [tts] Skipping cancelled job #{} before synthesis.",
+                        job.id
+                    );
                     continue;
                 }
 
@@ -106,7 +108,7 @@ impl TtsManager {
 
                 let chosen_voice = match job.voice {
                     Some(ref v) if !v.trim().is_empty() => v.trim().to_string(),
-                    _ => dv_clone.lock().unwrap().clone(),
+                    _ => dv_clone.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                 };
 
                 let opts = SpeechOptions {
@@ -118,13 +120,17 @@ impl TtsManager {
                     post_process: None,
                 };
 
-                println!("[voicy] [tts] [pipeline] Synthesizing speech #{} ahead: \"{}\"...", job.id, job.text);
+                println!(
+                    "[voicy] [tts] [pipeline] Synthesizing speech #{} ahead: \"{}\"...",
+                    job.id, job.text
+                );
 
                 let synth_res: Result<(Vec<f32>, u32), String> = {
                     match s_clone.lock() {
                         Ok(synth) => {
                             let sr = synth.sample_rate();
-                            synth.say_with(&cleaned, &opts)
+                            synth
+                                .say_with(&cleaned, &opts)
                                 .map(|pcm| (pcm, sr))
                                 .map_err(|e| e.to_string())
                         }
@@ -134,7 +140,10 @@ impl TtsManager {
 
                 // Check again if cancelled while synthesizing
                 if job.id <= cancel_synth_clone.load(Ordering::SeqCst) {
-                    println!("[voicy] [tts] Discarding synthesized job #{} due to cancellation.", job.id);
+                    println!(
+                        "[voicy] [tts] Discarding synthesized job #{} due to cancellation.",
+                        job.id
+                    );
                     continue;
                 }
 
@@ -175,7 +184,10 @@ impl TtsManager {
             let (_stream, stream_handle) = match OutputStream::try_default() {
                 Ok(res) => res,
                 Err(e) => {
-                    eprintln!("[voicy] [tts] Fatal: Could not open default audio output stream: {}", e);
+                    eprintln!(
+                        "[voicy] [tts] Fatal: Could not open default audio output stream: {}",
+                        e
+                    );
                     return;
                 }
             };
@@ -203,7 +215,10 @@ impl TtsManager {
                 };
 
                 if job.id <= cancel_play_clone.load(Ordering::SeqCst) {
-                    println!("[voicy] [tts] Discarding queued playback for job #{}.", job.id);
+                    println!(
+                        "[voicy] [tts] Discarding queued playback for job #{}.",
+                        job.id
+                    );
                     continue;
                 }
 
@@ -215,7 +230,7 @@ impl TtsManager {
                 if !media_is_paused {
                     pause_media();
                     media_is_paused = true;
-                    crate::sound::play_tts_start_sound();
+                    crate::utils::sound::play_tts_start_sound();
                 }
 
                 isp_clone.store(true, Ordering::SeqCst);
@@ -240,13 +255,13 @@ impl TtsManager {
                 }
 
                 {
-                    let mut guard = cs_clone.lock().unwrap();
+                    let mut guard = cs_clone.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = Some(Arc::clone(&sink));
                 }
 
                 let source = rodio::buffer::SamplesBuffer::new(1, job.sample_rate, job.samples);
                 sink.append(source);
-                
+
                 // Sleep until end, but honor dynamic pause
                 while !sink.empty() {
                     if is_paused_clone.load(Ordering::SeqCst) {
@@ -260,7 +275,7 @@ impl TtsManager {
                 }
 
                 {
-                    let mut guard = cs_clone.lock().unwrap();
+                    let mut guard = cs_clone.lock().unwrap_or_else(|e| e.into_inner());
                     *guard = None;
                 }
                 isp_clone.store(false, Ordering::SeqCst);
@@ -273,9 +288,7 @@ impl TtsManager {
         });
 
         Ok(Self {
-            _synth: synth_arc,
             default_voice: default_voice_arc,
-            _voices_dir: voices_dir,
             current_sink: current_sink_arc,
             is_speaking: is_speaking_arc,
             is_paused: is_paused_arc,
@@ -287,7 +300,7 @@ impl TtsManager {
 
     pub fn pause_playback(&self) {
         self.is_paused.store(true, Ordering::SeqCst);
-        let guard = self.current_sink.lock().unwrap();
+        let guard = self.current_sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref sink) = *guard {
             sink.pause();
         }
@@ -295,7 +308,7 @@ impl TtsManager {
 
     pub fn resume_playback(&self) {
         self.is_paused.store(false, Ordering::SeqCst);
-        let guard = self.current_sink.lock().unwrap();
+        let guard = self.current_sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref sink) = *guard {
             sink.play();
         }
@@ -305,6 +318,13 @@ impl TtsManager {
         if let Ok(mut v) = self.default_voice.lock() {
             *v = voice.to_string();
         }
+    }
+
+    pub fn get_current_voice(&self) -> String {
+        self.default_voice
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_else(|_| "Alba".to_string())
     }
 
     pub fn enqueue_speech(&self, text: String, voice: Option<String>, volume: Option<f32>) -> u64 {
@@ -320,7 +340,7 @@ impl TtsManager {
 
     /// Stop ongoing playback immediately, without clearing the queued speech jobs behind it
     pub fn stop_current(&self) {
-        let mut guard = self.current_sink.lock().unwrap();
+        let mut guard = self.current_sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sink) = guard.take() {
             sink.stop();
         }
@@ -328,17 +348,19 @@ impl TtsManager {
     }
 
     /// Stop ongoing playback AND cancel/clear all pending queued speech jobs
-    pub fn clear_and_stop(&self) {
+    pub fn queue_free(&self) {
         let latest_id = self.job_counter.load(Ordering::SeqCst);
         self.cancelled_before_id.store(latest_id, Ordering::SeqCst);
 
-        let mut guard = self.current_sink.lock().unwrap();
+        let mut guard = self.current_sink.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sink) = guard.take() {
             sink.stop();
         }
         self.is_speaking.store(false, Ordering::SeqCst);
-        resume_media();
-        println!("[voicy] [tts] Cancelled and cleared all TTS jobs up to #{}.", latest_id);
+        println!(
+            "[voicy] [tts] Cancelled and cleared all TTS jobs up to #{}.",
+            latest_id
+        );
     }
 
     pub fn is_speaking(&self) -> bool {
@@ -346,7 +368,7 @@ impl TtsManager {
     }
 }
 
-impl super::TtsEngine for TtsManager {
+impl crate::tts::TtsEngine for TtsManager {
     fn pause_playback(&self) {
         TtsManager::pause_playback(self);
     }
@@ -359,6 +381,10 @@ impl super::TtsEngine for TtsManager {
         TtsManager::set_default_voice(self, voice);
     }
 
+    fn get_current_voice(&self) -> String {
+        TtsManager::get_current_voice(self)
+    }
+
     fn enqueue_speech(&self, text: String, voice: Option<String>, volume: Option<f32>) -> u64 {
         TtsManager::enqueue_speech(self, text, voice, volume)
     }
@@ -367,8 +393,8 @@ impl super::TtsEngine for TtsManager {
         TtsManager::stop_current(self);
     }
 
-    fn clear_and_stop(&self) {
-        TtsManager::clear_and_stop(self);
+    fn queue_free(&self) {
+        TtsManager::queue_free(self);
     }
 
     fn is_speaking(&self) -> bool {
@@ -397,7 +423,10 @@ pub fn strip_markdown(text: &str) -> String {
         if clean_line.starts_with('>') {
             clean_line = clean_line.trim_start_matches('>').trim_start();
         }
-        if clean_line.starts_with("- ") || clean_line.starts_with("* ") || clean_line.starts_with("+ ") {
+        if clean_line.starts_with("- ")
+            || clean_line.starts_with("* ")
+            || clean_line.starts_with("+ ")
+        {
             clean_line = &clean_line[2..];
         }
 
@@ -419,7 +448,7 @@ pub fn strip_markdown(text: &str) -> String {
     }
 
     let final_text = out.trim().to_string();
-    if !final_text.is_empty() && !final_text.ends_with(&['.', '!', '?']) {
+    if !final_text.is_empty() && !final_text.ends_with(['.', '!', '?']) {
         format!("{}.", final_text)
     } else {
         final_text

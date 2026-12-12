@@ -1,3 +1,27 @@
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: audio.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-10
+// Description: Live microphone audio capture via cpal and 16 kHz resampling.
+// -----------------------------------------------------------------------------
+
+// TODO: Ambient Noise Floor Auto-Calibration — on daemon startup, manual "voicy calibrate" command or mic
+// activation, sample 200-500ms of ambient room audio to dynamically calibrate
+// `silence_threshold`.
+
+// NOTE: the pipeline is this for the future, arithmetic chunking output > VAD for realtime asr
+// #  3 ways, only arithmetic, only vad or both
+//      - only arithmetic : current way where it just chunks based on rms energy shii
+//      - just vad: so the words type as we speak
+//      - both: 30 and rms energy trimmed chunk and the chunk is passed to vad so its not reatime
+//      - note the vad configurations needs to be tuned so that model has enough context to make
+//      words that mean as a whole sentence
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Stream;
 use rubato::{FastFixedIn, PolynomialDegree, Resampler};
@@ -7,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 pub struct AudioRecorder {
     is_recording: Arc<AtomicBool>,
+    is_canceled: Arc<AtomicBool>,
     stream: Option<Stream>,
     sample_rate: u32,
     silence_threshold: f32,
@@ -27,6 +52,7 @@ impl AudioRecorder {
 
         Ok(Self {
             is_recording: Arc::new(AtomicBool::new(false)),
+            is_canceled: Arc::new(AtomicBool::new(false)),
             stream: None,
             sample_rate,
             silence_threshold,
@@ -61,6 +87,8 @@ impl AudioRecorder {
         self.pcm_sender = Some(pcm_tx.clone());
 
         self.is_recording.store(true, Ordering::SeqCst);
+        self.is_canceled.store(false, Ordering::SeqCst);
+        let is_canceled_chunker = Arc::clone(&self.is_canceled);
 
         let raw_session_clone = Arc::clone(&self.raw_session_buffer);
 
@@ -68,7 +96,7 @@ impl AudioRecorder {
         let handle = std::thread::spawn(move || {
             let mut resampler = if source_rate != 16000 {
                 FastFixedIn::<f32>::new(
-                    16000 as f64 / source_rate as f64,
+                    16000_f64 / source_rate as f64,
                     2.0,
                     PolynomialDegree::Linear,
                     1024,
@@ -89,7 +117,7 @@ impl AudioRecorder {
             const SILENCE_PAD_FRAMES: usize = 7;
             // Dispatch target: between 15s (240k samples) and max 24s (384k samples)
             const MIN_CHUNK_DISPATCH_SAMPLES: usize = 16000 * 12; // 12 seconds
-            const MAX_CHUNK_SAMPLES: usize = 16000 * 24;          // 24 seconds cap
+            const MAX_CHUNK_SAMPLES: usize = 16000 * 24; // 24 seconds cap
 
             let mut frame_acc: Vec<f32> = Vec::with_capacity(FRAME_SIZE);
 
@@ -174,12 +202,9 @@ impl AudioRecorder {
                 active_chunk.extend_from_slice(&frame_acc);
             }
 
-            // Flush final accumulated chunk on session stop
-            if !active_chunk.is_empty() {
-                // Must have at least 0.25 seconds of speech
-                if active_chunk.len() >= 4000 {
-                    let _ = chunk_sender.send(active_chunk);
-                }
+            // Flush final accumulated chunk only when stopped normally
+            if !is_canceled_chunker.load(Ordering::SeqCst) && active_chunk.len() >= 4000 {
+                let _ = chunk_sender.send(active_chunk);
             }
         });
 
@@ -260,6 +285,7 @@ impl AudioRecorder {
     }
 
     pub fn cancel(&mut self) {
+        self.is_canceled.store(true, Ordering::SeqCst);
         self.is_recording.store(false, Ordering::SeqCst);
         self.stream = None;
         self.pcm_sender = None;

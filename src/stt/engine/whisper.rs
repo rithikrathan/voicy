@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::config::ModelProfile;
 use sherpa_rs::whisper::{WhisperConfig, WhisperRecognizer};
 use std::fs;
@@ -69,19 +67,6 @@ impl WhisperEngine {
         Ok(Self { recognizer })
     }
 
-    pub fn new<P: AsRef<Path>>(model_dir: P) -> Result<Self, Box<dyn std::error::Error>> {
-        let profile = ModelProfile {
-            engine: "whisper".to_string(),
-            path: model_dir.as_ref().to_path_buf(),
-            encoder: None,
-            decoder: None,
-            tokens: None,
-            language: "en".to_string(),
-            num_threads: 4,
-        };
-        Self::from_profile(&profile)
-    }
-
     pub fn transcribe(&mut self, samples: &[f32]) -> Result<String, Box<dyn std::error::Error>> {
         if samples.is_empty() {
             return Ok(String::new());
@@ -92,13 +77,13 @@ impl WhisperEngine {
     }
 }
 
-impl super::SttEngine for WhisperEngine {
+impl crate::stt::SttEngine for WhisperEngine {
     fn transcribe(&mut self, samples: &[f32]) -> Result<String, Box<dyn std::error::Error>> {
         WhisperEngine::transcribe(self, samples)
     }
 }
 
-fn find_model_file(dir: &Path, kind: &str) -> Option<PathBuf> {
+pub(crate) fn find_model_file(dir: &Path, kind: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     let mut best_int8 = None;
     let mut fallback = None;
@@ -117,7 +102,7 @@ fn find_model_file(dir: &Path, kind: &str) -> Option<PathBuf> {
     best_int8.or(fallback)
 }
 
-fn find_tokens_file(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn find_tokens_file(dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();

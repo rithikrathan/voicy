@@ -1,3 +1,5 @@
+//! UI sound effect loading and playback utilities.
+
 use lazy_static::lazy_static;
 use rodio::{Decoder, OutputStream, Sink};
 use std::io::Cursor;
@@ -5,16 +7,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::thread;
 
-const SHARE_ASSETS_SUBDIR: &str = ".local/share/voicy/assets/ui";
-
 fn get_sound_path(filename: &str) -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        let path = PathBuf::from(home).join(SHARE_ASSETS_SUBDIR).join(filename);
-        if path.exists() {
-            return path;
-        }
-    }
-    PathBuf::from("src/assets/ui").join(filename)
+    crate::paths::get_ui_sound_path(filename)
 }
 
 fn load_sound_bytes(filename: &str) -> Option<Vec<u8>> {
@@ -165,7 +159,10 @@ mod tests {
     #[test]
     fn test_load_sound_bytes() {
         let bytes = load_sound_bytes("delivered.mp3");
-        assert!(bytes.is_some(), "delivered.mp3 bytes should load successfully");
+        assert!(
+            bytes.is_some(),
+            "delivered.mp3 bytes should load successfully"
+        );
         let _ = PLAYER.as_ref();
     }
 }

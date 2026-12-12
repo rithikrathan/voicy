@@ -1,25 +1,47 @@
-use crate::tmux;
+// INFO:
+// -----------------------------------------------------------------------------
+// Name: output.rs
+// Version: 1.0.0
+// Author: RITHIK RATHAN C. <github.com/rithikrathan>
+// License: GPL-3.0-only
+// Repository: git@github.com:rithikrathan/voicy.git
+// Project: voicy
+// Created: 2026-12-10
+// Description: Text delivery, clipboard copy, and keystroke injection helpers
+//              for Wayland, X11, tmux, and RAIN targets.
+// -----------------------------------------------------------------------------
+
+// WARN: risky!! and vulnerable:
+// Prone to Prompt Injection and command Injection
+
+use super::tmux;
+use crate::stt::postprocess;
+use crate::utils::prompts;
+use lazy_static::lazy_static;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use lazy_static::lazy_static;
 
 lazy_static! {
     static ref LAST_DELIVERED: Mutex<Option<String>> = Mutex::new(None);
 }
 
+/// Needed for repeat/inspection commands or avoiding duplicate deliveries.
 pub fn get_last_delivered() -> Option<String> {
     LAST_DELIVERED.lock().ok().and_then(|guard| guard.clone())
 }
 
+/// Needed so later actions can reference or replay the last output.
 pub fn set_last_delivered(text: &str) {
     if let Ok(mut guard) = LAST_DELIVERED.lock() {
         *guard = Some(text.to_string());
     }
 }
 
+/// Resolves the active Wayland display socket name from env or XDG_RUNTIME_DIR.
+/// Needed because background daemons may lack WAYLAND_DISPLAY in their environment.
 fn get_wayland_display() -> Option<String> {
     if let Ok(disp) = std::env::var("WAYLAND_DISPLAY") {
         if !disp.is_empty() {
@@ -38,6 +60,8 @@ fn get_wayland_display() -> Option<String> {
     None
 }
 
+/// Propagates Wayland/X11 display environment variables to a spawned command.
+/// Needed so clipboard and typing tools (`wl-copy`, `wtype`, `xdotool`) can connect to the compositor.
 fn apply_display_env(cmd: &mut Command) {
     if let Some(disp) = get_wayland_display() {
         cmd.env("WAYLAND_DISPLAY", disp);
@@ -50,11 +74,16 @@ fn apply_display_env(cmd: &mut Command) {
     }
 }
 
+/// Copies text to the system clipboard using `wl-copy` (Wayland) or `xclip` (X11).
+/// Needed so users can paste transcribed text even if direct typing or tmux delivery is unavailable.
 pub fn copy_to_clipboard(text: &str) {
     // 1. Try wl-copy (Wayland default)
     let mut wl_cmd = Command::new("wl-copy");
     apply_display_env(&mut wl_cmd);
-    wl_cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    wl_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
     if let Ok(mut child) = wl_cmd.spawn() {
         if let Some(mut stdin) = child.stdin.take() {
@@ -70,7 +99,8 @@ pub fn copy_to_clipboard(text: &str) {
     // 2. Fallback to xclip (X11 / universal clipboard)
     let mut xclip_cmd = Command::new("xclip");
     apply_display_env(&mut xclip_cmd);
-    xclip_cmd.args(["-selection", "clipboard"])
+    xclip_cmd
+        .args(["-selection", "clipboard"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -83,21 +113,26 @@ pub fn copy_to_clipboard(text: &str) {
     }
 }
 
+/// Formats a `/btw` agent instruction prompt from raw transcribed text.
+pub fn format_btw_instruction(raw_text: &str) -> String {
+    prompts::format_btw_instruction(raw_text)
+}
+
+/// Sends an Enter keystroke to the tmux target (if active) or the focused window.
 pub fn press_enter_key(is_dictate: bool, target: Option<&str>) {
-    if !is_dictate {
-        if let Some(t) = target {
-            if t != "none" && !t.is_empty() {
-                if tmux::push_text(t, "", true).is_ok() {
-                    return;
-                }
-            }
-        }
+    if !is_dictate
+        && target
+            .filter(|t| *t != "none" && !t.is_empty())
+            .is_some_and(|t| tmux::push_text(t, "", true).is_ok())
+    {
+        return;
     }
 
     // Fallback to typing enter on active window
     type_text("", true);
 }
 
+/// Types text into the active window using `wtype`, `ydotool`, or `xdotool`.
 pub fn type_text(text: &str, press_enter: bool) {
     // 1. Try wtype (Wayland wlroots compositor default: Hyprland, Sway, River)
     let mut wtype_cmd = Command::new("wtype");
@@ -136,16 +171,15 @@ pub fn type_text(text: &str, press_enter: bool) {
     apply_display_env(&mut xdo_cmd);
     xdo_cmd.args(["type", "--clearmodifiers", text]);
     if let Ok(status) = xdo_cmd.status() {
-        if status.success() {
-            if press_enter {
-                let mut enter_cmd = Command::new("xdotool");
-                apply_display_env(&mut enter_cmd);
-                let _ = enter_cmd.args(["key", "Return"]).status();
-            }
+        if status.success() && press_enter {
+            let mut enter_cmd = Command::new("xdotool");
+            apply_display_env(&mut enter_cmd);
+            let _ = enter_cmd.args(["key", "Return"]).status();
         }
     }
 }
 
+// =-=-=-=-=-=-=-= [ DATASET COLLECTION ] =-=-=-=-=-=-=-=
 pub fn save_audio_sample_with_metadata(
     samples: &[f32],
     sample_rate: u32,
@@ -211,7 +245,7 @@ pub fn save_audio_sample_with_metadata(
     // 'fmt ' subchunk
     wav_file.write_all(b"fmt ")?;
     wav_file.write_all(&16u32.to_le_bytes())?; // Subchunk1Size for PCM
-    wav_file.write_all(&1u16.to_le_bytes())?;  // AudioFormat 1 = PCM
+    wav_file.write_all(&1u16.to_le_bytes())?; // AudioFormat 1 = PCM
     wav_file.write_all(&channels.to_le_bytes())?;
     wav_file.write_all(&sample_rate.to_le_bytes())?;
     wav_file.write_all(&byte_rate.to_le_bytes())?;
@@ -258,20 +292,40 @@ pub fn append_to_dataset_log(text: &str, log_file: Option<&Path>) {
 }
 
 /// Unified multi-channel delivery router
+fn format_delivered_text(text: &str, is_btw: bool, is_first: bool) -> String {
+    if is_btw {
+        format_btw_instruction(text)
+    } else if is_first {
+        postprocess::post_process(text)
+    } else {
+        text.to_string()
+    }
+}
+
 pub fn deliver_text(
     text: &str,
     is_dictate: bool,
     target: Option<&str>,
     log_file: Option<&Path>,
+    is_first: bool,
     press_enter: bool,
 ) {
-    deliver_text_with_mode(text, is_dictate, false, target, log_file, press_enter);
+    deliver_text_with_mode(
+        text,
+        is_dictate,
+        false,
+        is_first,
+        target,
+        log_file,
+        press_enter,
+    );
 }
 
 pub fn deliver_text_with_mode(
     text: &str,
     is_dictate: bool,
     is_btw: bool,
+    is_first: bool,
     target: Option<&str>,
     log_file: Option<&Path>,
     press_enter: bool,
@@ -285,11 +339,7 @@ pub fn deliver_text_with_mode(
     // Channel 1: Dictation Mode (Active GUI Window typing)
     if is_dictate {
         println!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
-        let delivered_text = if is_btw {
-            format!("/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)", text)
-        } else {
-            text.to_string()
-        };
+        let delivered_text = format_delivered_text(text, is_btw, is_first);
         type_text(&delivered_text, press_enter);
         return;
     }
@@ -298,21 +348,8 @@ pub fn deliver_text_with_mode(
     if let Some(t) = target {
         if t != "none" && !t.is_empty() {
             println!("[voicy] [output] Delivering to tmux target '{}'...", t);
-            let raw_processed = crate::post_processor::post_process(text);
-            let processed_text = if is_btw {
-                let trimmed = text.trim();
-                let inner = if trimmed.to_ascii_lowercase().starts_with("by the way") {
-                    trimmed["by the way".len()..].trim_start_matches([',', ':', ' ']).trim()
-                } else if trimmed.to_ascii_lowercase().starts_with("btw") {
-                    trimmed["btw".len()..].trim_start_matches([',', ':', ' ']).trim()
-                } else {
-                    trimmed
-                };
-                format!("/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)", inner)
-            } else {
-                raw_processed
-            };
-            
+            let processed_text = format_delivered_text(text, is_btw, is_first);
+
             // Check for resend command
             let text_to_send = if processed_text.trim() == "__VOICY_RESEND__" {
                 if let Some(prev) = get_last_delivered() {
@@ -344,7 +381,7 @@ pub fn deliver_text_with_mode(
     // Target is None or Tmux failed -> Clean Fallback to Desktop Dictation
     println!("[voicy] [output] No active target set; falling back to desktop dictation...");
     let delivered_text = if is_btw {
-        format!("/btw {} (Follow instructions in ~/.config/voicy/agent_rules.md strictly)", text)
+        format_btw_instruction(text)
     } else {
         text.to_string()
     };
