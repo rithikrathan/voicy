@@ -14,6 +14,7 @@ pub mod comms;
 pub mod config;
 pub mod daemon;
 pub mod host;
+pub mod mcp;
 pub mod paths;
 pub mod stt;
 pub mod tts;
@@ -46,6 +47,9 @@ enum Commands {
         #[arg(short, long)]
         model_dir: Option<PathBuf>, // Optional path to whisper model directory
     },
+
+    // Run the Model Context Protocol (stdio JSON-RPC) server for agents
+    Mcp,
 
     // Push-to-talk: start recording
     Start {
@@ -149,6 +153,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Daemon { model_dir } => {
             let socket_path = paths::get_socket_path();
             daemon::run_daemon(model_dir, socket_path)?;
+        }
+        Commands::Mcp => {
+            mcp::run()?;
         }
         Commands::Start { dictate, btw, slot } => {
             let cmd = build_recording_command("START", dictate, btw, slot);
