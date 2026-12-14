@@ -1,0 +1,412 @@
+use std::io::Write;
+use std::sync::atomic::Ordering;
+
+use crate::comms::ipc::{self, Sockets};
+use crate::comms::rain::RainMessage;
+use crate::comms::remote::ws_server;
+use crate::config;
+use crate::host::TargetState;
+use crate::stt::audio;
+
+use super::recording::{
+    cancel_recording, resolve_recording_slot, start_recording, stop_recording, RecordingState,
+};
+use super::worker::WorkerState;
+use super::DaemonContext;
+
+// =============================================================================
+// Command Parsing
+// =============================================================================
+
+pub(super) struct ParsedCommand {
+    pub(super) base_cmd: String,
+    pub(super) slot_opt: Option<u8>,
+    pub(super) is_btw: bool,
+    pub(super) is_dictate: bool,
+}
+
+pub(super) fn parse_command(raw_line: &str) -> ParsedCommand {
+    let mut clean_cmd = raw_line.trim().to_string();
+    let mut slot_opt = None;
+
+    if let Some(pos) = clean_cmd.rfind(":SLOT:") {
+        let slot_str = &clean_cmd[pos + 6..];
+        if let Ok(s) = slot_str.parse::<u8>() {
+            slot_opt = Some(s);
+        }
+        clean_cmd.truncate(pos);
+    }
+
+    let is_btw = clean_cmd.ends_with(":BTW");
+    if is_btw {
+        clean_cmd.truncate(clean_cmd.len() - 4);
+    }
+
+    let is_dictate = clean_cmd.ends_with(":DICTATE");
+    if is_dictate {
+        clean_cmd.truncate(clean_cmd.len() - 8);
+    }
+
+    ParsedCommand {
+        base_cmd: clean_cmd,
+        slot_opt,
+        is_btw,
+        is_dictate,
+    }
+}
+
+// =============================================================================
+// Command Handlers
+// =============================================================================
+
+pub(super) fn handle_target_command(
+    parsed: &ParsedCommand,
+    ctx: &mut DaemonContext,
+    stream: &mut std::os::unix::net::UnixStream,
+) {
+    let base_cmd = &parsed.base_cmd;
+
+    if base_cmd == "TARGET:RAIN" {
+        crate::log_info!(
+            "[voicy] [RAIN] Rain target signal received! Sending greeting across RAIN socket."
+        );
+        let payload = RainMessage::greeting();
+        if let Err(e) = ipc::send_command(Sockets::Rain, &payload) {
+            crate::log_info!(
+                "[voicy] [RAIN] Notice: Could not deliver greeting to RAIN socket: {}",
+                e
+            );
+        }
+        let _ = stream.write_all(b"{\"hala rain!\"}\n");
+        let _ = stream.flush();
+        return;
+    }
+
+    if base_cmd == "TARGET:CLR_ALL" {
+        let mut state = TargetState::load();
+        state.clear_all();
+        {
+            let mut lock = ctx.active_target.lock().unwrap();
+            *lock = None;
+        }
+        ctx.ws_server
+            .broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
+                target: None,
+                is_btw: false,
+                target_name: None,
+            });
+        crate::log_info!(
+            "[voicy] All targets cleared (primary and slots). Defaulting to dictation fallback."
+        );
+        let _ = stream.write_all(
+            b"All targets cleared (primary and slots). Defaulting to dictation fallback.\n",
+        );
+        let _ = stream.flush();
+        return;
+    }
+
+    if base_cmd == "TARGET:LIST" {
+        let state = TargetState::load();
+        let mut lines = Vec::new();
+        match &state.target {
+            Some(t) => lines.push(format!("Primary: {}", t)),
+            None => lines.push("Primary: none (dictation fallback)".to_string()),
+        }
+        if state.slots.is_empty() {
+            lines.push("Slots: none".to_string());
+        } else {
+            let mut slots: Vec<_> = state.slots.iter().collect();
+            slots.sort_by_key(|(slot, _)| **slot);
+            for (slot, target) in slots {
+                lines.push(format!("Slot {}: {}", slot, target));
+            }
+        }
+        let _ = stream.write_all(lines.join("\n").as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+        return;
+    }
+
+    let mut state = TargetState::load();
+    let mut parts = base_cmd.splitn(2, ':');
+    let _ = parts.next();
+    if let Some(new_target) = parts.next() {
+        let trimmed = new_target.trim();
+        let mut lock = ctx.active_target.lock().unwrap();
+        if let Some(slot) = parsed.slot_opt {
+            if trimmed == "none" || trimmed.is_empty() {
+                state.set_slot(slot, None);
+                let _ = stream.write_all(format!("Target slot {} cleared.\n", slot).as_bytes());
+            } else {
+                state.set_slot(slot, Some(trimmed));
+                let _ = stream
+                    .write_all(format!("Target slot {} set to: '{}'\n", slot, trimmed).as_bytes());
+            }
+        } else {
+            if trimmed == "none" || trimmed.is_empty() {
+                *lock = None;
+                state.set_primary(None);
+                crate::log_info!("[voicy] Active target cleared (null). Defaulting to dictation fallback.");
+                ctx.ws_server
+                    .broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
+                        target: None,
+                        is_btw: false,
+                        target_name: None,
+                    });
+                let _ =
+                    stream.write_all(b"Target cleared (null). Defaulting to dictation fallback.\n");
+            } else {
+                *lock = Some(trimmed.to_string());
+                state.set_primary(Some(trimmed));
+                crate::log_info!("[voicy] Active target set to: '{}'", trimmed);
+                let target_name = ws_server::resolve_pane_names().get(trimmed).cloned();
+                ctx.ws_server
+                    .broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
+                        target: Some(trimmed.to_string()),
+                        is_btw: false,
+                        target_name,
+                    });
+                let _ =
+                    stream.write_all(format!("Active target set to: '{}'\n", trimmed).as_bytes());
+            }
+        }
+    } else {
+        if let Some(slot) = parsed.slot_opt {
+            match state.get_slot(slot) {
+                Some(t) => {
+                    let _ = stream.write_all(format!("Target slot {}: {}\n", slot, t).as_bytes());
+                }
+                None => {
+                    let _ = stream.write_all(format!("Target slot {}: none\n", slot).as_bytes());
+                }
+            }
+        } else {
+            let lock = ctx.active_target.lock().unwrap();
+            match lock.as_deref() {
+                Some(t) => {
+                    let _ = stream.write_all(format!("Target: {}\n", t).as_bytes());
+                }
+                None => {
+                    let _ = stream.write_all(b"Target: null (dictation fallback)\n");
+                }
+            }
+        }
+    }
+    let _ = stream.flush();
+}
+
+pub(super) fn handle_recording_command(
+    parsed: &ParsedCommand,
+    recorder: &mut audio::AudioRecorder,
+    recording_state: &mut RecordingState,
+    worker: &WorkerState,
+    ctx: &DaemonContext,
+    stream: &mut std::os::unix::net::UnixStream,
+) {
+    match parsed.base_cmd.as_str() {
+        "START" => {
+            if let Some(target) = resolve_recording_slot(parsed.slot_opt, stream) {
+                recording_state.target_override = target;
+            } else {
+                return;
+            }
+
+            recording_state.is_dictate = parsed.is_dictate;
+            recording_state.is_btw = parsed.is_btw;
+            start_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+            let _ = stream.flush();
+        }
+
+        "STOP" => {
+            stop_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+            let _ = stream.flush();
+        }
+
+        "TOGGLE" => {
+            if recorder.is_recording() {
+                stop_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+            } else {
+                if let Some(target) = resolve_recording_slot(parsed.slot_opt, stream) {
+                    recording_state.target_override = target;
+                } else {
+                    return;
+                }
+
+                recording_state.is_dictate = parsed.is_dictate;
+                recording_state.is_btw = parsed.is_btw;
+                start_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+            }
+            let _ = stream.flush();
+        }
+
+        "CANCEL" => {
+            cancel_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+            let _ = stream.flush();
+        }
+
+        _ => {}
+    }
+}
+
+pub(super) fn get_daemon_status(
+    recorder: &audio::AudioRecorder,
+    worker: &WorkerState,
+    ctx: &DaemonContext,
+) -> &'static str {
+    let client_state = if ctx.shared_state.client_mode_enabled.load(Ordering::SeqCst)
+        && ctx.shared_state.client_connected.load(Ordering::SeqCst)
+    {
+        ctx.shared_state
+            .client_active_state
+            .lock()
+            .ok()
+            .map(|s| s.clone())
+            .unwrap_or_else(|| "idle".to_string())
+    } else {
+        "idle".to_string()
+    };
+
+    if recorder.is_recording() {
+        "recording"
+    } else if client_state == "listening" {
+        "client_listening"
+    } else if worker.is_transcribing.load(Ordering::SeqCst) {
+        "transcribing"
+    } else if client_state == "transmitting" {
+        "client_transmitting"
+    } else if worker.is_typing.load(Ordering::SeqCst) {
+        "typing"
+    } else if ctx
+        .tts_manager
+        .as_ref()
+        .map(|t| t.is_speaking())
+        .unwrap_or(false)
+    {
+        "speaking"
+    } else {
+        "idle"
+    }
+}
+
+pub(super) fn handle_status_command(
+    parsed: &ParsedCommand,
+    recorder: &audio::AudioRecorder,
+    recording_state: &RecordingState,
+    worker: &WorkerState,
+    ctx: &DaemonContext,
+    stream: &mut std::os::unix::net::UnixStream,
+) {
+    if parsed.base_cmd == "STATUS" {
+        let state = get_daemon_status(recorder, worker, ctx);
+        let _ = stream.write_all(format!("{}\n", state).as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    if parsed.base_cmd == "STATUS_FULL" {
+        let state = if recorder.is_recording() {
+            "recording"
+        } else if worker.is_transcribing.load(Ordering::SeqCst) {
+            "transcribing"
+        } else if worker.is_typing.load(Ordering::SeqCst) {
+            "typing"
+        } else if ctx
+            .tts_manager
+            .as_ref()
+            .map(|t| t.is_speaking())
+            .unwrap_or(false)
+        {
+            "speaking"
+        } else {
+            "idle"
+        };
+
+        let target_lock = ctx.active_target.lock().ok();
+        let target_val = target_lock.as_deref().and_then(|t| t.clone());
+        let is_speaking = ctx
+            .tts_manager
+            .as_ref()
+            .map(|t| t.is_speaking())
+            .unwrap_or(false);
+        let current_voice = ctx
+            .tts_manager
+            .as_ref()
+            .map(|t| t.get_current_voice())
+            .unwrap_or_else(|| ctx.voicy_cfg.tts.default_voice.clone());
+
+        let target_state = TargetState::load();
+
+        let d = ctx.dataset_settings.lock().unwrap();
+        let status_obj = serde_json::json!({
+            "state": state,
+            "target": target_val,
+            "slots": target_state.slots,
+            "is_dictate": recording_state.is_dictate,
+            "is_btw": recording_state.is_btw,
+            "whisper_model": ctx.active_model_name,
+            "tts_model": ctx.voicy_cfg.tts.engine,
+            "tts_enabled": ctx.tts_manager.is_some(),
+            "tts_speaking": is_speaking,
+            "voice": current_voice,
+            "dataset": {
+                "audio_enabled": d.audio_enabled,
+                "audio_dir": d.audio_dir,
+                "embed_transcript": d.embed_transcript,
+                "text_enabled": d.text_enabled,
+                "log_file": d.log_file,
+            }
+        });
+
+        let _ = stream.write_all(format!("{}\n", status_obj).as_bytes());
+        let _ = stream.flush();
+    }
+}
+
+pub(super) fn handle_calibrate_command(
+    parsed: &ParsedCommand,
+    recorder: &audio::AudioRecorder,
+    ctx: &mut DaemonContext,
+    stream: &mut std::os::unix::net::UnixStream,
+) {
+    if recorder.is_recording() {
+        let _ = stream.write_all(b"error: cannot calibrate while recording\n");
+        let _ = stream.flush();
+        return;
+    }
+
+    let duration_ms = parsed
+        .base_cmd
+        .strip_prefix("CALIBRATE:")
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(500)
+        .clamp(100, 10_000);
+
+    let response = match audio::calibrate_ambient_threshold(duration_ms) {
+        Ok(threshold) => {
+            recorder.set_silence_threshold(threshold);
+            ctx.voicy_cfg.audio.silence_threshold = threshold;
+
+            let mut persisted = config::VoicyConfig::load();
+            persisted.audio.silence_threshold = threshold;
+            if let Err(e) = persisted.save() {
+                crate::log_warn!(
+                    "[voicy] [calibrate] Failed to persist silence threshold: {}",
+                    e
+                );
+            }
+
+            crate::log_info!(
+                "[voicy] [calibrate] Silence threshold set to {}",
+                threshold
+            );
+            format!("calibrated:{}\n", threshold)
+        }
+        Err(e) => {
+            crate::log_error!("[voicy] [calibrate] Calibration failed: {}", e);
+            format!("error: calibration failed: {}\n", e)
+        }
+    };
+
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
