@@ -55,6 +55,8 @@ enum Commands {
         btw: bool, // Prepend /btw and append with agent instruction context
         #[arg(short, long)]
         slot: Option<u8>, // Target slot number (0-9, up to 255)
+        #[arg(long)]
+        rewrite: bool, // Rewrite transcript via LLM before delivery
     },
 
     // Push-to-talk: stop recording, transcribe, and deliver text
@@ -67,6 +69,8 @@ enum Commands {
         btw: bool, // prepend /btw and append instructions
         #[arg(short, long)]
         slot: Option<u8>, // Target slot number (0-9, up to 255)
+        #[arg(long)]
+        rewrite: bool, // Rewrite transcript via LLM before delivery
     },
     Cancel,
     /// Inspect or set tmux target panes ('here', 'clear', 'null', '<target>', 'clra', or 'list'), with optional slot (0-9, up to 255) or special targets
@@ -150,8 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let socket_path = paths::get_socket_path();
             daemon::run_daemon(model_dir, socket_path)?;
         }
-        Commands::Start { dictate, btw, slot } => {
-            let cmd = build_recording_command("START", dictate, btw, slot);
+        Commands::Start { dictate, btw, slot, rewrite } => {
+            let cmd = build_recording_command("START", dictate, btw, rewrite, slot);
             if let Some(resp) = send_daemon_command(&cmd) {
                 let r = resp.trim();
                 if r == "recording" {
@@ -171,8 +175,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Toggle { dictate, btw, slot } => {
-            let cmd = build_recording_command("TOGGLE", dictate, btw, slot);
+        Commands::Toggle { dictate, btw, slot, rewrite } => {
+            let cmd = build_recording_command("TOGGLE", dictate, btw, rewrite, slot);
             if let Some(resp) = send_daemon_command(&cmd) {
                 let r = resp.trim();
                 if r == "recording" {
@@ -400,12 +404,21 @@ fn send_daemon_ok(cmd: &str) {
     }
 }
 
-fn build_recording_command(action: &str, dictate: bool, btw: bool, slot: Option<u8>) -> String {
+fn build_recording_command(
+    action: &str,
+    dictate: bool,
+    btw: bool,
+    rewrite: bool,
+    slot: Option<u8>,
+) -> String {
     let mut parts = vec![action];
     if btw {
         parts.push("BTW");
     } else if dictate {
         parts.push("DICTATE");
+    }
+    if rewrite {
+        parts.push("REWRITE");
     }
     let mut cmd = parts.join(":");
     if let Some(s) = slot {

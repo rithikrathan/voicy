@@ -39,6 +39,7 @@ enum SttWorkerTask {
     CommitSession {
         is_dictate: bool,
         is_btw: bool,
+        is_rewrite: bool,
         target_override: Option<String>,
         task_id: u64,
     },
@@ -55,11 +56,13 @@ struct ParsedCommand {
     slot_opt: Option<u8>,
     is_btw: bool,
     is_dictate: bool,
+    is_rewrite: bool,
 }
 
 struct RecordingState {
     is_dictate: bool,
     is_btw: bool,
+    is_rewrite: bool,
     target_override: Option<String>,
     // <c1:1>
     chunk_forwarder_thread: Option<std::thread::JoinHandle<()>>,
@@ -72,6 +75,7 @@ impl RecordingState {
         Self {
             is_dictate: false,
             is_btw: false,
+            is_rewrite: false,
             target_override: None,
             chunk_forwarder_thread: None,
         }
@@ -114,6 +118,11 @@ fn parse_command(raw_line: &str) -> ParsedCommand {
         clean_cmd.truncate(pos);
     }
 
+    let is_rewrite = clean_cmd.ends_with(":REWRITE");
+    if is_rewrite {
+        clean_cmd.truncate(clean_cmd.len() - 8);
+    }
+
     let is_btw = clean_cmd.ends_with(":BTW");
     if is_btw {
         clean_cmd.truncate(clean_cmd.len() - 4);
@@ -129,6 +138,7 @@ fn parse_command(raw_line: &str) -> ParsedCommand {
         slot_opt,
         is_btw,
         is_dictate,
+        is_rewrite,
     }
 }
 
@@ -294,12 +304,14 @@ fn transcribe_chunk(
 fn commit_session(
     is_dictate: bool,
     is_btw: bool,
+    is_rewrite: bool,
     target_override: Option<String>,
     task_id: u64,
     canceled_task_id: &Arc<AtomicU64>,
     session_transcript: &mut Vec<String>,
     session_audio_samples: &mut Vec<f32>,
     dataset_settings: &Arc<Mutex<config::DatasetSettings>>,
+    rewrite_settings: &config::RewriteSettings,
     log_file: Option<PathBuf>,
     active_target: &Arc<Mutex<Option<String>>>,
     is_typing: &Arc<AtomicBool>,
@@ -318,7 +330,15 @@ fn commit_session(
     let session_samples = std::mem::take(session_audio_samples);
     session_transcript.clear();
 
-    let (audio_enabled, audio_dir, embed_transcript, text_enabled, text_log) = {
+    let (
+        audio_enabled,
+        audio_dir,
+        embed_transcript,
+        text_enabled,
+        text_log,
+        rewrite_dataset_enabled,
+        rewrite_dataset_dir,
+    ) = {
         let d = dataset_settings.lock().unwrap();
         (
             d.audio_enabled,
@@ -326,6 +346,8 @@ fn commit_session(
             d.embed_transcript,
             d.text_enabled,
             d.log_file.clone(),
+            d.rewrite_dataset_enabled,
+            d.rewrite_dataset_dir.clone(),
         )
     };
 
@@ -344,10 +366,44 @@ fn commit_session(
     if !full_session_text.trim().is_empty() {
         let trimmed_session = full_session_text.trim();
         println!(
-            "[voicy] [worker] Session finished. Broadcasting full transcript ({} chars): \"{}\"",
+            "[voicy] [worker] Session finished. Raw transcript ({} chars): \"{}\"",
             trimmed_session.len(),
             trimmed_session
         );
+
+        let rewrite_res = if is_rewrite && !is_dictate {
+            stt::rewrite::rewrite_transcript(trimmed_session, rewrite_settings)
+        } else {
+            stt::rewrite::RewriteResult {
+                text: trimmed_session.to_string(),
+                prompt_sent: String::new(),
+                succeeded: false,
+            }
+        };
+        let final_text = rewrite_res.text.as_str();
+
+        if rewrite_dataset_enabled && !session_samples.is_empty() {
+            let target_dir = if !rewrite_dataset_dir.as_os_str().is_empty() {
+                &rewrite_dataset_dir
+            } else {
+                &audio_dir
+            };
+            if !target_dir.as_os_str().is_empty() {
+                if let Err(e) = output::save_rewrite_dataset_sample(
+                    &session_samples,
+                    16000,
+                    trimmed_session,
+                    &rewrite_res.prompt_sent,
+                    final_text,
+                    target_dir,
+                ) {
+                    eprintln!(
+                        "[voicy] [worker] Failed to save rewrite dataset sample: {}",
+                        e
+                    );
+                }
+            }
+        }
 
         if audio_enabled && !audio_dir.as_os_str().is_empty() && !session_samples.is_empty() {
             match output::save_audio_sample_with_metadata(
@@ -372,11 +428,11 @@ fn commit_session(
             }
         }
 
-        output::copy_to_clipboard(trimmed_session);
+        output::copy_to_clipboard(final_text);
 
         is_typing.store(true, Ordering::SeqCst);
         output::deliver_text_with_mode(
-            trimmed_session,
+            final_text,
             is_dictate,
             is_btw,
             true,
@@ -404,6 +460,7 @@ fn start_stt_worker(
     active_target: Arc<Mutex<Option<String>>>,
     log_file: Option<PathBuf>,
     dataset_settings: Arc<Mutex<config::DatasetSettings>>,
+    rewrite_settings: config::RewriteSettings,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         println!(
@@ -474,18 +531,21 @@ fn start_stt_worker(
                 SttWorkerTask::CommitSession {
                     is_dictate,
                     is_btw,
+                    is_rewrite,
                     target_override,
                     task_id,
                 } => {
                     commit_session(
                         is_dictate,
                         is_btw,
+                        is_rewrite,
                         target_override,
                         task_id,
                         &canceled_task_id,
                         &mut session_transcript,
                         &mut session_audio_samples,
                         &dataset_settings,
+                        &rewrite_settings,
                         log_file.clone(),
                         &active_target,
                         &is_typing,
@@ -580,6 +640,7 @@ fn stop_recording(
         let _ = worker.tx.send(SttWorkerTask::CommitSession {
             is_dictate: recording_state.is_dictate,
             is_btw: recording_state.is_btw,
+            is_rewrite: recording_state.is_rewrite,
             target_override: recording_state.target_override.take(),
             task_id: tid,
         });
@@ -799,6 +860,7 @@ fn handle_recording_command(
 
             recording_state.is_dictate = parsed.is_dictate;
             recording_state.is_btw = parsed.is_btw;
+            recording_state.is_rewrite = parsed.is_rewrite;
             start_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
             let _ = stream.flush();
         }
@@ -820,6 +882,7 @@ fn handle_recording_command(
 
                 recording_state.is_dictate = parsed.is_dictate;
                 recording_state.is_btw = parsed.is_btw;
+                recording_state.is_rewrite = parsed.is_rewrite;
                 start_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
             }
             let _ = stream.flush();
@@ -1363,6 +1426,7 @@ pub fn run_daemon(
         Arc::clone(&active_target),
         log_file,
         Arc::clone(&dataset_settings),
+        voicy_cfg.rewrite.clone(),
     );
 
     println!("[voicy] Initializing audio recorder with arithmetic chunker...");

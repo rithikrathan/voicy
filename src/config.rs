@@ -80,6 +80,8 @@ pub struct DatasetSettings {
     // <instruction:1>  need to rename this to transcription_dataset
     pub log_file: Option<PathBuf>,
     pub embed_transcript: bool,
+    pub rewrite_dataset_enabled: bool,
+    pub rewrite_dataset_dir: PathBuf,
 }
 
 impl Default for DatasetSettings {
@@ -90,6 +92,8 @@ impl Default for DatasetSettings {
             text_enabled: false,
             log_file: None,
             embed_transcript: true,
+            rewrite_dataset_enabled: false,
+            rewrite_dataset_dir: PathBuf::new(),
         }
     }
 }
@@ -132,6 +136,32 @@ impl Default for TtsSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RewriteSettings {
+    pub enabled: bool,
+    pub model: String,
+    pub api_url: String,
+    pub api_key_env: String,
+    pub rewrite_prompt: String,
+    pub vocab_path: PathBuf,
+    pub timeout_ms: u64,
+}
+
+impl Default for RewriteSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: "nvidia/nemotron-3.5-lightning-30b-a3b".to_string(),
+            api_url: "https://integrate.api.nvidia.com/v1/chat/completions".to_string(),
+            api_key_env: "NVIDIA_API_KEY".to_string(),
+            rewrite_prompt: String::new(),
+            vocab_path: PathBuf::new(),
+            timeout_ms: 90_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct VoicyConfig {
@@ -142,6 +172,7 @@ pub struct VoicyConfig {
     pub dataset: DatasetSettings,
     pub sound: SoundSettings,
     pub tts: TtsSettings,
+    pub rewrite: RewriteSettings,
     #[serde(default = "default_ws_port")]
     pub ws_port: u16,
     #[serde(default = "default_share_voices_json_path")]

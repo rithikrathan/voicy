@@ -4,6 +4,7 @@ pub mod audio;
 pub mod engine;
 pub mod postprocess;
 pub mod preprocess;
+pub mod rewrite;
 
 use crate::config::ModelProfile;
 

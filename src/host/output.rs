@@ -180,6 +180,85 @@ pub fn type_text(text: &str, press_enter: bool) {
 }
 
 // =-=-=-=-=-=-=-= [ DATASET COLLECTION ] =-=-=-=-=-=-=-=
+fn build_info_chunk(entries: &[(&[u8; 4], &str)]) -> Vec<u8> {
+    let mut list_body = Vec::new();
+    let mut has_entries = false;
+    for (tag, val) in entries {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !has_entries {
+            list_body.extend_from_slice(b"INFO");
+            has_entries = true;
+        }
+        let text_bytes = trimmed.as_bytes();
+        let len = (text_bytes.len() + 1) as u32;
+        list_body.extend_from_slice(*tag);
+        list_body.extend_from_slice(&len.to_le_bytes());
+        list_body.extend_from_slice(text_bytes);
+        list_body.push(0);
+        if list_body.len() % 2 != 0 {
+            list_body.push(0);
+        }
+    }
+    if !has_entries {
+        return Vec::new();
+    }
+    let mut info_chunk = Vec::with_capacity(8 + list_body.len());
+    info_chunk.extend_from_slice(b"LIST");
+    info_chunk.extend_from_slice(&(list_body.len() as u32).to_le_bytes());
+    info_chunk.extend_from_slice(&list_body);
+    info_chunk
+}
+
+fn write_wav_with_info(
+    filepath: &Path,
+    samples: &[f32],
+    sample_rate: u32,
+    info_entries: &[(&[u8; 4], &str)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut pcm_bytes = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let clamped = s.clamp(-1.0, 1.0);
+        let val = (clamped * 32767.0) as i16;
+        pcm_bytes.extend_from_slice(&val.to_le_bytes());
+    }
+
+    let info_chunk = build_info_chunk(info_entries);
+    let channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
+    let block_align = channels * (bits_per_sample / 8);
+    let data_len = pcm_bytes.len() as u32;
+    let riff_size = 4 + 24 + 8 + data_len + info_chunk.len() as u32;
+
+    let mut wav_file = std::fs::File::create(filepath)?;
+    wav_file.write_all(b"RIFF")?;
+    wav_file.write_all(&riff_size.to_le_bytes())?;
+    wav_file.write_all(b"WAVE")?;
+
+    wav_file.write_all(b"fmt ")?;
+    wav_file.write_all(&16u32.to_le_bytes())?;
+    wav_file.write_all(&1u16.to_le_bytes())?;
+    wav_file.write_all(&channels.to_le_bytes())?;
+    wav_file.write_all(&sample_rate.to_le_bytes())?;
+    wav_file.write_all(&byte_rate.to_le_bytes())?;
+    wav_file.write_all(&block_align.to_le_bytes())?;
+    wav_file.write_all(&bits_per_sample.to_le_bytes())?;
+
+    wav_file.write_all(b"data")?;
+    wav_file.write_all(&data_len.to_le_bytes())?;
+    wav_file.write_all(&pcm_bytes)?;
+
+    if !info_chunk.is_empty() {
+        wav_file.write_all(&info_chunk)?;
+    }
+
+    wav_file.flush()?;
+    Ok(())
+}
+
 pub fn save_audio_sample_with_metadata(
     samples: &[f32],
     sample_rate: u32,
@@ -193,78 +272,55 @@ pub fn save_audio_sample_with_metadata(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let filename = format!("voicy_sample_{}.wav", timestamp);
-    let filepath = audio_dir.join(filename);
+    let filepath = audio_dir.join(format!("voicy_sample_{}.wav", timestamp));
 
-    // Convert f32 samples (-1.0 to 1.0) to 16-bit signed PCM
-    let mut pcm_bytes = Vec::with_capacity(samples.len() * 2);
-    for &s in samples {
-        let clamped = s.clamp(-1.0, 1.0);
-        let val = (clamped * 32767.0) as i16;
-        pcm_bytes.extend_from_slice(&val.to_le_bytes());
+    if embed_metadata {
+        write_wav_with_info(&filepath, samples, sample_rate, &[(b"INAM", transcript)])?;
+    } else {
+        write_wav_with_info(&filepath, samples, sample_rate, &[])?;
     }
 
-    // Prepare RIFF INFO chunk if metadata embedding is enabled
-    let mut info_chunk = Vec::new();
-    if embed_metadata && !transcript.trim().is_empty() {
-        let text_bytes = transcript.trim().as_bytes();
-        let mut inam_sub = Vec::new();
-        inam_sub.extend_from_slice(b"INAM"); // Title / Transcript
-        let len = (text_bytes.len() + 1) as u32; // Include null terminator
-        inam_sub.extend_from_slice(&len.to_le_bytes());
-        inam_sub.extend_from_slice(text_bytes);
-        inam_sub.push(0); // Null byte
-        if inam_sub.len() % 2 != 0 {
-            inam_sub.push(0); // Word padding
-        }
-
-        let mut list_body = Vec::new();
-        list_body.extend_from_slice(b"INFO");
-        list_body.extend_from_slice(&inam_sub);
-
-        info_chunk.extend_from_slice(b"LIST");
-        info_chunk.extend_from_slice(&(list_body.len() as u32).to_le_bytes());
-        info_chunk.extend_from_slice(&list_body);
-    }
-
-    let channels: u16 = 1;
-    let bits_per_sample: u16 = 16;
-    let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
-    let block_align = channels * (bits_per_sample / 8);
-    let data_len = pcm_bytes.len() as u32;
-
-    // RIFF header
-    // 4 (WAVE) + 24 (fmt chunk) + 8 + data_len + info_chunk.len()
-    let riff_size = 4 + 24 + 8 + data_len + info_chunk.len() as u32;
-
-    let mut wav_file = std::fs::File::create(&filepath)?;
-    wav_file.write_all(b"RIFF")?;
-    wav_file.write_all(&riff_size.to_le_bytes())?;
-    wav_file.write_all(b"WAVE")?;
-
-    // 'fmt ' subchunk
-    wav_file.write_all(b"fmt ")?;
-    wav_file.write_all(&16u32.to_le_bytes())?; // Subchunk1Size for PCM
-    wav_file.write_all(&1u16.to_le_bytes())?; // AudioFormat 1 = PCM
-    wav_file.write_all(&channels.to_le_bytes())?;
-    wav_file.write_all(&sample_rate.to_le_bytes())?;
-    wav_file.write_all(&byte_rate.to_le_bytes())?;
-    wav_file.write_all(&block_align.to_le_bytes())?;
-    wav_file.write_all(&bits_per_sample.to_le_bytes())?;
-
-    // 'data' subchunk
-    wav_file.write_all(b"data")?;
-    wav_file.write_all(&data_len.to_le_bytes())?;
-    wav_file.write_all(&pcm_bytes)?;
-
-    // Embedded RIFF INFO metadata subchunk
-    if !info_chunk.is_empty() {
-        wav_file.write_all(&info_chunk)?;
-    }
-
-    wav_file.flush()?;
     println!(
         "[voicy] [dataset] Saved audio sample ({}s) with embedded transcript to {}",
+        samples.len() as f32 / sample_rate as f32,
+        filepath.display()
+    );
+
+    Ok(filepath)
+}
+
+pub fn save_rewrite_dataset_sample(
+    samples: &[f32],
+    sample_rate: u32,
+    input_transcription: &str,
+    prompt_sent: &str,
+    response: &str,
+    dataset_dir: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(dataset_dir)?;
+
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let filepath = dataset_dir.join(format!("voicy_rewrite_{}.wav", timestamp));
+
+    let metadata_json = serde_json::json!({
+        "input_transcription": input_transcription.trim(),
+        "prompt_sent": prompt_sent,
+        "response": response.trim(),
+    })
+    .to_string();
+
+    write_wav_with_info(
+        &filepath,
+        samples,
+        sample_rate,
+        &[(b"INAM", response), (b"ICMT", &metadata_json)],
+    )?;
+
+    println!(
+        "[voicy] [dataset] Saved rewrite dataset sample ({}s) to {}",
         samples.len() as f32 / sample_rate as f32,
         filepath.display()
     );
@@ -288,6 +344,42 @@ pub fn append_to_dataset_log(text: &str, log_file: Option<&Path>) {
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{}", single_line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_dataset_embeds_input_prompt_and_response() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "voicy_rewrite_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let samples = vec![0.1f32, -0.1f32, 0.2f32, -0.2f32];
+        let path = save_rewrite_dataset_sample(
+            &samples,
+            16000,
+            "raw input",
+            "system prompt + vocab",
+            "rewritten output",
+            &tmp_dir,
+        )
+        .unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let lossy = String::from_utf8_lossy(&bytes);
+        assert!(lossy.contains("INAM"));
+        assert!(lossy.contains("ICMT"));
+        assert!(lossy.contains("rewritten output"));
+        assert!(lossy.contains("raw input"));
+        assert!(lossy.contains("system prompt + vocab"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 
