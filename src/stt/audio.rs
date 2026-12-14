@@ -25,16 +25,17 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Stream;
 use rubato::{FastFixedIn, PolynomialDegree, Resampler};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub struct AudioRecorder {
     is_recording: Arc<AtomicBool>,
     is_canceled: Arc<AtomicBool>,
     stream: Option<Stream>,
     sample_rate: u32,
-    silence_threshold: f32,
+    silence_threshold: Arc<AtomicU32>,
     pcm_sender: Option<Sender<Vec<f32>>>,
     chunker_handle: Option<std::thread::JoinHandle<()>>,
     raw_session_buffer: Arc<Mutex<Vec<f32>>>,
@@ -55,7 +56,7 @@ impl AudioRecorder {
             is_canceled: Arc::new(AtomicBool::new(false)),
             stream: None,
             sample_rate,
-            silence_threshold,
+            silence_threshold: Arc::new(AtomicU32::new(silence_threshold.to_bits())),
             pcm_sender: None,
             chunker_handle: None,
             raw_session_buffer: Arc::new(Mutex::new(Vec::new())),
@@ -81,7 +82,7 @@ impl AudioRecorder {
         let config = device.default_input_config()?;
         let channels = config.channels() as usize;
         let source_rate = self.sample_rate;
-        let silence_thresh = self.silence_threshold;
+        let silence_threshold = Arc::clone(&self.silence_threshold);
 
         let (pcm_tx, pcm_rx) = std::sync::mpsc::channel::<Vec<f32>>();
         self.pcm_sender = Some(pcm_tx.clone());
@@ -121,6 +122,19 @@ impl AudioRecorder {
 
             let mut frame_acc: Vec<f32> = Vec::with_capacity(FRAME_SIZE);
 
+            // Filtered copy of the current frame used only for RMS detection.
+            // Raw audio still flows into `frame_acc` / `active_chunk` unchanged.
+            let mut filtered_frame: Vec<f32> = Vec::with_capacity(FRAME_SIZE);
+            // 80 Hz single-pole high-pass state, carried across frames and blocks.
+            let dt = 1.0f32 / 16000.0;
+            let rc = 1.0f32 / (2.0 * std::f32::consts::PI * 80.0);
+            let high_pass_alpha = rc / (rc + dt);
+            let mut hp_prev_x = 0.0f32;
+            let mut hp_prev_y = 0.0f32;
+            // Pre-emphasis state, carried across frames and blocks.
+            const PRE_EMPHASIS_ALPHA: f32 = 0.97;
+            let mut pre_prev_x = 0.0f32;
+
             while let Ok(raw_block) = pcm_rx.recv() {
                 // Resample block to 16kHz
                 let samples_16k = if let Some(ref mut r) = resampler {
@@ -151,12 +165,24 @@ impl AudioRecorder {
                 // Process in 30ms frames for silence detection
                 for &s in &samples_16k {
                     frame_acc.push(s);
+
+                    // High-pass + pre-emphasis a copy so DC offset and low-frequency
+                    // room hum do not count as speech energy. Filter state carries
+                    // across frames so there are no per-frame edge transients.
+                    let hp = high_pass_alpha * (hp_prev_y + s - hp_prev_x);
+                    hp_prev_x = s;
+                    hp_prev_y = hp;
+                    let emphasized = hp - PRE_EMPHASIS_ALPHA * pre_prev_x;
+                    pre_prev_x = hp;
+                    filtered_frame.push(emphasized);
+
                     if frame_acc.len() == FRAME_SIZE {
-                        // Calculate RMS energy of this 30ms frame
-                        let sum_sq: f32 = frame_acc.iter().map(|&x| x * x).sum();
+                        // Calculate RMS energy of this 30ms frame on the filtered copy
+                        let sum_sq: f32 = filtered_frame.iter().map(|&x| x * x).sum();
                         let rms = (sum_sq / FRAME_SIZE as f32).sqrt();
 
-                        let is_speech = rms >= silence_thresh;
+                        let threshold = f32::from_bits(silence_threshold.load(Ordering::SeqCst));
+                        let is_speech = rms >= threshold;
 
                         if is_speech {
                             trailing_silence_count = 0;
@@ -193,6 +219,7 @@ impl AudioRecorder {
                         }
 
                         frame_acc.clear();
+                        filtered_frame.clear();
                     }
                 }
             }
@@ -211,7 +238,7 @@ impl AudioRecorder {
         self.chunker_handle = Some(handle);
 
         let is_recording_capture = Arc::clone(&self.is_recording);
-        let err_fn = |err| eprintln!("Audio stream error: {}", err);
+        let err_fn = |err| crate::log_error!("Audio stream error: {}", err);
 
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(
@@ -300,4 +327,174 @@ impl AudioRecorder {
     pub fn is_recording(&self) -> bool {
         self.is_recording.load(Ordering::SeqCst)
     }
+
+    /// Updates the speech threshold; the running capture loop picks it up immediately.
+    pub fn set_silence_threshold(&self, val: f32) {
+        self.silence_threshold.store(val.to_bits(), Ordering::SeqCst);
+    }
+
+    /// Returns the current speech threshold.
+    pub fn get_silence_threshold(&self) -> f32 {
+        f32::from_bits(self.silence_threshold.load(Ordering::SeqCst))
+    }
 }
+
+/// Captures the ambient noise floor and derives a speech threshold from it.
+///
+/// Records `duration_ms` from the default input, resamples to 16 kHz, applies
+/// the same 80 Hz high-pass + 0.97 pre-emphasis used for speech detection,
+/// takes the P90 of 30 ms frame RMS values, and returns `(p90 * 2.2)` clamped
+/// to a sane 0.008..=0.08 range.
+pub fn calibrate_ambient_threshold(
+    duration_ms: u64,
+) -> Result<f32, Box<dyn std::error::Error>> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or("No audio input device found")?;
+    let config = device.default_input_config()?;
+    let channels = config.channels() as usize;
+    let source_rate = config.sample_rate().0;
+    let stream_config: cpal::StreamConfig = config.clone().into();
+
+    let collected: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let err_fn = |err| crate::log_error!("[voicy] [calibrate] Audio stream error: {}", err);
+
+    let samples_f32 = Arc::clone(&collected);
+    let samples_i16 = Arc::clone(&collected);
+    let samples_u16 = Arc::clone(&collected);
+
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &stream_config,
+            move |data: &[f32], _| {
+                if let Ok(mut buf) = samples_f32.lock() {
+                    for chunk in data.chunks(channels) {
+                        buf.push(chunk.iter().sum::<f32>() / channels as f32);
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &stream_config,
+            move |data: &[i16], _| {
+                if let Ok(mut buf) = samples_i16.lock() {
+                    for chunk in data.chunks(channels) {
+                        let mono = chunk.iter().map(|&x| x as f32).sum::<f32>() / channels as f32;
+                        buf.push(mono / 32768.0);
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &stream_config,
+            move |data: &[u16], _| {
+                if let Ok(mut buf) = samples_u16.lock() {
+                    for chunk in data.chunks(channels) {
+                        let mono = chunk
+                            .iter()
+                            .map(|&x| x as f32 - 32768.0)
+                            .sum::<f32>()
+                            / channels as f32;
+                        buf.push(mono / 32768.0);
+                    }
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        _ => return Err("Unsupported sample format".into()),
+    };
+
+    stream.play()?;
+    std::thread::sleep(Duration::from_millis(duration_ms.max(100)));
+    let _ = stream.pause();
+    drop(stream);
+
+    let raw = collected
+        .lock()
+        .map(|mut buf| std::mem::take(&mut *buf))
+        .unwrap_or_default();
+
+    if raw.is_empty() {
+        return Err("Calibration captured no audio".into());
+    }
+
+    let resampled = resample_to_16k(raw, source_rate);
+
+    // High-pass (80 Hz) followed by pre-emphasis (0.97), matching detection.
+    let dt = 1.0f32 / 16000.0;
+    let rc = 1.0f32 / (2.0 * std::f32::consts::PI * 80.0);
+    let high_pass_alpha = rc / (rc + dt);
+    let mut hp_prev_x = resampled.first().copied().unwrap_or(0.0);
+    let mut hp_prev_y = hp_prev_x;
+    let mut pre_prev_x = 0.0f32;
+
+    let mut filtered = Vec::with_capacity(resampled.len());
+    for (index, &sample) in resampled.iter().enumerate() {
+        let hp = high_pass_alpha * (hp_prev_y + sample - hp_prev_x);
+        hp_prev_x = sample;
+        hp_prev_y = hp;
+
+        let emphasized = if index == 0 {
+            hp
+        } else {
+            hp - 0.97 * pre_prev_x
+        };
+        pre_prev_x = hp;
+        filtered.push(emphasized);
+    }
+
+    const FRAME_SIZE: usize = 480; // 30 ms at 16 kHz
+    let mut rms_values: Vec<f32> = filtered
+        .chunks_exact(FRAME_SIZE)
+        .map(|frame| {
+            let sum_sq: f32 = frame.iter().map(|&x| x * x).sum();
+            (sum_sq / FRAME_SIZE as f32).sqrt()
+        })
+        .collect();
+
+    if rms_values.is_empty() {
+        return Err("Calibration captured too little audio".into());
+    }
+
+    rms_values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p90_index = (((rms_values.len() - 1) as f32) * 0.9).round() as usize;
+    let p90 = rms_values[p90_index];
+
+    Ok((p90 * 2.2f32).clamp(0.008, 0.08))
+}
+
+fn resample_to_16k(input: Vec<f32>, source_rate: u32) -> Vec<f32> {
+    if source_rate == 16000 {
+        return input;
+    }
+
+    let mut resampler = match FastFixedIn::<f32>::new(
+        16000_f64 / source_rate as f64,
+        2.0,
+        PolynomialDegree::Linear,
+        1024,
+        1,
+    ) {
+        Ok(resampler) => resampler,
+        Err(_) => return input,
+    };
+
+    let mut pending = input;
+    let mut out = Vec::new();
+    while pending.len() >= 1024 {
+        let block = pending.drain(..1024).collect::<Vec<f32>>();
+        if let Ok(res) = resampler.process(&[block], None) {
+            if let Some(ch0) = res.first() {
+                out.extend_from_slice(ch0);
+            }
+        }
+    }
+    out
+}
+

@@ -46,3 +46,4 @@ Thumbs.db
 # Local environment & secrets
 .env
 *.local
+worktree/

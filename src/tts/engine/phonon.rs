@@ -94,7 +94,7 @@ impl TtsManager {
             while let Ok(job) = synth_rx.recv() {
                 // Check if cancelled before starting synthesis
                 if job.id <= cancel_synth_clone.load(Ordering::SeqCst) {
-                    println!(
+                    crate::log_info!(
                         "[voicy] [tts] Skipping cancelled job #{} before synthesis.",
                         job.id
                     );
@@ -120,7 +120,7 @@ impl TtsManager {
                     post_process: None,
                 };
 
-                println!(
+                crate::log_info!(
                     "[voicy] [tts] [pipeline] Synthesizing speech #{} ahead: \"{}\"...",
                     job.id, job.text
                 );
@@ -140,7 +140,7 @@ impl TtsManager {
 
                 // Check again if cancelled while synthesizing
                 if job.id <= cancel_synth_clone.load(Ordering::SeqCst) {
-                    println!(
+                    crate::log_info!(
                         "[voicy] [tts] Discarding synthesized job #{} due to cancellation.",
                         job.id
                     );
@@ -150,7 +150,7 @@ impl TtsManager {
                 let (mut samples, sample_rate) = match synth_res {
                     Ok((s, sr)) => (s, sr),
                     Err(e) => {
-                        eprintln!("[voicy] [tts] Synthesis failed for #{}: {}", job.id, e);
+                        crate::log_error!("[voicy] [tts] Synthesis failed for #{}: {}", job.id, e);
                         continue;
                     }
                 };
@@ -184,7 +184,7 @@ impl TtsManager {
             let (_stream, stream_handle) = match OutputStream::try_default() {
                 Ok(res) => res,
                 Err(e) => {
-                    eprintln!(
+                    crate::log_error!(
                         "[voicy] [tts] Fatal: Could not open default audio output stream: {}",
                         e
                     );
@@ -215,7 +215,7 @@ impl TtsManager {
                 };
 
                 if job.id <= cancel_play_clone.load(Ordering::SeqCst) {
-                    println!(
+                    crate::log_info!(
                         "[voicy] [tts] Discarding queued playback for job #{}.",
                         job.id
                     );
@@ -234,7 +234,7 @@ impl TtsManager {
                 }
 
                 isp_clone.store(true, Ordering::SeqCst);
-                println!(
+                crate::log_info!(
                     "[voicy] [tts] Playing job #{} ({} samples, {}Hz)...",
                     job.id,
                     job.samples.len(),
@@ -244,7 +244,7 @@ impl TtsManager {
                 let sink = match Sink::try_new(&stream_handle) {
                     Ok(s) => Arc::new(s),
                     Err(e) => {
-                        eprintln!("[voicy] [tts] Could not create rodio Sink: {}", e);
+                        crate::log_error!("[voicy] [tts] Could not create rodio Sink: {}", e);
                         isp_clone.store(false, Ordering::SeqCst);
                         continue;
                     }
@@ -279,7 +279,7 @@ impl TtsManager {
                     *guard = None;
                 }
                 isp_clone.store(false, Ordering::SeqCst);
-                println!("[voicy] [tts] Finished playback for job #{}.", job.id);
+                crate::log_info!("[voicy] [tts] Finished playback for job #{}.", job.id);
             }
 
             if media_is_paused {
@@ -357,7 +357,7 @@ impl TtsManager {
             sink.stop();
         }
         self.is_speaking.store(false, Ordering::SeqCst);
-        println!(
+        crate::log_info!(
             "[voicy] [tts] Cancelled and cleared all TTS jobs up to #{}.",
             latest_id
         );

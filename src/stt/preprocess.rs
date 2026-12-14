@@ -52,23 +52,21 @@ pub fn process_audio(samples: &[f32], trim_cfg: &SilenceTrimConfig) -> Vec<f32> 
         high_pass_80hz(&mut audio, 16000.0);
     }
 
-    // 2. Leading, Trailing & Internal Silence Trimming with Pause Compression
-    if ENABLE_SILENCE_TRIM {
-        audio = trim_silence(&audio, 16000, trim_cfg);
-    }
-
-    if audio.is_empty() {
-        return audio;
-    }
-
-    // 3. Peak Normalization (Gain staging to -1.0 dBFS / 0.90 amplitude)
+    // 2. Peak Normalization (Gain staging to -1.0 dBFS / 0.90 amplitude)
     if ENABLE_PEAK_NORM {
         normalize_peak(&mut audio, 0.90);
     }
 
-    // 4. Pre-Emphasis Filter (optional high-frequency boost for fricatives)
+    // 3. Pre-Emphasis Filter (optional high-frequency boost for fricatives)
     if ENABLE_PRE_EMPHASIS {
         pre_emphasis(&mut audio, 0.97);
+    }
+
+    // 4. Leading, Trailing & Internal Silence Trimming with Pause Compression
+    // Runs last so RMS is measured on the clean, pre-emphasized signal instead
+    // of low-frequency room hum that would otherwise mask real silence.
+    if ENABLE_SILENCE_TRIM {
+        audio = trim_silence(&audio, 16000, trim_cfg);
     }
 
     audio

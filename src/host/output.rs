@@ -263,7 +263,7 @@ pub fn save_audio_sample_with_metadata(
     }
 
     wav_file.flush()?;
-    println!(
+    crate::log_info!(
         "[voicy] [dataset] Saved audio sample ({}s) with embedded transcript to {}",
         samples.len() as f32 / sample_rate as f32,
         filepath.display()
@@ -338,7 +338,7 @@ pub fn deliver_text_with_mode(
 
     // Channel 1: Dictation Mode (Active GUI Window typing)
     if is_dictate {
-        println!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
+        crate::log_info!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
         let delivered_text = format_delivered_text(text, is_btw, is_first);
         type_text(&delivered_text, press_enter);
         return;
@@ -347,16 +347,16 @@ pub fn deliver_text_with_mode(
     // Channel 2: Targeted Mode (Tmux PTY injection with dictation fallback)
     if let Some(t) = target {
         if t != "none" && !t.is_empty() {
-            println!("[voicy] [output] Delivering to tmux target '{}'...", t);
+            crate::log_info!("[voicy] [output] Delivering to tmux target '{}'...", t);
             let processed_text = format_delivered_text(text, is_btw, is_first);
 
             // Check for resend command
             let text_to_send = if processed_text.trim() == "__VOICY_RESEND__" {
                 if let Some(prev) = get_last_delivered() {
-                    println!("[voicy] [output] Resending last delivered message...");
+                    crate::log_info!("[voicy] [output] Resending last delivered message...");
                     prev
                 } else {
-                    println!("[voicy] [output] Resend requested but no previous message recorded.");
+                    crate::log_info!("[voicy] [output] Resend requested but no previous message recorded.");
                     return;
                 }
             } else {
@@ -369,7 +369,7 @@ pub fn deliver_text_with_mode(
                     return;
                 }
                 Err(e) => {
-                    eprintln!(
+                    crate::log_warn!(
                         "[voicy] [output] Tmux target '{}' failed ({}), falling back to desktop dictation.",
                         t, e
                     );
@@ -379,7 +379,7 @@ pub fn deliver_text_with_mode(
     }
 
     // Target is None or Tmux failed -> Clean Fallback to Desktop Dictation
-    println!("[voicy] [output] No active target set; falling back to desktop dictation...");
+    crate::log_info!("[voicy] [output] No active target set; falling back to desktop dictation...");
     let delivered_text = if is_btw {
         format_btw_instruction(text)
     } else {

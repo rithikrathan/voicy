@@ -119,7 +119,7 @@ impl WsServer {
     pub fn start(&self, port: u16) -> Result<(), Box<dyn std::error::Error>> {
         let addr = format!("0.0.0.0:{}", port);
         let listener = TcpListener::bind(&addr)?;
-        println!("[voicy] [ws] WebSocket server listening on {}", addr);
+        crate::log_info!("[voicy] [ws] WebSocket server listening on {}", addr);
 
         let clients_map = Arc::clone(&self.clients);
         let state = Arc::clone(&self.state);
@@ -137,7 +137,7 @@ impl WsServer {
                             Ok(mut ws) => {
                                 client_id_seq += 1;
                                 let id = client_id_seq;
-                                println!("[voicy] [ws] New client #{} connected", id);
+                                crate::log_info!("[voicy] [ws] New client #{} connected", id);
                                 state.client_connected.store(true, Ordering::SeqCst);
 
                                 // Send initial state snapshot to the freshly connected client.
@@ -219,7 +219,7 @@ impl WsServer {
                                             );
                                         }
                                         Some(Ok(Message::Close(_))) | Some(Err(_)) => {
-                                            println!("[voicy] [ws] Client #{} disconnected", id);
+                                            crate::log_info!("[voicy] [ws] Client #{} disconnected", id);
                                             if let Ok(mut map) = clients_for_worker.lock() {
                                                 map.remove(&id);
                                                 if map.is_empty() {
@@ -249,12 +249,12 @@ impl WsServer {
                                 });
                             }
                             Err(e) => {
-                                eprintln!("[voicy] [ws] Handshake error: {}", e);
+                                crate::log_warn!("[voicy] [ws] Handshake error: {}", e);
                             }
                         }
                     }
                     Err(e) => {
-                        eprintln!("[voicy] [ws] Incoming TCP connection error: {}", e);
+                        crate::log_warn!("[voicy] [ws] Incoming TCP connection error: {}", e);
                     }
                 }
             }
@@ -481,7 +481,7 @@ fn handle_client_message(
                 target,
                 press_enter,
             } => {
-                println!(
+                crate::log_info!(
                     "[voicy] [ws] Received text delivery from client (len: {}, btw: {}, dictate: {}, slot: {:?})",
                     text.len(),
                     is_btw,
@@ -588,7 +588,7 @@ fn handle_client_message(
                 slot,
                 target,
             } => {
-                println!("[voicy] [ws] Received key press: {}", key);
+                crate::log_info!("[voicy] [ws] Received key press: {}", key);
                 let _lock = state.input_lock.lock();
 
                 let target_owned =
@@ -637,7 +637,7 @@ fn handle_client_message(
                 }
             }
             ClientInMessage::ClientState { state: client_st } => {
-                println!("[voicy] [ws] Client state update: {}", client_st);
+                crate::log_info!("[voicy] [ws] Client state update: {}", client_st);
                 let lower = client_st.trim().to_lowercase();
                 if let Ok(mut st) = state.client_active_state.lock() {
                     *st = lower.clone();
@@ -656,7 +656,7 @@ fn handle_client_message(
                 );
             }
             ClientInMessage::SetTtsRouting { route_to_phone } => {
-                println!(
+                crate::log_info!(
                     "[voicy] [ws] Setting route_tts_to_phone: {}",
                     route_to_phone
                 );
@@ -669,10 +669,10 @@ fn handle_client_message(
                 payload,
                 request_id,
             } => {
-                println!("[voicy] [ws] Executing action: {}", action);
+                crate::log_info!("[voicy] [ws] Executing action: {}", action);
                 let (success, message) =
                     dispatch_action(&action, payload.as_ref(), state, clients);
-                println!(
+                crate::log_info!(
                     "[voicy] [ws] Action '{}' result: {} ({})",
                     action,
                     if success { "success" } else { "failed" },
@@ -929,7 +929,7 @@ fn dispatch_action(
                 Ok(resp) => {
                     let (primary, slots) = current_snapshot(state);
                     broadcast_targets(clients, &primary, &slots);
-                    println!("[voicy] [ws] target_set -> {}", resp.trim());
+                    crate::log_info!("[voicy] [ws] target_set -> {}", resp.trim());
                     (true, snapshot_json(&primary, &slots))
                 }
                 Err(e) => (false, e),
@@ -945,7 +945,7 @@ fn dispatch_action(
                         Ok(resp) => {
                             let (primary, slots) = current_snapshot(state);
                             broadcast_targets(clients, &primary, &slots);
-                            println!("[voicy] [ws] target_slot_set -> {}", resp.trim());
+                            crate::log_info!("[voicy] [ws] target_slot_set -> {}", resp.trim());
                             (true, snapshot_json(&primary, &slots))
                         }
                         Err(e) => (false, e),
@@ -962,7 +962,7 @@ fn dispatch_action(
                 Ok(resp) => {
                     let (primary, slots) = current_snapshot(state);
                     broadcast_targets(clients, &primary, &slots);
-                    println!("[voicy] [ws] target_slot_clear -> {}", resp.trim());
+                    crate::log_info!("[voicy] [ws] target_slot_clear -> {}", resp.trim());
                     (true, snapshot_json(&primary, &slots))
                 }
                 Err(e) => (false, e),
@@ -972,7 +972,7 @@ fn dispatch_action(
             Ok(resp) => {
                 let empty_slots: HashMap<u8, String> = HashMap::new();
                 broadcast_targets(clients, &None, &empty_slots);
-                println!("[voicy] [ws] target_clear_all -> {}", resp.trim());
+                crate::log_info!("[voicy] [ws] target_clear_all -> {}", resp.trim());
                 (
                     true,
                     serde_json::json!({ "primary": null, "slots": {} }).to_string(),

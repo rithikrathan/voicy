@@ -141,7 +141,7 @@ fn load_daemon_config(
 ) -> (config::VoicyConfig, String, config::ModelProfile) {
     let voicy_cfg = config::VoicyConfig::load();
     if voicy_cfg.active_model.is_empty() || voicy_cfg.models.is_empty() {
-        eprintln!(
+        crate::log_error!(
             "[voicy] Fatal: No STT model configured. Please configure an active model and model profiles in config.toml"
         );
         std::process::exit(1);
@@ -150,7 +150,7 @@ fn load_daemon_config(
     let (model_name, mut model_profile) = match voicy_cfg.get_active_model_profile() {
         Some((name, prof)) => (name, prof),
         None => {
-            eprintln!(
+            crate::log_error!(
                 "[voicy] Fatal: Active model '{}' is not defined in config.toml.",
                 voicy_cfg.active_model
             );
@@ -159,7 +159,7 @@ fn load_daemon_config(
     };
 
     if let Some(dir) = custom_model_dir {
-        println!(
+        crate::log_info!(
             "[voicy] Overriding model directory with CLI flag: {}",
             dir.display()
         );
@@ -167,23 +167,23 @@ fn load_daemon_config(
     }
 
     if let Err(missing) = stt::validate_model_files(&model_profile) {
-        eprintln!(
+        crate::log_error!(
             "[voicy] Fatal: Active model '{}' validation failed. Missing files:",
             model_name
         );
         for item in &missing {
-            eprintln!("  - {}", item);
+            crate::log_error!("  - {}", item);
         }
         std::process::exit(1);
     }
 
-    println!("[voicy] Active model selected: '{}'", model_name);
+    crate::log_info!("[voicy] Active model selected: '{}'", model_name);
     (voicy_cfg, model_name, model_profile)
 }
 
 fn initialize_tts(voicy_cfg: &config::VoicyConfig) -> Option<Arc<dyn tts::TtsEngine>> {
     if voicy_cfg.tts.enabled && voicy_cfg.tts.model_dir.exists() {
-        println!(
+        crate::log_info!(
             "[voicy] Initializing local {} TTS engine from {}...",
             voicy_cfg.tts.engine,
             voicy_cfg.tts.model_dir.display()
@@ -191,20 +191,20 @@ fn initialize_tts(voicy_cfg: &config::VoicyConfig) -> Option<Arc<dyn tts::TtsEng
         match tts::create_engine(&voicy_cfg.tts.engine, &voicy_cfg.tts.model_dir) {
             Ok(mgr) => {
                 mgr.set_default_voice(&voicy_cfg.tts.default_voice);
-                println!(
+                crate::log_info!(
                     "[voicy] TTS initialized successfully with default voice '{}'!",
                     voicy_cfg.tts.default_voice
                 );
                 Some(mgr)
             }
             Err(e) => {
-                eprintln!("[voicy] Warning: Failed to initialize Phonon TTS: {}", e);
+                crate::log_warn!("[voicy] Warning: Failed to initialize Phonon TTS: {}", e);
                 None
             }
         }
     } else {
         if !voicy_cfg.tts.model_dir.exists() {
-            println!(
+            crate::log_info!(
                 "[voicy] Phonon TTS model not found at {}. TTS disabled.",
                 voicy_cfg.tts.model_dir.display()
             );
@@ -228,7 +228,7 @@ fn transcribe_chunk(
     session_transcript: &mut Vec<String>,
 ) {
     if task_id <= canceled_task_id.load(Ordering::SeqCst) {
-        println!(
+        crate::log_info!(
             "[voicy] [worker] Chunk #{} canceled prior to transcription, skipping.",
             task_id
         );
@@ -252,7 +252,7 @@ fn transcribe_chunk(
     session_audio_samples.extend_from_slice(&samples);
 
     is_transcribing.store(true, Ordering::SeqCst);
-    println!(
+    crate::log_info!(
         "[voicy] [worker] Transcribing chunk #{} ({} samples, {:.2}s)...",
         task_id,
         samples.len(),
@@ -263,7 +263,7 @@ fn transcribe_chunk(
     is_transcribing.store(false, Ordering::SeqCst);
 
     if task_id <= canceled_task_id.load(Ordering::SeqCst) {
-        println!(
+        crate::log_info!(
             "[voicy] [worker] Chunk #{} canceled during transcription, output discarded.",
             task_id
         );
@@ -276,17 +276,17 @@ fn transcribe_chunk(
         Ok(text) => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
-                println!(
+                crate::log_info!(
                     "[voicy] [worker] Discarded hallucination token: \"{}\"",
                     trimmed
                 );
             } else {
                 session_transcript.push(trimmed.to_string());
-                println!("[voicy] [worker] Chunk Result: \"{}\"", trimmed);
+                crate::log_info!("[voicy] [worker] Chunk Result: \"{}\"", trimmed);
             }
         }
         Err(e) => {
-            eprintln!("[voicy] [worker] Transcription error: {}", e);
+            crate::log_error!("[voicy] [worker] Transcription error: {}", e);
         }
     }
 }
@@ -305,7 +305,7 @@ fn commit_session(
     is_typing: &Arc<AtomicBool>,
 ) {
     if task_id <= canceled_task_id.load(Ordering::SeqCst) {
-        println!(
+        crate::log_info!(
             "[voicy] [worker] Commit task #{} canceled, skipping Enter submission.",
             task_id
         );
@@ -343,7 +343,7 @@ fn commit_session(
 
     if !full_session_text.trim().is_empty() {
         let trimmed_session = full_session_text.trim();
-        println!(
+        crate::log_info!(
             "[voicy] [worker] Session finished. Broadcasting full transcript ({} chars): \"{}\"",
             trimmed_session.len(),
             trimmed_session
@@ -358,13 +358,13 @@ fn commit_session(
                 embed_transcript,
             ) {
                 Ok(saved_path) => {
-                    println!(
+                    crate::log_info!(
                         "[voicy] [worker] Saved audio dataset sample to: {}",
                         saved_path.display()
                     );
                 }
                 Err(e) => {
-                    eprintln!(
+                    crate::log_error!(
                         "[voicy] [worker] Failed to save dataset audio sample: {}",
                         e
                     );
@@ -406,17 +406,17 @@ fn start_stt_worker(
     dataset_settings: Arc<Mutex<config::DatasetSettings>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        println!(
+        crate::log_info!(
             "[voicy] [worker] Loading Whisper model from {}...",
             model_profile.path.display()
         );
         let mut stt_engine = match stt::create_engine(&model_profile) {
             Ok(engine) => {
-                println!("[voicy] [worker] STT model loaded successfully!");
+                crate::log_info!("[voicy] [worker] STT model loaded successfully!");
                 engine
             }
             Err(e) => {
-                eprintln!("[voicy] [worker] Failed to initialize STT model: {}", e);
+                crate::log_error!("[voicy] [worker] Failed to initialize STT model: {}", e);
                 return;
             }
         };
@@ -431,7 +431,7 @@ fn start_stt_worker(
                     model_profile,
                     resp_tx,
                 } => {
-                    println!(
+                    crate::log_info!(
                         "[voicy] [worker] Reloading Whisper model to '{}' from {}...",
                         model_name,
                         model_profile.path.display()
@@ -439,14 +439,14 @@ fn start_stt_worker(
                     match stt::create_engine(&model_profile) {
                         Ok(engine) => {
                             stt_engine = engine;
-                            println!(
+                            crate::log_info!(
                                 "[voicy] [worker] Whisper model '{}' reloaded successfully!",
                                 model_name
                             );
                             let _ = resp_tx.send(Ok(model_name));
                         }
                         Err(e) => {
-                            eprintln!(
+                            crate::log_error!(
                                 "[voicy] [worker] Failed to reload Whisper model '{}': {}",
                                 model_name, e
                             );
@@ -512,7 +512,7 @@ fn start_recording(
         return;
     }
 
-    println!(
+    crate::log_info!(
         "[voicy] Start live dictation recording (dictate={}, btw={}, target={:?})...",
         recording_state.is_dictate, recording_state.is_btw, recording_state.target_override
     );
@@ -550,7 +550,7 @@ fn start_recording(
             if let Some(ref tts) = tts_manager {
                 tts.resume_playback();
             }
-            eprintln!("[voicy] Failed to start recording: {}", e);
+            crate::log_error!("[voicy] Failed to start recording: {}", e);
             let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
         }
     }
@@ -564,7 +564,7 @@ fn stop_recording(
     stream: &mut std::os::unix::net::UnixStream,
 ) {
     if recorder.is_recording() {
-        println!("[voicy] Stop live dictation. Draining speech pipeline...");
+        crate::log_info!("[voicy] Stop live dictation. Draining speech pipeline...");
         let _samples = recorder.stop();
         sink::resume_media();
         if let Some(ref tts) = tts_manager {
@@ -609,12 +609,12 @@ fn cancel_recording(
         }
         let current_tid = worker.task_counter.load(Ordering::SeqCst);
         worker.canceled_task_id.store(current_tid, Ordering::SeqCst);
-        println!("[voicy] [cancel] Top of stack: Active recording canceled and discarded.");
+        crate::log_info!("[voicy] [cancel] Top of stack: Active recording canceled and discarded.");
         let _ = stream.write_all(b"canceled_recording\n");
     } else if worker.is_transcribing.load(Ordering::SeqCst) {
         let current_tid = worker.task_counter.load(Ordering::SeqCst);
         worker.canceled_task_id.store(current_tid, Ordering::SeqCst);
-        println!(
+        crate::log_info!(
             "[voicy] [cancel] In-flight transcription task #{} marked canceled and output suppressed.",
             current_tid
         );
@@ -633,7 +633,7 @@ fn resolve_recording_slot(
         let state = TargetState::load();
         if state.get_slot(slot).is_none() {
             let msg = format!("There are no targets attached to target {}.", slot);
-            println!("[voicy] {}", msg);
+            crate::log_info!("[voicy] {}", msg);
             sound::play_rejected_sound();
             let _ = stream.write_all(format!("error: {}\n", msg).as_bytes());
             let _ = stream.flush();
@@ -657,12 +657,12 @@ fn handle_target_command(
     let base_cmd = &parsed.base_cmd;
 
     if base_cmd == "TARGET:RAIN" {
-        println!(
+        crate::log_info!(
             "[voicy] [RAIN] Rain target signal received! Sending greeting across RAIN socket."
         );
         let payload = RainMessage::greeting();
         if let Err(e) = ipc::send_command(Sockets::Rain, &payload) {
-            println!(
+            crate::log_info!(
                 "[voicy] [RAIN] Notice: Could not deliver greeting to RAIN socket: {}",
                 e
             );
@@ -684,7 +684,7 @@ fn handle_target_command(
                 target: None,
                 is_btw: false,
             });
-        println!(
+        crate::log_info!(
             "[voicy] All targets cleared (primary and slots). Defaulting to dictation fallback."
         );
         let _ = stream.write_all(
@@ -735,7 +735,7 @@ fn handle_target_command(
             if trimmed == "none" || trimmed.is_empty() {
                 *lock = None;
                 state.set_primary(None);
-                println!("[voicy] Active target cleared (null). Defaulting to dictation fallback.");
+                crate::log_info!("[voicy] Active target cleared (null). Defaulting to dictation fallback.");
                 ctx.ws_server
                     .broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
                         target: None,
@@ -746,7 +746,7 @@ fn handle_target_command(
             } else {
                 *lock = Some(trimmed.to_string());
                 state.set_primary(Some(trimmed));
-                println!("[voicy] Active target set to: '{}'", trimmed);
+                crate::log_info!("[voicy] Active target set to: '{}'", trimmed);
                 ctx.ws_server
                     .broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
                         target: Some(trimmed.to_string()),
@@ -948,6 +948,55 @@ fn handle_status_command(
     }
 }
 
+fn handle_calibrate_command(
+    parsed: &ParsedCommand,
+    recorder: &audio::AudioRecorder,
+    ctx: &mut DaemonContext,
+    stream: &mut std::os::unix::net::UnixStream,
+) {
+    if recorder.is_recording() {
+        let _ = stream.write_all(b"error: cannot calibrate while recording\n");
+        let _ = stream.flush();
+        return;
+    }
+
+    let duration_ms = parsed
+        .base_cmd
+        .strip_prefix("CALIBRATE:")
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(500)
+        .clamp(100, 10_000);
+
+    let response = match audio::calibrate_ambient_threshold(duration_ms) {
+        Ok(threshold) => {
+            recorder.set_silence_threshold(threshold);
+            ctx.voicy_cfg.audio.silence_threshold = threshold;
+
+            let mut persisted = config::VoicyConfig::load();
+            persisted.audio.silence_threshold = threshold;
+            if let Err(e) = persisted.save() {
+                crate::log_warn!(
+                    "[voicy] [calibrate] Failed to persist silence threshold: {}",
+                    e
+                );
+            }
+
+            crate::log_info!(
+                "[voicy] [calibrate] Silence threshold set to {}",
+                threshold
+            );
+            format!("calibrated:{}\n", threshold)
+        }
+        Err(e) => {
+            crate::log_error!("[voicy] [calibrate] Calibration failed: {}", e);
+            format!("error: calibration failed: {}\n", e)
+        }
+    };
+
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
 fn handle_client_command(
     parsed: &ParsedCommand,
     ctx: &DaemonContext,
@@ -1078,7 +1127,7 @@ fn handle_model_command(
         if let Some(profile) = ctx.voicy_cfg.models.get(target_name).cloned() {
             if let Err(missing) = stt::validate_model_files(&profile) {
                 let missing_list = missing.join(", ");
-                eprintln!(
+                crate::log_warn!(
                     "[voicy] Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.",
                     target_name, missing_list, ctx.active_model_name
                 );
@@ -1108,7 +1157,7 @@ fn handle_model_command(
                     ctx.active_model_name = reloaded_name.clone();
                     ctx.voicy_cfg.active_model = reloaded_name.clone();
                     if let Err(e) = ctx.voicy_cfg.save() {
-                        eprintln!("[voicy] Warning: Failed to persist config: {}", e);
+                        crate::log_warn!("[voicy] Warning: Failed to persist config: {}", e);
                     }
                     let msg = format!(
                         "Successfully switched active STT model to '{}'.\n",
@@ -1121,7 +1170,7 @@ fn handle_model_command(
                         "Failed to reload model '{}': {}. Falling back to active model '{}'.\n",
                         target_name, e, ctx.active_model_name
                     );
-                    eprintln!(
+                    crate::log_warn!(
                         "[voicy] Failed to reload model '{}': {}. Falling back to active model '{}'.",
                         target_name, e, ctx.active_model_name
                     );
@@ -1137,7 +1186,7 @@ fn handle_model_command(
                 "Error: Model '{}' not found in config.toml. Falling back to active model '{}'.\n",
                 target_name, ctx.active_model_name
             );
-            eprintln!(
+            crate::log_warn!(
                 "[voicy] Model '{}' not found in config.toml. Falling back to active model '{}'.",
                 target_name, ctx.active_model_name
             );
@@ -1307,7 +1356,7 @@ pub fn run_daemon(
     socket_path: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // <c1:1>
-    println!("[voicy] Starting daemon with chunked STT & live dictation router...");
+    crate::log_info!("[voicy] Starting daemon with chunked STT & live dictation router...");
 
     // 1. Load Configuration, config.toml
     let (voicy_cfg, active_model_name, model_profile) = load_daemon_config(custom_model_dir);
@@ -1346,7 +1395,7 @@ pub fn run_daemon(
     let ws_port = voicy_cfg.ws_port;
     let ws_server_instance = ws_server::WsServer::new(Arc::clone(&shared_state));
     if let Err(e) = ws_server_instance.start(ws_port) {
-        eprintln!(
+        crate::log_warn!(
             "[voicy] Warning: Failed to start WebSocket server on port {}: {}",
             ws_port, e
         );
@@ -1365,14 +1414,14 @@ pub fn run_daemon(
         Arc::clone(&dataset_settings),
     );
 
-    println!("[voicy] Initializing audio recorder with arithmetic chunker...");
+    crate::log_info!("[voicy] Initializing audio recorder with arithmetic chunker...");
     let mut recorder = audio::AudioRecorder::new(voicy_cfg.audio.silence_threshold)?;
 
     // 4. Initialize TTS Engine
     let tts_manager = initialize_tts(&voicy_cfg);
 
     let listener = ipc::connect_or_clean(&socket_path)?;
-    println!(
+    crate::log_info!(
         "[voicy] Control socket listening on: {}",
         socket_path.display()
     );
@@ -1382,7 +1431,7 @@ pub fn run_daemon(
     let r = running.clone();
 
     ctrlc::set_handler(move || {
-        println!("\n[voicy] Received termination signal. Cleaning up...");
+        crate::log_info!("\n[voicy] Received termination signal. Cleaning up...");
         sink::resume_media();
         let _ = std::fs::remove_file(&sock_for_cleanup);
         r.store(false, Ordering::SeqCst);
@@ -1411,7 +1460,7 @@ pub fn run_daemon(
         let mut stream = match stream {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("[voicy] Incoming connection error: {}", e);
+                crate::log_warn!("[voicy] Incoming connection error: {}", e);
                 continue;
             }
         };
@@ -1476,7 +1525,12 @@ pub fn run_daemon(
             continue;
         }
 
-        eprintln!("[voicy] Unknown command received: {}", base_cmd);
+        if base_cmd == "CALIBRATE" || base_cmd.starts_with("CALIBRATE:") {
+            handle_calibrate_command(&parsed, &recorder, &mut ctx, &mut stream);
+            continue;
+        }
+
+        crate::log_warn!("[voicy] Unknown command received: {}", base_cmd);
         let _ = stream.write_all(b"unknown command\n");
         let _ = stream.flush();
     }

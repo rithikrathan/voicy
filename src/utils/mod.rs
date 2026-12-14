@@ -10,5 +10,6 @@
 // Description: Shared utility modules: agent prompts and UI sound effects.
 // -----------------------------------------------------------------------------
 
+pub mod logger;
 pub mod prompts;
 pub mod sound;

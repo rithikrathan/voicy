@@ -33,7 +33,8 @@ use std::time::Duration;
 #[command(version = "1.0.0")]
 #[command(
     about = "i speak, this type, agent type, this speak",
-    long_about = None
+    long_about = "Voicy is a local voice I/O daemon: it records and transcribes your speech and delivers the text to tmux panes or the desktop, and it speaks agent replies through on-device TTS.",
+    after_help = "Examples:\n  voicy daemon\n  voicy start --btw\n  voicy toggle --slot 3\n  voicy tts \"hello there\" --voice Alba\n  voicy target here\n  voicy status --json\n  voicy calibrate --duration-ms 800\n  voicy mcp"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,36 +43,44 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    // Start the background daemon
+    /// Start the background daemon
     Daemon {
+        /// Optional path to a Whisper model directory
         #[arg(short, long)]
-        model_dir: Option<PathBuf>, // Optional path to whisper model directory
+        model_dir: Option<PathBuf>,
     },
 
-    // Run the Model Context Protocol (stdio JSON-RPC) server for agents
+    /// Run the Model Context Protocol (stdio JSON-RPC) server for agents
     Mcp,
 
-    // Push-to-talk: start recording
+    /// Push-to-talk: start recording
     Start {
-        dictate: bool, // dictation mode
-        #[arg(short, long)]
+        /// Dictation mode: transcribe and type text instead of delivering it to an agent
         #[arg(long)]
-        btw: bool, // Prepend /btw and append with agent instruction context
+        dictate: bool,
+        /// Prepend /btw and append agent instruction context
         #[arg(short, long)]
-        slot: Option<u8>, // Target slot number (0-9, up to 255)
+        btw: bool,
+        /// Target slot number (0-9, up to 255)
+        #[arg(short, long)]
+        slot: Option<u8>,
     },
 
-    // Push-to-talk: stop recording, transcribe, and deliver text
+    /// Push-to-talk: stop recording, transcribe, and deliver text
     Stop,
     /// Toggle recording: starts if idle, stops and delivers if recording
     Toggle {
+        /// Dictation mode: transcribe and type text instead of delivering it to an agent
         #[arg(long)]
-        dictate: bool, // dictation mode
+        dictate: bool,
+        /// Prepend /btw and append agent instruction context
         #[arg(short, long)]
-        btw: bool, // prepend /btw and append instructions
+        btw: bool,
+        /// Target slot number (0-9, up to 255)
         #[arg(short, long)]
-        slot: Option<u8>, // Target slot number (0-9, up to 255)
+        slot: Option<u8>,
     },
+    /// Cancel the active recording or in-flight transcription
     Cancel,
     /// Inspect or set tmux target panes ('here', 'clear', 'null', '<target>', 'clra', or 'list'), with optional slot (0-9, up to 255) or special targets
     Target {
@@ -143,6 +152,12 @@ enum Commands {
     Model {
         /// Name of the model to activate (e.g. 'distil-small.en', 'small.en', or omit to query)
         name: Option<String>,
+    },
+    /// Calibrate the ambient noise floor and update the silence threshold
+    Calibrate {
+        /// Capture duration in milliseconds
+        #[arg(long, default_value_t = 500)]
+        duration_ms: u64,
     },
 }
 
@@ -381,6 +396,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             if let Some(resp) = send_daemon_command(&cmd) {
                 print!("{}", resp);
+            }
+        }
+        Commands::Calibrate { duration_ms } => {
+            let cmd = format!("CALIBRATE:{}", duration_ms);
+            if let Some(resp) = send_daemon_command(&cmd) {
+                let r = resp.trim();
+                if let Some(value) = r.strip_prefix("calibrated:") {
+                    println!("Calibrated silence threshold: {}", value);
+                } else {
+                    println!("{}", r);
+                }
             }
         }
     }

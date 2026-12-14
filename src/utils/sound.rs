@@ -63,7 +63,7 @@ fn init_player() -> Option<SoundPlayer> {
             let (_stream, stream_handle) = match OutputStream::try_default() {
                 Ok(res) => res,
                 Err(e) => {
-                    eprintln!(
+                    crate::log_warn!(
                         "[voicy] [sound] Notice: Audio output stream init: {}. Using system fallback.",
                         e
                     );
