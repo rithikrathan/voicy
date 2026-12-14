@@ -1,14 +1,12 @@
-// Thread-safe leveled logging that never touches stdout, so stdio protocols
-// such as the MCP JSON-RPC server stay clean.
+// Thread-safe leveled logging delivered only to live subscribers.
+// Nothing is printed, buffered, or written to disk here; `voicy log` connects
+// to the daemon and streams these lines as they happen.
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::paths::get_runtime_dir;
-
-const LOG_FILENAME: &str = "voicy.log";
+static SUBSCRIBERS: Mutex<Vec<Sender<String>>> = Mutex::new(Vec::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -49,31 +47,33 @@ fn max_level() -> Level {
     })
 }
 
-/// Writes one formatted line to stderr and appends it to the runtime log file.
+/// Registers a live log subscriber and returns the receiving end of its channel.
+pub fn subscribe() -> Receiver<String> {
+    let (tx, rx) = channel();
+    let mut subscribers = SUBSCRIBERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    subscribers.push(tx);
+    rx
+}
+
+/// Formats one line and forwards it to every connected subscriber.
 pub fn log(level: Level, message: &str) {
     if level > max_level() {
         return;
     }
 
     let line = format!(
-        "[{}] [{}] {}\n",
+        "[{}] [{}] {}",
         timestamp(SystemTime::now()),
         level.label(),
         message
     );
 
-    static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    let stderr = std::io::stderr();
-    let mut stderr = stderr.lock();
-    let _ = stderr.write_all(line.as_bytes());
-    let _ = stderr.flush();
-
-    let path = get_runtime_dir().join(LOG_FILENAME);
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(line.as_bytes());
-    }
+    let mut subscribers = SUBSCRIBERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    subscribers.retain(|subscriber| subscriber.send(line.clone()).is_ok());
 }
 
 fn timestamp(now: SystemTime) -> String {

@@ -9,15 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- **Module Banners**: Standardized `// INFO:` header banners across `comms`, `rain`, `stt`, `tts`, `prompts.rs`, `sound.rs`, `config.rs`, and `main.rs`.
+---
 
-### Refactored
-- **RAIN & IPC Socket Communication**: Consolidated socket paths under `ipc::Sockets`, stripped duplicate `RainBroadcaster` thread/socket logic from `rain.rs`, and routed `TARGET:RAIN` payloads cleanly through `ipc::send_command`.
+## [1.0.0] - 2026-12-14
+
+### Added
+- **Model Context Protocol Server (`voicy mcp`)**:
+  - Added stdio JSON-RPC MCP server in `src/mcp/` exposing `speak`, `stop_tts`, `queue_free`, `list_voices`, `get_status`, `list_targets`, `set_target`, and `list_tmux_panes`.
+  - Added case-insensitive voice validation against daemon `LIST_VOICES` with canonical normalization and structured `isError` responses.
+- **Live Daemon Log Streaming (`voicy log`)**:
+  - Replaced file/stderr logging with zero-buffer live subscriber streaming over daemon `LOG_STREAM` IPC (`src/utils/logger.rs`, `src/daemon.rs`).
+  - Added `voicy log [FILE]` with `--head <N>`, `--tail <N>` (rolling terminal redraw), and `-l/--level <error|warn|info|debug>` filtering.
+- **Ambient Noise Floor Auto-Calibration (`voicy calibrate`)**:
+  - Added `calibrate_ambient_threshold()` in `src/stt/audio.rs` (16 kHz resample, 80 Hz high-pass, 0.97 pre-emphasis, P90 30 ms RMS $\times 2.2$ clamped to `0.008..=0.08`) and live `CALIBRATE[:ms]` daemon IPC command persisting `audio.silence_threshold`.
+- **WebSocket Pane Names (`src/comms/remote/ws_server.rs`)**:
+  - Exposed resolved tmux pane names (`target_name` in `STATUS_UPDATE`, `pane_names` map in `TARGETS_UPDATE`, and `title` in `list_tmux_panes`).
 
 ### Changed
-- **`target.rs`**: `set_slot` no longer clears slots; `voicy target clear <primary|slot_number>` now handles clearing targets.
-- **`tts/mod.rs`, `phonon.rs`, `daemon.rs`**: Renamed `TtsEngine::clear_and_stop` to `queue_free`.
+- **CLI Help & Flags (`src/main.rs`)**:
+  - Fixed `voicy start --dictate` / `-b, --btw` flags, added `about`/`long_about`/`after_help` examples 
+  - `set_slot` no longer clears slots; `voicy target clear <primary|slot_number>` handles clearing targets.
+  - Renamed `TtsEngine::clear_and_stop` to `queue_free`.
+- **Module Banners**:
+
+### Fixed
+- **Silence Trimming & Streaming VAD (`src/stt/preprocess.rs`, `src/stt/audio.rs`)**:
+  - Reordered `process_audio()` to run high-pass $\to$ peak normalize $\to$ pre-emphasis $\to$ `trim_silence` so saved dataset audio is properly trimmed.
+  - Updated `start_streaming()` to compute 30 ms RMS on an 80 Hz high-pass + 0.97 pre-emphasis filtered copy with carried filter state while preserving raw audio chunks.
+
+### Refactored
+- **RAIN & IPC Socket Communication**:
+  - Consolidated socket paths under `ipc::Sockets`, stripped duplicate `RainBroadcaster` thread/socket logic from `rain.rs`, and routed `TARGET:RAIN` payloads through `ipc::send_command`.
 
 ---
 

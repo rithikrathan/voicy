@@ -69,6 +69,8 @@ pub enum DaemonOutMessage {
         target: Option<String>,
         #[serde(rename = "is_btw")]
         is_btw: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target_name: Option<String>,
     },
     #[serde(rename = "CLIENT_STATUS")]
     ClientStatus { enabled: bool },
@@ -80,6 +82,7 @@ pub enum DaemonOutMessage {
     TargetsUpdate {
         primary: Option<String>,
         slots: HashMap<u8, String>,
+        pane_names: HashMap<String, String>,
     },
     #[serde(rename = "ACTION_RESULT")]
     ActionResult {
@@ -143,17 +146,27 @@ impl WsServer {
                                 // Send initial state snapshot to the freshly connected client.
                                 let initial_target =
                                     state.active_target.lock().ok().and_then(|t| t.clone());
+                                let resolved_panes = resolve_pane_names();
+                                let initial_target_name = initial_target
+                                    .as_ref()
+                                    .and_then(|id| resolved_panes.get(id).cloned());
                                 let status_msg = DaemonOutMessage::StatusUpdate {
                                     target: initial_target.clone(),
                                     is_btw: false,
+                                    target_name: initial_target_name,
                                 };
                                 let client_status_msg = DaemonOutMessage::ClientStatus {
                                     enabled: state.client_mode_enabled.load(Ordering::SeqCst),
                                 };
                                 let initial_slots = TargetState::load().slots;
                                 let targets_msg = DaemonOutMessage::TargetsUpdate {
-                                    primary: initial_target,
-                                    slots: initial_slots,
+                                    primary: initial_target.clone(),
+                                    slots: initial_slots.clone(),
+                                    pane_names: pane_names_for_targets(
+                                        &resolved_panes,
+                                        &initial_target,
+                                        &initial_slots,
+                                    ),
                                 };
                                 let initial_client_state = state
                                     .client_active_state
@@ -741,16 +754,77 @@ fn snapshot_json(primary: &Option<String>, slots: &HashMap<u8, String>) -> Strin
     .to_string()
 }
 
+pub(crate) fn resolve_pane_names() -> HashMap<String, String> {
+    let output = Command::new("tmux")
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_title}\t#{pane_current_command}",
+        ])
+        .output();
+
+    let output = match output {
+        Ok(o) if o.status.success() => o,
+        _ => return HashMap::new(),
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut names = HashMap::new();
+    for line in stdout.lines() {
+        let mut parts = line.split('\t');
+        let pane_id = match parts.next().map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => id,
+            None => continue,
+        };
+        let label = parts.next().unwrap_or("").trim();
+        let title = parts.next().unwrap_or("").trim();
+        let command = parts.next().unwrap_or("").trim();
+
+        let name = if !title.is_empty() {
+            title.to_string()
+        } else if !command.is_empty() {
+            format!("{} ({})", label, command)
+        } else {
+            label.to_string()
+        };
+        names.insert(pane_id.to_string(), name);
+    }
+    names
+}
+
+fn pane_names_for_targets(
+    resolved: &HashMap<String, String>,
+    primary: &Option<String>,
+    slots: &HashMap<u8, String>,
+) -> HashMap<String, String> {
+    let mut pane_names = HashMap::new();
+    if let Some(id) = primary {
+        if let Some(name) = resolved.get(id) {
+            pane_names.insert(id.clone(), name.clone());
+        }
+    }
+    for id in slots.values() {
+        if let Some(name) = resolved.get(id) {
+            pane_names.insert(id.clone(), name.clone());
+        }
+    }
+    pane_names
+}
+
 fn broadcast_targets(
     clients: &Arc<Mutex<HashMap<usize, WebSocket<TcpStream>>>>,
     primary: &Option<String>,
     slots: &HashMap<u8, String>,
 ) {
+    let resolved = resolve_pane_names();
+    let pane_names = pane_names_for_targets(&resolved, primary, slots);
     broadcast_msg(
         clients,
         &DaemonOutMessage::TargetsUpdate {
             primary: primary.clone(),
             slots: slots.clone(),
+            pane_names,
         },
     );
 }
@@ -820,7 +894,7 @@ fn list_tmux_panes() -> String {
             "list-panes",
             "-a",
             "-F",
-            "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{?pane_active,1,0}",
+            "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_current_command}\t#{?pane_active,1,0}\t#{pane_title}",
         ])
         .output();
 
@@ -838,11 +912,13 @@ fn list_tmux_panes() -> String {
                     let label = parts.next().unwrap_or("").trim();
                     let command = parts.next().unwrap_or("").trim();
                     let active = parts.next().unwrap_or("0").trim() == "1";
+                    let title = parts.next().unwrap_or("").trim();
                     Some(serde_json::json!({
                         "id": id,
                         "label": label,
                         "command": command,
                         "active": active,
+                        "title": title,
                     }))
                 })
                 .collect();

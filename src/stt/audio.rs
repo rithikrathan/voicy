@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: audio.rs
-// Version: 1.0.0
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-12-10
-// Description: Live microphone audio capture via cpal and 16 kHz resampling.
-// -----------------------------------------------------------------------------
-
 // TODO: Ambient Noise Floor Auto-Calibration — on daemon startup, manual "voicy calibrate" command or mic
 // activation, sample 200-500ms of ambient room audio to dynamically calibrate
 // `silence_threshold`.

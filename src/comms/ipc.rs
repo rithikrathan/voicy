@@ -1,16 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: ipc.rs
-// Version: 1.0.0
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-12-10
-// Description: Unix domain socket IPC client and server helpers for voicy and
-//              RAIN sockets.
-// -----------------------------------------------------------------------------
-
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;

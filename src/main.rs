@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: main.rs
-// Version: 1.0.0
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-12-11
-// Description: Voicy CLI entry point, subcommands, and daemon launcher.
-// -----------------------------------------------------------------------------
-
 pub mod comms;
 pub mod config;
 pub mod daemon;
@@ -23,7 +11,10 @@ pub mod utils;
 use clap::{Parser, Subcommand};
 use comms::ipc::{self, Sockets};
 use host::tmux;
-use std::io::Write;
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -34,7 +25,7 @@ use std::time::Duration;
 #[command(
     about = "i speak, this type, agent type, this speak",
     long_about = "Voicy is a local voice I/O daemon: it records and transcribes your speech and delivers the text to tmux panes or the desktop, and it speaks agent replies through on-device TTS.",
-    after_help = "Examples:\n  voicy daemon\n  voicy start --btw\n  voicy toggle --slot 3\n  voicy tts \"hello there\" --voice Alba\n  voicy target here\n  voicy status --json\n  voicy calibrate --duration-ms 800\n  voicy mcp"
+    after_help = "Examples:\n  voicy daemon\n  voicy start --btw\n  voicy toggle --slot 3\n  voicy tts \"hello there\" --voice Alba\n  voicy target here\n  voicy status --json\n  voicy calibrate --duration-ms 800\n  voicy log\n  voicy log --tail 5 --level warn\n  voicy mcp"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -52,6 +43,22 @@ enum Commands {
 
     /// Run the Model Context Protocol (stdio JSON-RPC) server for agents
     Mcp,
+
+    /// Stream live daemon logs to stdout or append to a file
+    Log {
+        /// Optional file to append log lines to instead of stdout
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+        /// Print the first N matching log lines and exit
+        #[arg(long, conflicts_with = "tail")]
+        head: Option<usize>,
+        /// Keep only the last N matching log lines visible, clearing and redrawing stdout on each new line
+        #[arg(long, conflicts_with = "head")]
+        tail: Option<usize>,
+        /// Minimum log level filter (error, warn, info, debug)
+        #[arg(short, long, default_value = "info")]
+        level: String,
+    },
 
     /// Push-to-talk: start recording
     Start {
@@ -171,6 +178,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Mcp => {
             mcp::run()?;
+        }
+        Commands::Log {
+            file,
+            head,
+            tail,
+            level,
+        } => {
+            stream_daemon_logs(file, head, tail, &level)?;
         }
         Commands::Start { dictate, btw, slot } => {
             let cmd = build_recording_command("START", dictate, btw, slot);
@@ -412,6 +427,141 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+fn stream_daemon_logs(
+    file: Option<PathBuf>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    level: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if head == Some(0) || tail == Some(0) {
+        return Ok(());
+    }
+
+    let min_rank = parse_log_level(level);
+
+    let socket_path = paths::get_socket_path();
+    let mut stream = UnixStream::connect(&socket_path).map_err(|e| {
+        format!(
+            "Failed to connect to daemon at {}: {}. Is 'voicy daemon' running?",
+            socket_path.display(),
+            e
+        )
+    })?;
+    stream.write_all(b"LOG_STREAM\n")?;
+    stream.flush()?;
+
+    let reader = BufReader::new(stream);
+
+    if let Some(limit) = head {
+        let mut count = 0usize;
+        match file {
+            Some(path) => {
+                let mut log_file = OpenOptions::new().create(true).append(true).open(&path)?;
+                for line in reader.lines() {
+                    let line = line?;
+                    if !log_line_passes(&line, min_rank) {
+                        continue;
+                    }
+                    writeln!(log_file, "{}", line)?;
+                    log_file.flush()?;
+                    count += 1;
+                    if count == limit {
+                        break;
+                    }
+                }
+            }
+            None => {
+                for line in reader.lines() {
+                    let line = line?;
+                    if !log_line_passes(&line, min_rank) {
+                        continue;
+                    }
+                    println!("{}", line);
+                    count += 1;
+                    if count == limit {
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(limit) = tail {
+        if file.is_none() {
+            let mut visible: VecDeque<String> = VecDeque::with_capacity(limit);
+            for line in reader.lines() {
+                let line = line?;
+                if !log_line_passes(&line, min_rank) {
+                    continue;
+                }
+                if visible.len() == limit {
+                    visible.pop_front();
+                }
+                visible.push_back(line);
+
+                print!("\x1b[2J\x1b[H");
+                for visible_line in &visible {
+                    println!("{}", visible_line);
+                }
+                std::io::stdout().flush()?;
+            }
+            return Ok(());
+        }
+    }
+
+    match file {
+        Some(path) => {
+            let mut log_file = OpenOptions::new().create(true).append(true).open(&path)?;
+            for line in reader.lines() {
+                let line = line?;
+                if !log_line_passes(&line, min_rank) {
+                    continue;
+                }
+                writeln!(log_file, "{}", line)?;
+                log_file.flush()?;
+            }
+        }
+        None => {
+            for line in reader.lines() {
+                let line = line?;
+                if !log_line_passes(&line, min_rank) {
+                    continue;
+                }
+                println!("{}", line);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_log_level(level: &str) -> u8 {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "error" => 1,
+        "warn" | "warning" => 2,
+        "info" => 3,
+        "debug" => 4,
+        _ => 3,
+    }
+}
+
+fn log_line_passes(line: &str, min_rank: u8) -> bool {
+    let rank = if line.contains("[ERROR]") {
+        1
+    } else if line.contains("[WARN]") {
+        2
+    } else if line.contains("[INFO]") {
+        3
+    } else if line.contains("[DEBUG]") {
+        4
+    } else {
+        return true;
+    };
+
+    rank <= min_rank
 }
 
 fn send_daemon_command(cmd: &str) -> Option<String> {

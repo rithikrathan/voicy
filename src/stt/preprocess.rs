@@ -1,16 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: preprocess.rs
-// Version: 1.0.0
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-12-10
-// Description: Modular 16 kHz audio pre-processing pipeline (high-pass filter,
-//              RMS silence trimming, pause compression, normalization).
-// -----------------------------------------------------------------------------
-
 pub const ENABLE_PREPROCESSING: bool = true; // Master switch to enable or disable audio pre-processing.
 pub const ENABLE_HIGH_PASS: bool = true;
 pub const ENABLE_SILENCE_TRIM: bool = true;

@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: rain.rs
-// Version: 1.0.0
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-12-10
-// Description: Structured RAIN IPC message and event definitions.
-// -----------------------------------------------------------------------------
-
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 

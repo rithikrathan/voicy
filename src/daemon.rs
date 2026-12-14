@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: daemon.rs
-// Version: 1.0.0
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-12-11
-// Description: Core Voicy daemon, IPC/WS command routing, and STT/TTS workers.
-// -----------------------------------------------------------------------------
-
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -683,6 +671,7 @@ fn handle_target_command(
             .broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
                 target: None,
                 is_btw: false,
+                target_name: None,
             });
         crate::log_info!(
             "[voicy] All targets cleared (primary and slots). Defaulting to dictation fallback."
@@ -740,6 +729,7 @@ fn handle_target_command(
                     .broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
                         target: None,
                         is_btw: false,
+                        target_name: None,
                     });
                 let _ =
                     stream.write_all(b"Target cleared (null). Defaulting to dictation fallback.\n");
@@ -747,10 +737,12 @@ fn handle_target_command(
                 *lock = Some(trimmed.to_string());
                 state.set_primary(Some(trimmed));
                 crate::log_info!("[voicy] Active target set to: '{}'", trimmed);
+                let target_name = ws_server::resolve_pane_names().get(trimmed).cloned();
                 ctx.ws_server
                     .broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
                         target: Some(trimmed.to_string()),
                         is_btw: false,
+                        target_name,
                     });
                 let _ =
                     stream.write_all(format!("Active target set to: '{}'\n", trimmed).as_bytes());
@@ -1468,6 +1460,22 @@ pub fn run_daemon(
         let mut reader = BufReader::new(&stream);
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() {
+            continue;
+        }
+        drop(reader);
+
+        if line.trim() == "LOG_STREAM" {
+            let rx = crate::utils::logger::subscribe();
+            std::thread::spawn(move || {
+                for message in rx {
+                    if stream.write_all(message.as_bytes()).is_err()
+                        || stream.write_all(b"\n").is_err()
+                        || stream.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+            });
             continue;
         }
 
