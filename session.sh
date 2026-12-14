@@ -11,12 +11,12 @@ tmux new-session -d -s "$SESSION" -n "editor" -c "$TARGET_DIR"
 tmux send-keys -t "$SESSION:editor" "nvim" C-m
 
 # voicy client dir
-# tmux new-window -t "$SESSION" -n "client" -c "$CLIENT_DIR"
-# tmux send-keys -t "$SESSION:client" "cd /mnt/sda4/projects/voicyClient" C-m
+tmux new-window -t "$SESSION" -n "client" -c "$CLIENT_DIR"
+tmux send-keys -t "$SESSION:client" "cd /mnt/sda4/projects/voicyClient" C-m
 
 # agent window 
 tmux new-window -t "$SESSION" -n "agent" -c "$TARGET_DIR"
-tmux send-keys -t "$SESSION:agent" " voicy target here 0 && sleep 2 && opencode" C-m
+tmux send-keys -t "$SESSION:agent" " voicy target here 0 && sleep 2 && opencode --session ses_d8cadc386ffeT2P4Wpf8z11U83" C-m
 
 # # agent window (using big models for good planning)
 tmux new-window -t "$SESSION" -n "agy" -c "$TARGET_DIR"
