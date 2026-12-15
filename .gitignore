@@ -1,3 +1,4 @@
+trash.txt
 # Rust build artifacts
 /target
 Cargo.lock
