@@ -77,5 +77,5 @@
 
 ## 8. Cargo Workspace & Adapter Rules
 
-- **Workspace-Only Dependencies**: All dependencies (`[dependencies]` and `[build-dependencies]`) for `voicyCore`, `voicyAdapters`, and `voicyRemote/src-tauri` MUST be declared in the root `Cargo.toml` under `[workspace.dependencies]` and referenced using `{ workspace = true }` in member crates. Do not specify direct crate versions inside member `Cargo.toml` files.
-- **Adapter Crate Type (`dylib`)**: Adapters under `voicyAdapters` must be built as dynamic libraries (`crate-type = ["dylib"]` under `[lib]`).
+- **Workspace-Only Dependencies**: All dependencies (`[dependencies]` and `[build-dependencies]`) for `voicyCore`, `proto`, `voicyAdapters/*`, and `voicyRemote/src-tauri` MUST be declared in the root `Cargo.toml` under `[workspace.dependencies]` and referenced using `{ workspace = true }` in member crates. Do not specify direct crate versions inside member `Cargo.toml` files.
+- **Adapter Crate Type**: Adapters under `voicyAdapters/*` are standalone gRPC subprocess binaries (`src/main.rs`) sharing contracts via `voicy_protocol`.
