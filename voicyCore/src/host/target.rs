@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: target.rs
-// Version: 1.0.0
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-12-10
-// Description: Persistent primary and slot-based target state management.
-// -----------------------------------------------------------------------------
-
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -30,14 +18,14 @@ impl TargetState {
             match fs::read_to_string(&runtime_path) {
                 Ok(content) => match serde_json::from_str::<TargetState>(&content) {
                     Ok(state) => return state,
-                    Err(e) => println!(
+                    Err(e) => crate::log_info!(
                         "[voicy] Warning: Failed to parse {}: {}",
                         runtime_path.display(),
                         e
                     ),
                 },
                 Err(e) => {
-                    println!(
+                    crate::log_info!(
                         "[voicy] Warning: Failed to read {}: {}",
                         runtime_path.display(),
                         e
@@ -54,14 +42,14 @@ impl TargetState {
         let json_str = match serde_json::to_string_pretty(self) {
             Ok(s) => s,
             Err(e) => {
-                println!("[voicy] Warning: Failed to serialize target state: {}", e);
+                crate::log_info!("[voicy] Warning: Failed to serialize target state: {}", e);
                 return;
             }
         };
 
         if let Some(parent) = runtime_path.parent() {
             if let Err(e) = fs::create_dir_all(parent) {
-                println!(
+                crate::log_info!(
                     "[voicy] Warning: Failed to create runtime dir {}: {}",
                     parent.display(),
                     e
@@ -71,7 +59,7 @@ impl TargetState {
         }
 
         if let Err(e) = fs::write(&runtime_path, &json_str) {
-            println!(
+            crate::log_info!(
                 "[voicy] Warning: Failed to write {}: {}",
                 runtime_path.display(),
                 e

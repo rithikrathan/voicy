@@ -1,15 +1,3 @@
-// INFO:
-// -----------------------------------------------------------------------------
-// Name: config.rs
-// Version: 1.0.0
-// Author: RITHIK RATHAN C. <github.com/rithikrathan>
-// License: GPL-3.0-only
-// Repository: git@github.com:rithikrathan/voicy.git
-// Project: voicy
-// Created: 2026-12-10
-// Description: Configuration schema, defaults, and profile persistence.
-// -----------------------------------------------------------------------------
-
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -65,7 +53,7 @@ impl Default for AudioSettings {
             silence_threshold: 0.015,
             frame_ms: 30,
             pad_ms: 100,
-            compress_internal: false,
+            compress_internal: true,
             max_pause_ms: 340,
         }
     }
@@ -182,14 +170,14 @@ impl VoicyConfig {
             match fs::read_to_string(&config_path) {
                 Ok(content) => match toml::from_str::<VoicyConfig>(&content) {
                     Ok(cfg) => {
-                        println!(
+                        crate::log_info!(
                             "[voicy] Loaded configuration from {}",
                             config_path.display()
                         );
                         return cfg;
                     }
                     Err(e) => {
-                        eprintln!(
+                        crate::log_warn!(
                             "[voicy] Warning: Failed to parse {}, using defaults: {}",
                             config_path.display(),
                             e
@@ -197,7 +185,7 @@ impl VoicyConfig {
                     }
                 },
                 Err(e) => {
-                    eprintln!(
+                    crate::log_warn!(
                         "[voicy] Warning: Could not read {}, using defaults: {}",
                         config_path.display(),
                         e
@@ -211,7 +199,7 @@ impl VoicyConfig {
             }
             if let Ok(toml_str) = toml::to_string_pretty(&default_cfg) {
                 let _ = fs::write(&config_path, toml_str);
-                println!(
+                crate::log_info!(
                     "[voicy] Created default configuration at {}",
                     config_path.display()
                 );

@@ -46,10 +46,10 @@ impl WhisperEngine {
             .into());
         }
 
-        println!("[voicy] Initializing Whisper engine with:");
-        println!("  Encoder: {}", encoder.display());
-        println!("  Decoder: {}", decoder.display());
-        println!("  Tokens:  {}", tokens.display());
+        crate::log_info!("[voicy] Initializing Whisper engine with:");
+        crate::log_info!("  Encoder: {}", encoder.display());
+        crate::log_info!("  Decoder: {}", decoder.display());
+        crate::log_info!("  Tokens:  {}", tokens.display());
 
         let config = WhisperConfig {
             encoder: encoder.to_string_lossy().to_string(),
