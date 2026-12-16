@@ -1,10 +1,12 @@
-[package]
-name = "voicy"
-version = "0.1.0"
-edition = "2021"
-license = "GPL-3.0-only"
+[workspace]
+resolver = "2"
+members = [
+    "voicyCore",
+    "voicyAdapters/*",
+    "voicyRemote/src-tauri",
+]
 
-[dependencies]
+[workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
 cpal = "0.15"
 sherpa-rs = { version = "0.6.8", default-features = false, features = ["download-binaries"] }
@@ -17,9 +19,18 @@ serde_json = "1.0"
 rodio = "0.17"
 ptts = { version = "0.6.0", features = ["hf"] }
 tungstenite = "0.30.0"
+log = "0.4"
+tauri-build = { version = "2.7.4", features = [] }
+tauri = { version = "2.12.5", features = [] }
+tauri-plugin-log = "2"
+jni = "0.21"
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
+
+[profile.release.package.app]
+opt-level = "z"
+strip = true

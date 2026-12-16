@@ -1,0 +1,19 @@
+[package]
+name = "voicy"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[dependencies]
+clap = { workspace = true }
+cpal = { workspace = true }
+sherpa-rs = { workspace = true }
+ctrlc = { workspace = true }
+rubato = { workspace = true }
+lazy_static = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+serde_json = { workspace = true }
+rodio = { workspace = true }
+ptts = { workspace = true }
+tungstenite = { workspace = true }

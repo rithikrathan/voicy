@@ -1,0 +1,1 @@
+// Edge TTS adapter dylib.

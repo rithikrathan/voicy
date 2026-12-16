@@ -1,0 +1,66 @@
+# Ignore temporary and backup files
+*.tmp
+*.bak
+*.swp
+*.swo
+*.log
+*.lock
+.DS_Store
+Thumbs.db
+
+# Ignore build and output directories
+/build/
+/dist/
+/out/
+/bin/
+/generated/
+
+# Ignore system-specific files
+*.cache
+*.DS_Store
+*.Spotlight-V100
+*.Trashes
+*.~lock.*
+/._*
+
+# Ignore version control metadata
+*.orig
+*.rej
+
+# Ignore archives and compressed files
+*.zip
+*.tar
+*.gz
+*.rar
+*.7z
+
+# Ignore large binary files
+*.iso
+*.dmg
+*.exe
+*.dll
+*.so
+*.o
+*.a
+*.lib
+*.obj
+
+# Ignore user-specific configuration
+*.env
+*.config.local
+/private/
+
+node_modules/
+
+node_modules
+*.tsbuildinfo
+*.apk
+src-tauri/gen/android/app/src/main/assets/models/
+src-tauri/gen/android/app/src/main/assets/assets/
+src-tauri/gen/android/app/src/main/assets/index.html
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/.gradle/
+src-tauri/target/
+
+
+*.apk

@@ -128,7 +128,7 @@ fi
 
 # 6. Build Voicy Release Binary
 echo "Building Voicy in release mode..."
-cargo build --release
+cargo build --release -p voicy
 
 # 7. Install agent rules & default configuration
 if [ -f "agent_rules.md" ]; then
@@ -141,8 +141,8 @@ fi
 # 8. Install assets
 echo "Installing assets to $SHARE_DIR..."
 mkdir -p "$SHARE_DIR/ui"
-cp -a assets/ui/* "$SHARE_DIR/ui/" 2>/dev/null || true
-cp -a assets/voices.json "$SHARE_DIR/" 2>/dev/null || true
+cp -a voicyCore/assets/ui/* "$SHARE_DIR/ui/" 2>/dev/null || true
+cp -a voicyCore/assets/voices.json "$SHARE_DIR/" 2>/dev/null || true
 
 # 9. Copy shared libraries
 echo "Setting up runtime shared libraries..."
