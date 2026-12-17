@@ -1,3 +1,4 @@
+pub mod adapters;
 pub mod comms;
 pub mod config;
 pub mod daemon;
@@ -33,6 +34,12 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum TestCommand {
+    Ping,
+    Close,
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Start the background daemon
     Daemon {
@@ -43,6 +50,11 @@ enum Commands {
 
     /// Run the Model Context Protocol (stdio JSON-RPC) server for agents
     Mcp,
+    // i want commands voicy test ping, and voicy test close to test the adapter and the daemon
+    Test {
+        #[command(subcommand)]
+        command: TestCommand,
+    },
 
     /// Stream live daemon logs to stdout or append to a file
     Log {
@@ -174,11 +186,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Daemon { model_dir } => {
             let socket_path = paths::get_socket_path();
-            daemon::run_daemon(model_dir, socket_path)?;
+            let adapter_path = paths::get_adapter_path();
+            daemon::run_daemon(model_dir, socket_path, adapter_path)?;
         }
         Commands::Mcp => {
             mcp::run()?;
         }
+
+        Commands::Test { command } => {
+            let cmd = match command {
+                TestCommand::Ping => "TEST:PING",
+                TestCommand::Close => "TEST:CLOSE",
+            };
+            if let Some(resp) = send_daemon_command(cmd) {
+                println!("Daemon response: {}", resp.trim());
+            }
+        }
+
         Commands::Log {
             file,
             head,

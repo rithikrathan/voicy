@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+use crate::adapters::interface;
 use crate::comms::ipc;
 use crate::comms::remote::ws_server;
 use crate::config;
@@ -129,7 +130,8 @@ fn initialize_tts(voicy_cfg: &config::VoicyConfig) -> Option<Arc<dyn tts::TtsEng
 
 pub fn run_daemon(
     custom_model_dir: Option<PathBuf>,
-    socket_path: PathBuf,
+    voicy_socket_path: PathBuf,
+    adapter_socket_path: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // <c1:1>
     crate::log_info!("[voicy] Starting daemon with chunked STT & live dictation router...");
@@ -165,7 +167,7 @@ pub fn run_daemon(
         active_target: Arc::clone(&active_target),
         is_typing: Arc::clone(&is_typing),
         log_file: voicy_cfg.dataset.log_file.clone(),
-        socket_path: socket_path.clone(),
+        socket_path: voicy_socket_path.clone(),
     });
 
     let ws_port = voicy_cfg.ws_port;
@@ -173,7 +175,8 @@ pub fn run_daemon(
     if let Err(e) = ws_server_instance.start(ws_port) {
         crate::log_warn!(
             "[voicy] Warning: Failed to start WebSocket server on port {}: {}",
-            ws_port, e
+            ws_port,
+            e
         );
     }
 
@@ -196,25 +199,38 @@ pub fn run_daemon(
     // 4. Initialize TTS Engine
     let tts_manager = initialize_tts(&voicy_cfg);
 
-    let listener = ipc::connect_or_clean(&socket_path)?;
+    // start adapters and control sockets
+    let voicy_socket_listener = ipc::connect_or_clean(&voicy_socket_path)?;
+    let adapter_socket_listener = ipc::connect_or_clean(&adapter_socket_path)?;
+    interface::start_adapter()?;
+
     crate::log_info!(
         "[voicy] Control socket listening on: {}",
-        socket_path.display()
+        voicy_socket_path.display()
     );
 
-    let sock_for_cleanup = socket_path.clone();
+    crate::log_info!(
+        "[voicy] Adapter socket listening on: {}",
+        adapter_socket_path.display()
+    );
+
+    let voicy_sock_for_cleanup = voicy_socket_path.clone();
+    let adapter_sock_for_cleanup = adapter_socket_path.clone();
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
 
+    //INFO: CLEANUP IS THERE A WAY TO MAKE THE CLEANUP SCRITP A FILE
     ctrlc::set_handler(move || {
         crate::log_info!("\n[voicy] Received termination signal. Cleaning up...");
         sink::resume_media();
-        let _ = std::fs::remove_file(&sock_for_cleanup);
+        let _ = std::fs::remove_file(&voicy_sock_for_cleanup);
+        let _ = std::fs::remove_file(&adapter_sock_for_cleanup);
         r.store(false, Ordering::SeqCst);
         std::process::exit(0);
     })?;
 
-    listener.set_nonblocking(false)?;
+    voicy_socket_listener.set_nonblocking(false)?;
+    adapter_socket_listener.set_nonblocking(false)?;
 
     let mut recording_state = RecordingState::new();
     let mut ctx = DaemonContext {
@@ -228,7 +244,9 @@ pub fn run_daemon(
         tts_manager,
     };
 
-    for stream in listener.incoming() {
+    let (mut adapter_stream, _) = adapter_socket_listener.accept()?;
+    // voicy socket listenning and handline
+    for stream in voicy_socket_listener.incoming() {
         if !running.load(Ordering::SeqCst) {
             break;
         }
@@ -236,7 +254,7 @@ pub fn run_daemon(
         let mut stream = match stream {
             Ok(s) => s,
             Err(e) => {
-                crate::log_warn!("[voicy] Incoming connection error: {}", e);
+                crate::log_warn!("[voicy] Incoming voicy socket connection error: {}", e);
                 continue;
             }
         };
@@ -247,6 +265,28 @@ pub fn run_daemon(
             continue;
         }
         drop(reader);
+
+        // <question:20> this is a test
+        if line.starts_with("TEST:") {
+            let test_cmd = line.trim_start_matches("TEST:").trim();
+            match test_cmd {
+                "PING" => {
+                    println!("[voicy] Received TEST:PING command. Responding with PONG.");
+                    interface::send_message(&mut adapter_stream, "test", "ping")?;
+                    let _ = stream.write_all(b"Bing Bong!\n")?;
+                }
+                "CLOSE" => {
+                    println!("[voicy] Received TEST:CLOSE command. Closing connection.");
+                    interface::send_message(&mut adapter_stream, "test", "close")?;
+                    let _ = stream.write_all(b"Ney\n")?;
+                }
+                _ => {
+                    println!("[voicy] Unknown TEST command received: {}", test_cmd);
+                    let _ = stream.write_all(b"you good bro?\n")?;
+                }
+            }
+            continue;
+        }
 
         if line.trim() == "LOG_STREAM" {
             let rx = crate::utils::logger::subscribe();
@@ -327,7 +367,56 @@ pub fn run_daemon(
         let _ = stream.flush();
     }
 
+    // adapter socket listenning and handline
+    for stream in adapter_socket_listener.incoming() {
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                crate::log_warn!("[voicy] Incoming adapter socket connection error: {}", e);
+                continue;
+            }
+        };
+
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() {
+            continue;
+        }
+        drop(reader);
+
+        // <question:14> what the fuck does this do?
+        if line.trim() == "LOG_STREAM" {
+            let rx = crate::utils::logger::subscribe();
+            std::thread::spawn(move || {
+                for message in rx {
+                    if stream.write_all(message.as_bytes()).is_err()
+                        || stream.write_all(b"\n").is_err()
+                        || stream.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            continue;
+        }
+
+        let parsed = parse_command(&line);
+        let base_cmd = parsed.base_cmd.as_str();
+
+        if base_cmd == "template" {
+            crate::log_info!("[voicy] pong: {}", base_cmd);
+        }
+
+        crate::log_warn!("[voicy] Unknown command received: {}", base_cmd);
+        let _ = stream.write_all(b"unknown command\n");
+        let _ = stream.flush();
+    }
+
     sink::force_resume_media();
-    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_file(&voicy_socket_path);
     Ok(())
 }
