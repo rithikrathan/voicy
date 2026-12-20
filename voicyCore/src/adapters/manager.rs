@@ -61,24 +61,38 @@ pub struct AdapterHandle {
     child: Child,
     writer: Arc<Mutex<UnixStream>>,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>,
-    queue: Arc<Mutex<VecDeque<CoreMsg>>>,
+    queue: VecDeque<CoreMsg>,
     output_tail: Arc<Mutex<VecDeque<String>>>,
-    next_req_id: AtomicU64,
+    next_req_id: u64,
     last_idle_at: Option<Instant>,
-    idle_timeout: Duration,
     consecutive_failures: u32,
-    max_failures: u32,
     permanently_failed: bool,
     halting: bool,
-    spawn_mode: SpawnMode,
+    resume_sent: bool,
+    pong_waiters: Vec<(u64, mpsc::Sender<String>)>,
+}
+
+impl AdapterHandle {
+    /// Returns true when the adapter is not dead or halted.
+    pub fn is_alive(&self) -> bool {
+        self.adapter.state != AdapterState::DEAD && self.adapter.state != AdapterState::HALT
+    }
+
+    /// Fails all pending request and pong waiters, dropping their senders.
+    pub fn fail_waiters(&mut self, reason: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+        self.pong_waiters.clear();
+        self.queue.clear();
+    }
 }
 
 #[derive(Clone)]
 pub struct AdapterManager {
     adapters: Arc<Mutex<HashMap<String, AdapterHandle>>>,
-    stages: Arc<Mutex<HashMap<AdapterStage, Vec<String>>>>,
     registry: Arc<Mutex<HashMap<String, AdapterEntry>>>,
-    pong_waiters: Arc<Mutex<HashMap<String, Vec<(u64, mpsc::Sender<String>)>>>>,
     next_waiter_id: Arc<AtomicU64>,
     next_instance_id: Arc<AtomicU64>,
     spawn_lock: Arc<Mutex<()>>,
@@ -91,9 +105,7 @@ impl AdapterManager {
     pub fn new(listener: UnixListener) -> Self {
         Self {
             adapters: Arc::new(Mutex::new(HashMap::new())),
-            stages: Arc::new(Mutex::new(HashMap::new())),
             registry: Arc::new(Mutex::new(HashMap::new())),
-            pong_waiters: Arc::new(Mutex::new(HashMap::new())),
             next_waiter_id: Arc::new(AtomicU64::new(1)),
             next_instance_id: Arc::new(AtomicU64::new(1)),
             spawn_lock: Arc::new(Mutex::new(())),
@@ -147,11 +159,6 @@ impl AdapterManager {
             }
         }
 
-        // crate::log_info!(
-        //     "[voicy] Spawning adapter binary: {}",
-        //     spec.bin_path.display()
-        // );
-
         println!(
             "[voicy] Spawning adapter binary: {}",
             spec.bin_path.display()
@@ -165,54 +172,7 @@ impl AdapterManager {
             .stderr(Stdio::piped())
             .spawn()?;
 
-        let stream = match self.accept_with_timeout(DEFAULT_ACCEPT_TIMEOUT) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-
-        if let Err(e) = stream.set_read_timeout(Some(DEFAULT_ACCEPT_TIMEOUT)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
-        }
-        let reader_stream = match stream.try_clone() {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-        let mut reader = BufReader::new(reader_stream);
-        let hello: Option<AdapterMsg> = match recv_msg(&mut reader) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-        if let Err(e) = stream.set_read_timeout(None) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(e);
-        }
-
-        let (reported_id, stage) = match hello {
-            Some(AdapterMsg::Hello { id, stage }) => (id, stage),
-            other => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Expected Hello handshake, got {:?}", other),
-                ));
-            }
-        };
+        let (stream, reader, reported_id, stage) = self.accept_and_handshake(&mut child)?;
 
         let id = match spec.name {
             Some(ref expected) => {
@@ -233,7 +193,6 @@ impl AdapterManager {
 
         let writer = Arc::new(Mutex::new(stream));
         let pending = Arc::new(Mutex::new(HashMap::new()));
-        let queue = Arc::new(Mutex::new(VecDeque::new()));
         let adapter = Adapter::new(id.clone(), stage, spec.is_primary);
         let init_msg = CoreMsg::Init {
             config: spec.config.clone(),
@@ -247,32 +206,20 @@ impl AdapterManager {
             child,
             writer: Arc::clone(&writer),
             pending: Arc::clone(&pending),
-            queue: Arc::clone(&queue),
+            queue: VecDeque::new(),
             output_tail: Arc::clone(&output_tail),
-            next_req_id: AtomicU64::new(1),
+            next_req_id: 1,
             last_idle_at: None,
-            idle_timeout: spec.idle_timeout,
             consecutive_failures,
-            max_failures: spec.max_failures,
             permanently_failed: false,
             halting: false,
-            spawn_mode: spec.spawn_mode,
+            resume_sent: false,
+            pong_waiters: Vec::new(),
         };
 
         {
             let mut adapters = self.adapters.lock().unwrap();
             adapters.insert(id.clone(), handle);
-        }
-        {
-            let mut stages = self.stages.lock().unwrap();
-            let list = stages.entry(stage).or_default();
-            if !list.contains(&id) {
-                if spec.is_primary {
-                    list.insert(0, id.clone());
-                } else {
-                    list.push(id.clone());
-                }
-            }
         }
 
         if let Err(e) = send_via_writer(&writer, &init_msg) {
@@ -285,46 +232,41 @@ impl AdapterManager {
         );
 
         if let Some(stdout) = stdout_pipe {
-            let id = id.clone();
-            let tail = Arc::clone(&output_tail);
-            thread::spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    match line {
-                        Ok(line) => {
-                            println!("[adapter:{}][stdout] {}", id, line);
-                            let mut tail = tail.lock().unwrap();
-                            if tail.len() >= 20 {
-                                tail.pop_front();
-                            }
-                            tail.push_back(line);
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
+            spawn_output_logger(stdout, id.clone(), "stdout", Arc::clone(&output_tail));
         }
         if let Some(stderr) = stderr_pipe {
-            let id = id.clone();
-            let tail = Arc::clone(&output_tail);
-            thread::spawn(move || {
-                for line in BufReader::new(stderr).lines() {
-                    match line {
-                        Ok(line) => {
-                            println!("[adapter:{}][stderr] {}", id, line);
-                            let mut tail = tail.lock().unwrap();
-                            if tail.len() >= 20 {
-                                tail.pop_front();
-                            }
-                            tail.push_back(line);
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
+            spawn_output_logger(stderr, id.clone(), "stderr", Arc::clone(&output_tail));
         }
 
         self.spawn_reader_thread(id.clone(), instance_id, reader, pending);
         Ok(id)
+    }
+
+    /// Accepts the adapter connection and completes the Hello handshake, killing the child on error.
+    fn accept_and_handshake(
+        &self,
+        child: &mut Child,
+    ) -> io::Result<(UnixStream, BufReader<UnixStream>, String, AdapterStage)> {
+        let result = (|| -> io::Result<(UnixStream, BufReader<UnixStream>, String, AdapterStage)> {
+            let stream = self.accept_with_timeout(DEFAULT_ACCEPT_TIMEOUT)?;
+            stream.set_read_timeout(Some(DEFAULT_ACCEPT_TIMEOUT))?;
+            let reader_stream = stream.try_clone()?;
+            let mut reader = BufReader::new(reader_stream);
+            let hello = recv_msg(&mut reader)?;
+            stream.set_read_timeout(None)?;
+            match hello {
+                Some(AdapterMsg::Hello { id, stage }) => Ok((stream, reader, id, stage)),
+                other => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Expected Hello handshake, got {:?}", other),
+                )),
+            }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
     }
 
     /// Accepts a single incoming adapter socket connection within the given timeout.
@@ -365,14 +307,14 @@ impl AdapterManager {
                 Ok(m) => m,
                 Err(e) => {
                     println!("[voicy] Adapter '{}' read error: {}", id, e);
-                    manager.handle_adapter_dead(&id, instance_id, &pending);
+                    manager.handle_adapter_dead(&id, instance_id);
                     break;
                 }
             };
 
             let Some(msg) = msg else {
                 println!("[voicy] Adapter '{}' closed connection (EOF)", id);
-                manager.handle_adapter_dead(&id, instance_id, &pending);
+                manager.handle_adapter_dead(&id, instance_id);
                 break;
             };
 
@@ -388,11 +330,17 @@ impl AdapterManager {
                         "[voicy] Pong from adapter '{}' (reported name='{}')",
                         id, name
                     );
-                    let waiters = manager.pong_waiters.lock().unwrap().remove(&id);
-                    if let Some(waiters) = waiters {
-                        for (_, tx) in waiters {
-                            let _ = tx.send(name.clone());
+                    let waiters = {
+                        let mut adapters = manager.adapters.lock().unwrap();
+                        match adapters.get_mut(&id) {
+                            Some(handle) if handle.instance_id == instance_id => {
+                                std::mem::take(&mut handle.pong_waiters)
+                            }
+                            _ => Vec::new(),
                         }
+                    };
+                    for (_, tx) in waiters {
+                        let _ = tx.send(name.clone());
                     }
                 }
                 AdapterMsg::Response {
@@ -423,7 +371,7 @@ impl AdapterManager {
 
     /// Validates and applies an adapter's reported state change, draining queued work on IDLE.
     fn handle_state_changed(&self, id: &str, instance_id: u64, next: AdapterState) {
-        let mut to_send: Option<(Arc<Mutex<UnixStream>>, CoreMsg)> = None;
+        let mut to_send: Option<(Arc<Mutex<UnixStream>>, Vec<CoreMsg>)> = None;
 
         {
             let mut adapters = self.adapters.lock().unwrap();
@@ -437,11 +385,21 @@ impl AdapterManager {
             match handle.adapter.state.try_transition(next) {
                 Ok(prev) => {
                     println!("[voicy] Adapter '{}' state: {:?} -> {:?}", id, prev, next);
+                    if next != AdapterState::SUSPEND {
+                        handle.resume_sent = false;
+                    }
                     if next == AdapterState::IDLE {
-                        let queued = handle.queue.lock().unwrap().pop_front();
-                        if let Some(msg) = queued {
+                        let mut drained = Vec::new();
+                        while let Some(msg) = handle.queue.pop_front() {
+                            let is_ping = matches!(msg, CoreMsg::Ping);
+                            drained.push(msg);
+                            if !is_ping {
+                                break;
+                            }
+                        }
+                        if !drained.is_empty() {
                             handle.last_idle_at = None;
-                            to_send = Some((Arc::clone(&handle.writer), msg));
+                            to_send = Some((Arc::clone(&handle.writer), drained));
                         } else {
                             handle.last_idle_at = Some(Instant::now());
                         }
@@ -458,21 +416,18 @@ impl AdapterManager {
             }
         }
 
-        if let Some((writer, msg)) = to_send {
-            if let Err(e) = send_via_writer(&writer, &msg) {
-                println!("[voicy] Failed to drain queued message to '{}': {}", id, e);
+        if let Some((writer, msgs)) = to_send {
+            for msg in msgs {
+                if let Err(e) = send_via_writer(&writer, &msg) {
+                    println!("[voicy] Failed to drain queued message to '{}': {}", id, e);
+                }
             }
         }
     }
 
     /// Marks an adapter DEAD, fails pending waiters, and restarts it unless halted or past max_failures.
-    fn handle_adapter_dead(
-        &self,
-        id: &str,
-        instance_id: u64,
-        pending: &Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>,
-    ) {
-        let restart_info: Option<(AdapterSpec, u32, u32, bool)>;
+    fn handle_adapter_dead(&self, id: &str, instance_id: u64) {
+        let restart_info: Option<(AdapterSpec, u32, u32)>;
         let crash_tail: Vec<String>;
 
         {
@@ -513,18 +468,20 @@ impl AdapterManager {
 
             if handle.halting
                 || self.shutdown.load(Ordering::SeqCst)
-                || handle.spawn_mode == SpawnMode::OneShot
+                || handle.spec.spawn_mode == SpawnMode::OneShot
             {
                 if handle.adapter.state != AdapterState::HALT {
                     handle.adapter.state = AdapterState::DEAD;
                 }
+                handle.resume_sent = false;
                 restart_info = None;
             } else {
                 handle.adapter.state = AdapterState::DEAD;
+                handle.resume_sent = false;
                 handle.last_idle_at = None;
                 handle.consecutive_failures += 1;
 
-                if handle.consecutive_failures >= handle.max_failures {
+                if handle.consecutive_failures >= handle.spec.max_failures {
                     handle.permanently_failed = true;
                     println!(
                         "[voicy] Adapter '{}' permanently failed after {} consecutive failures (primary={})",
@@ -537,25 +494,22 @@ impl AdapterManager {
                     restart_info = Some((
                         handle.spec.clone(),
                         handle.consecutive_failures,
-                        handle.max_failures,
-                        handle.adapter.is_primary,
+                        handle.spec.max_failures,
                     ));
                 }
             }
 
-            if child_still_running && (restart_info.is_some() || handle.permanently_failed) {
+            if child_still_running
+                && (restart_info.is_some()
+                    || handle.permanently_failed
+                    || handle.spec.spawn_mode == SpawnMode::OneShot)
+            {
                 let _ = handle.child.kill();
                 let _ = handle.child.wait();
             }
 
-            self.pong_waiters.lock().unwrap().remove(id);
+            handle.fail_waiters("adapter died");
         }
-
-        let mut waiters = pending.lock().unwrap();
-        for (_, tx) in waiters.drain() {
-            let _ = tx.send(Err("adapter died".to_string()));
-        }
-        drop(waiters);
 
         if !crash_tail.is_empty() {
             println!("[voicy] Buffered output for adapter '{}':", id);
@@ -564,7 +518,7 @@ impl AdapterManager {
             }
         }
 
-        if let Some((spec, failures, max_failures, _)) = restart_info {
+        if let Some((spec, failures, max_failures)) = restart_info {
             println!(
                 "[voicy] Restarting adapter '{}' (attempt {}/{})",
                 id, failures, max_failures
@@ -577,9 +531,7 @@ impl AdapterManager {
 
     /// Routes a message directly to an adapter by unique ID, queuing or auto-resuming as needed.
     pub fn send_to_id(&self, id: &str, msg: CoreMsg) -> io::Result<()> {
-        let action: Option<(Arc<Mutex<UnixStream>>, CoreMsg)>;
-
-        {
+        let action = {
             let mut adapters = self.adapters.lock().unwrap();
             let handle = adapters.get_mut(id).ok_or_else(|| {
                 io::Error::new(
@@ -602,56 +554,39 @@ impl AdapterManager {
                 ));
             }
 
-            match (&msg, handle.adapter.state) {
-                (CoreMsg::Ping | CoreMsg::Request { .. }, AdapterState::IDLE) => {
-                    handle.last_idle_at = None;
-                    action = Some((Arc::clone(&handle.writer), msg));
-                }
-                (
-                    CoreMsg::Ping | CoreMsg::Request { .. },
-                    AdapterState::BUSY | AdapterState::LAZY,
-                ) => {
-                    handle.queue.lock().unwrap().push_back(msg);
-                    action = None;
-                }
-                (CoreMsg::Ping | CoreMsg::Request { .. }, AdapterState::SUSPEND) => {
-                    handle.queue.lock().unwrap().push_back(msg);
-                    action = Some((Arc::clone(&handle.writer), CoreMsg::Resume));
-                }
-                (CoreMsg::Suspend, AdapterState::IDLE) => {
-                    handle.last_idle_at = None;
-                    action = Some((Arc::clone(&handle.writer), msg));
-                }
-                (CoreMsg::Resume, AdapterState::SUSPEND) => {
-                    action = Some((Arc::clone(&handle.writer), msg));
-                }
-                (
-                    CoreMsg::Halt,
-                    AdapterState::LAZY
-                    | AdapterState::IDLE
-                    | AdapterState::BUSY
-                    | AdapterState::SUSPEND,
-                ) => {
-                    handle.halting = true;
-                    handle.last_idle_at = None;
-                    action = Some((Arc::clone(&handle.writer), msg));
-                }
-                (_, state) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "Cannot send {:?} while adapter '{}' is {:?}",
-                            msg, id, state
-                        ),
-                    ));
-                }
-            }
-        }
+            plan_send_locked(id, handle, msg)?
+                .map(|msg| (Arc::clone(&handle.writer), handle.instance_id, msg))
+        };
 
-        if let Some((writer, msg)) = action {
-            send_via_writer(&writer, &msg)?;
+        if let Some((writer, instance_id, msg)) = action {
+            self.write_planned(id, instance_id, &writer, msg)?;
         }
         Ok(())
+    }
+
+    /// Writes a planned message and rolls back resume_sent if a Resume write fails.
+    fn write_planned(
+        &self,
+        id: &str,
+        instance_id: u64,
+        writer: &Arc<Mutex<UnixStream>>,
+        msg: CoreMsg,
+    ) -> io::Result<()> {
+        let is_resume = matches!(&msg, CoreMsg::Resume);
+        match send_via_writer(writer, &msg) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if is_resume {
+                    let mut adapters = self.adapters.lock().unwrap();
+                    if let Some(handle) = adapters.get_mut(id) {
+                        if handle.instance_id == instance_id {
+                            handle.resume_sent = false;
+                        }
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Routes a message to the primary adapter registered for the given stage.
@@ -672,31 +607,47 @@ impl AdapterManager {
         payload: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let (req_id, rx, pending) = {
-            let adapters = self.adapters.lock().unwrap();
+        let (req_id, rx, pending, action) = {
+            let mut adapters = self.adapters.lock().unwrap();
             let handle = adapters
-                .get(id)
+                .get_mut(id)
                 .ok_or_else(|| format!("Adapter '{}' not found", id))?;
 
             if handle.permanently_failed {
                 return Err(format!("Adapter '{}' permanently failed", id));
             }
+            if !handle.is_alive() {
+                return Err(format!("Adapter '{}' is not running", id));
+            }
 
-            let req_id = handle.next_req_id.fetch_add(1, Ordering::SeqCst);
+            let req_id = handle.next_req_id;
+            handle.next_req_id += 1;
             let (tx, rx) = mpsc::channel();
-            handle.pending.lock().unwrap().insert(req_id, tx);
-            (req_id, rx, Arc::clone(&handle.pending))
+            let pending = Arc::clone(&handle.pending);
+            pending.lock().unwrap().insert(req_id, tx);
+            let msg = CoreMsg::Request { id: req_id, payload };
+            let planned = match plan_send_locked(id, handle, msg) {
+                Ok(planned) => planned,
+                Err(e) => {
+                    pending.lock().unwrap().remove(&req_id);
+                    return Err(e.to_string());
+                }
+            };
+            let action = planned.map(|msg| {
+                (
+                    Arc::clone(&handle.writer),
+                    handle.instance_id,
+                    msg,
+                )
+            });
+            (req_id, rx, pending, action)
         };
 
-        if let Err(e) = self.send_to_id(
-            id,
-            CoreMsg::Request {
-                id: req_id,
-                payload,
-            },
-        ) {
-            pending.lock().unwrap().remove(&req_id);
-            return Err(e.to_string());
+        if let Some((writer, instance_id, msg)) = action {
+            if let Err(e) = self.write_planned(id, instance_id, &writer, msg) {
+                pending.lock().unwrap().remove(&req_id);
+                return Err(e.to_string());
+            }
         }
 
         match rx.recv_timeout(timeout) {
@@ -772,6 +723,7 @@ impl AdapterManager {
                 match handle.child.try_wait()? {
                     Some(_) => {
                         handle.adapter.state = AdapterState::HALT;
+                        handle.resume_sent = false;
                         true
                     }
                     None => false,
@@ -787,23 +739,19 @@ impl AdapterManager {
                     let _ = handle.child.kill();
                     let _ = handle.child.wait();
                     handle.adapter.state = AdapterState::DEAD;
+                    handle.resume_sent = false;
                 }
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
 
-        let pending = {
-            let adapters = self.adapters.lock().unwrap();
-            adapters.get(id).map(|h| Arc::clone(&h.pending))
-        };
-        if let Some(pending) = pending {
-            let mut waiters = pending.lock().unwrap();
-            for (_, tx) in waiters.drain() {
-                let _ = tx.send(Err("adapter halted".to_string()));
+        {
+            let mut adapters = self.adapters.lock().unwrap();
+            if let Some(handle) = adapters.get_mut(id) {
+                handle.fail_waiters("adapter halted");
             }
         }
-        self.pong_waiters.lock().unwrap().remove(id);
         Ok(())
     }
 
@@ -825,11 +773,9 @@ impl AdapterManager {
             let mut adapters = self.adapters.lock().unwrap();
             let now = Instant::now();
             for (id, handle) in adapters.iter_mut() {
-                if handle.adapter.state == AdapterState::IDLE
-                    && handle.queue.lock().unwrap().is_empty()
-                {
+                if handle.adapter.state == AdapterState::IDLE && handle.queue.is_empty() {
                     if let Some(idle_since) = handle.last_idle_at {
-                        if now.duration_since(idle_since) >= handle.idle_timeout {
+                        if now.duration_since(idle_since) >= handle.spec.idle_timeout {
                             handle.last_idle_at = None;
                             to_suspend.push((id.clone(), Arc::clone(&handle.writer)));
                         }
@@ -857,11 +803,13 @@ impl AdapterManager {
 
     /// Returns the primary adapter ID registered for the given stage, if any.
     pub fn primary_id_for_stage(&self, stage: AdapterStage) -> Option<String> {
-        self.stages
+        self.adapters
             .lock()
             .unwrap()
-            .get(&stage)
-            .and_then(|ids| ids.first().cloned())
+            .iter()
+            .filter(|(_, h)| h.adapter.stage == stage && h.adapter.is_primary)
+            .map(|(id, _)| id.clone())
+            .min()
     }
 
     /// Registers configured adapter entries for on-demand spawn and lookup by name.
@@ -913,26 +861,16 @@ impl AdapterManager {
             ));
         }
 
-        let stale = {
+        {
             let mut adapters = self.adapters.lock().unwrap();
             match adapters.get(name) {
-                Some(handle)
-                    if handle.adapter.state != AdapterState::DEAD
-                        && handle.adapter.state != AdapterState::HALT =>
-                {
+                Some(handle) if handle.is_alive() => {
                     return Ok(name.to_string());
                 }
                 Some(_) => {
                     adapters.remove(name);
-                    true
                 }
-                None => false,
-            }
-        };
-        if stale {
-            let mut stages = self.stages.lock().unwrap();
-            for ids in stages.values_mut() {
-                ids.retain(|x| x != name);
+                None => {}
             }
         }
 
@@ -959,35 +897,17 @@ impl AdapterManager {
     pub fn ensure_running(&self, name: &str, mode: SpawnMode) -> io::Result<String> {
         let name = name.trim();
         let _spawn_guard = self.spawn_lock.lock().unwrap();
-        let running = {
-            let adapters = self.adapters.lock().unwrap();
-            adapters
-                .get(name)
-                .map(|h| {
-                    h.adapter.state != AdapterState::DEAD && h.adapter.state != AdapterState::HALT
-                })
-                .unwrap_or(false)
-        };
-        if running {
-            return Ok(name.to_string());
-        }
         self.spawn_by_name_locked(name, mode)
     }
 
     /// Halts a named adapter and removes it from the active and stage registries.
     pub fn halt_adapter(&self, name: &str) -> io::Result<()> {
+        let name = name.trim();
         let exists = self.adapters.lock().unwrap().contains_key(name);
         if exists {
             self.halt(name)?;
         }
         self.adapters.lock().unwrap().remove(name);
-        {
-            let mut stages = self.stages.lock().unwrap();
-            for ids in stages.values_mut() {
-                ids.retain(|x| x != name);
-            }
-        }
-        self.pong_waiters.lock().unwrap().remove(name);
         Ok(())
     }
 
@@ -1009,7 +929,7 @@ impl AdapterManager {
                     h.adapter.stage,
                     h.adapter.state,
                     h.adapter.is_primary,
-                    h.spawn_mode,
+                    h.spec.spawn_mode,
                 )
             })
             .collect();
@@ -1018,12 +938,9 @@ impl AdapterManager {
     }
 
     fn remove_pong_waiter(&self, id: &str, waiter_id: u64) {
-        let mut waiters = self.pong_waiters.lock().unwrap();
-        if let Some(list) = waiters.get_mut(id) {
-            list.retain(|(wid, _)| *wid != waiter_id);
-            if list.is_empty() {
-                waiters.remove(id);
-            }
+        let mut adapters = self.adapters.lock().unwrap();
+        if let Some(handle) = adapters.get_mut(id) {
+            handle.pong_waiters.retain(|(wid, _)| *wid != waiter_id);
         }
     }
 
@@ -1031,12 +948,22 @@ impl AdapterManager {
     pub fn ping_id(&self, id: &str, timeout: Duration) -> io::Result<String> {
         let waiter_id = self.next_waiter_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        self.pong_waiters
-            .lock()
-            .unwrap()
-            .entry(id.to_string())
-            .or_default()
-            .push((waiter_id, tx));
+        {
+            let mut adapters = self.adapters.lock().unwrap();
+            let handle = adapters.get_mut(id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Adapter '{}' not found", id),
+                )
+            })?;
+            if handle.permanently_failed || !handle.is_alive() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("Adapter '{}' is not alive", id),
+                ));
+            }
+            handle.pong_waiters.push((waiter_id, tx));
+        }
 
         if let Err(e) = self.send_to_id(id, CoreMsg::Ping) {
             self.remove_pong_waiter(id, waiter_id);
@@ -1076,13 +1003,7 @@ impl AdapterManager {
                 let _spawn_guard = self.spawn_lock.lock().unwrap();
                 let already_running = {
                     let adapters = self.adapters.lock().unwrap();
-                    adapters
-                        .get(name)
-                        .map(|h| {
-                            h.adapter.state != AdapterState::DEAD
-                                && h.adapter.state != AdapterState::HALT
-                        })
-                        .unwrap_or(false)
+                    adapters.get(name).map(|h| h.is_alive()).unwrap_or(false)
                 };
                 if already_running {
                     return Err(io::Error::new(
@@ -1101,6 +1022,86 @@ impl AdapterManager {
         }
         result
     }
+}
+
+/// Routes a message according to adapter state and returns any message to write after unlocking.
+fn plan_send_locked(
+    id: &str,
+    handle: &mut AdapterHandle,
+    msg: CoreMsg,
+) -> io::Result<Option<CoreMsg>> {
+    match (&msg, handle.adapter.state) {
+        (CoreMsg::Ping | CoreMsg::Request { .. }, AdapterState::IDLE) => {
+            handle.last_idle_at = None;
+            Ok(Some(msg))
+        }
+        (CoreMsg::Ping | CoreMsg::Request { .. }, AdapterState::BUSY | AdapterState::LAZY) => {
+            handle.queue.push_back(msg);
+            Ok(None)
+        }
+        (CoreMsg::Ping | CoreMsg::Request { .. }, AdapterState::SUSPEND) => {
+            handle.queue.push_back(msg);
+            if !handle.resume_sent {
+                handle.resume_sent = true;
+                Ok(Some(CoreMsg::Resume))
+            } else {
+                Ok(None)
+            }
+        }
+        (CoreMsg::Suspend, AdapterState::IDLE) => {
+            handle.last_idle_at = None;
+            Ok(Some(msg))
+        }
+        (CoreMsg::Resume, AdapterState::SUSPEND) => {
+            if handle.resume_sent {
+                Ok(None)
+            } else {
+                handle.resume_sent = true;
+                Ok(Some(msg))
+            }
+        }
+        (
+            CoreMsg::Halt,
+            AdapterState::LAZY
+            | AdapterState::IDLE
+            | AdapterState::BUSY
+            | AdapterState::SUSPEND,
+        ) => {
+            handle.halting = true;
+            handle.last_idle_at = None;
+            Ok(Some(msg))
+        }
+        (_, state) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Cannot send {:?} while adapter '{}' is {:?}",
+                msg, id, state
+            ),
+        )),
+    }
+}
+
+fn spawn_output_logger<R: std::io::Read + Send + 'static>(
+    pipe: R,
+    id: String,
+    label: &'static str,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) {
+    thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            match line {
+                Ok(line) => {
+                    println!("[adapter:{}][{}] {}", id, label, line);
+                    let mut tail = tail.lock().unwrap();
+                    if tail.len() >= 20 {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line);
+                }
+                Err(_) => break,
+            }
+        }
+    });
 }
 
 fn send_via_writer(writer: &Arc<Mutex<UnixStream>>, msg: &CoreMsg) -> io::Result<()> {

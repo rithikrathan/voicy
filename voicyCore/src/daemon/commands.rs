@@ -1,6 +1,8 @@
 use std::io::Write;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use crate::adapters::interface;
 use crate::comms::ipc::{self, Sockets};
 use crate::comms::rain::RainMessage;
 use crate::comms::remote::ws_server;
@@ -408,5 +410,159 @@ pub(super) fn handle_calibrate_command(
     };
 
     let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+pub(super) fn handle_test_command(
+    line: &str,
+    adapter_manager: &interface::AdapterManager,
+    stream: &mut std::os::unix::net::UnixStream,
+) {
+    let test_cmd = line.strip_prefix("TEST:").unwrap_or(line).trim();
+    if test_cmd == "PING" {
+        println!("[voicy] Received TEST:PING command.");
+        let reply = match adapter_manager.primary_id_for_stage(interface::AdapterStage::Test) {
+            Some(id) => match adapter_manager.ping_id(&id, Duration::from_secs(10)) {
+                Ok(name) => format!("pong: {}\n", name),
+                Err(e) => format!("error: {}\n", e),
+            },
+            None => "error: no primary adapter registered for stage Test\n".to_string(),
+        };
+        let _ = stream.write_all(reply.as_bytes());
+        let _ = stream.flush();
+    } else if let Some(raw_name) = test_cmd.strip_prefix("PING:") {
+        let name = raw_name.trim();
+        println!("[voicy] Received TEST:PING:{} command.", name);
+        let reply = if name.is_empty() {
+            "error: missing adapter name\n".to_string()
+        } else {
+            match adapter_manager.ensure_running(name, interface::SpawnMode::Auxiliary) {
+                Ok(id) => match adapter_manager.ping_id(&id, Duration::from_secs(10)) {
+                    Ok(pong_name) => format!("pong: {}\n", pong_name),
+                    Err(e) => format!("error: {}\n", e),
+                },
+                Err(e) => format!("error: {}\n", e),
+            }
+        };
+        let _ = stream.write_all(reply.as_bytes());
+        let _ = stream.flush();
+    } else {
+        println!("[voicy] Unknown TEST command received: {}", test_cmd);
+        let _ = stream.write_all(b"you good bro?\n");
+    }
+}
+
+pub(super) fn handle_adapter_command(
+    parsed: &ParsedCommand,
+    adapter_manager: &interface::AdapterManager,
+    stream: &mut std::os::unix::net::UnixStream,
+) {
+    let parts: Vec<&str> = parsed.base_cmd.split(':').collect();
+    let action = parts
+        .get(2)
+        .copied()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+
+    if parts.len() == 2 && parts[1].trim().eq_ignore_ascii_case("LIST") {
+        let mut out = String::new();
+        out.push_str("registered:\n");
+        for entry in adapter_manager.list_registered() {
+            out.push_str(&format!(
+                "  {} stage={:?} enabled={} primary={} bin={}\n",
+                entry.name,
+                entry.stage,
+                entry.enabled,
+                entry.is_primary,
+                entry.bin_path.display()
+            ));
+        }
+        out.push_str("active:\n");
+        for (id, stage, state, primary, mode) in adapter_manager.list_active() {
+            out.push_str(&format!(
+                "  {} stage={:?} state={:?} primary={} mode={:?}\n",
+                id, stage, state, primary, mode
+            ));
+        }
+        let _ = stream.write_all(out.as_bytes());
+    } else if action == "START" {
+        let name = parts.get(1).copied().unwrap_or("").trim();
+        if name.is_empty() {
+            println!("[voicy] ADAPTER:START received without an adapter name");
+            let _ = stream.write_all(b"error: missing adapter name\n");
+        } else {
+            let mode_arg = parts
+                .get(3)
+                .copied()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_uppercase();
+            let mode = match mode_arg.as_str() {
+                "" | "AUXILIARY" => Some(interface::SpawnMode::Auxiliary),
+                "ONESHOT" => Some(interface::SpawnMode::OneShot),
+                _ => None,
+            };
+            match mode {
+                Some(mode) => match adapter_manager.spawn_by_name(name, mode) {
+                    Ok(_) => {
+                        println!("[voicy] Adapter '{}' started ({:?})", name, mode);
+                        let _ = stream.write_all(b"ok\n");
+                    }
+                    Err(e) => {
+                        println!("[voicy] Failed to start adapter '{}': {}", name, e);
+                        let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
+                    }
+                },
+                None => {
+                    println!(
+                        "[voicy] ADAPTER:START unknown spawn mode '{}' for '{}'",
+                        mode_arg, name
+                    );
+                    let _ = stream.write_all(b"error: unknown spawn mode\n");
+                }
+            }
+        }
+    } else if action == "STOP" {
+        let name = parts.get(1).copied().unwrap_or("").trim();
+        if name.is_empty() {
+            println!("[voicy] ADAPTER:STOP received without an adapter name");
+            let _ = stream.write_all(b"error: missing adapter name\n");
+        } else {
+            match adapter_manager.halt_adapter(name) {
+                Ok(_) => {
+                    println!("[voicy] Adapter '{}' stopped", name);
+                    let _ = stream.write_all(b"ok\n");
+                }
+                Err(e) => {
+                    println!("[voicy] Failed to stop adapter '{}': {}", name, e);
+                    let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
+                }
+            }
+        }
+    } else if action == "RELOAD" {
+        let name = parts.get(1).copied().unwrap_or("").trim();
+        if name.is_empty() {
+            println!("[voicy] ADAPTER:RELOAD received without an adapter name");
+            let _ = stream.write_all(b"error: missing adapter name\n");
+        } else {
+            match adapter_manager.reload_adapter(name) {
+                Ok(_) => {
+                    println!("[voicy] Adapter '{}' reloaded successfully", name);
+                    let _ = stream.write_all(b"ok\n");
+                }
+                Err(e) => {
+                    println!("[voicy] Failed to reload adapter '{}': {}", name, e);
+                    let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
+                }
+            }
+        }
+    } else {
+        println!(
+            "[voicy] Unknown ADAPTER action received: {}",
+            parsed.base_cmd
+        );
+        let _ = stream.write_all(b"unknown command\n");
+    }
     let _ = stream.flush();
 }

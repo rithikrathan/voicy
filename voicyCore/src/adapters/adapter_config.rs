@@ -4,12 +4,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::adapters::manager::{AdapterSpec, SpawnMode};
+use crate::adapters::manager::{
+    AdapterSpec, SpawnMode, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_FAILURES,
+};
 use crate::paths::get_adapters_config_path;
 use voicy_protocol::AdapterStage;
-
-const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 50;
-const DEFAULT_MAX_FAILURES: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,7 +31,7 @@ impl Default for AdapterEntry {
             stage: AdapterStage::Test,
             is_primary: false,
             enabled: true,
-            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT.as_secs(),
             max_failures: DEFAULT_MAX_FAILURES,
             config: serde_json::Value::Null,
         }
