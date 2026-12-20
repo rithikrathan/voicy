@@ -264,7 +264,6 @@ pub fn run_daemon(
         if reader.read_line(&mut line).is_err() {
             continue;
         }
-        drop(reader);
 
         // <question:20> this is a test
         if line.starts_with("TEST:") {
@@ -272,13 +271,8 @@ pub fn run_daemon(
             match test_cmd {
                 "PING" => {
                     println!("[voicy] Received TEST:PING command. Responding with PONG.");
-                    interface::send_message(&mut adapter_stream, "test", "ping")?;
+                    interface::send_msg(&mut adapter_stream, &interface::CoreMsg::Ping)?;
                     let _ = stream.write_all(b"Bing Bong!\n")?;
-                }
-                "CLOSE" => {
-                    println!("[voicy] Received TEST:CLOSE command. Closing connection.");
-                    interface::send_message(&mut adapter_stream, "test", "close")?;
-                    let _ = stream.write_all(b"Ney\n")?;
                 }
                 _ => {
                     println!("[voicy] Unknown TEST command received: {}", test_cmd);

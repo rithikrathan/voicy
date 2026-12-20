@@ -5,6 +5,7 @@ edition = "2021"
 license = "GPL-3.0-only"
 
 [dependencies]
+voicy_protocol = { workspace = true }
 clap = { workspace = true }
 cpal = { workspace = true }
 sherpa-rs = { workspace = true }

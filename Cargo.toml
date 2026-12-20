@@ -2,15 +2,18 @@
 resolver = "2"
 members = [
     "voicyCore",
+    "voicyProtocol",
     "voicyAdapters/*",
     "voicyRemote/src-tauri",
 ]
 default-members = [
     "voicyCore",
+    "voicyProtocol",
     "voicyAdapters/*",
 ]
 
 [workspace.dependencies]
+voicy_protocol = { path = "voicyProtocol" }
 clap = { version = "4.5", features = ["derive"] }
 cpal = "0.15"
 sherpa-rs = { version = "0.6.8", default-features = false, features = ["download-binaries"] }
