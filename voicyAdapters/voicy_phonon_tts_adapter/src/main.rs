@@ -427,6 +427,7 @@ impl Drop for ActiveRequestGuard {
 
 enum WorkerTask {
     Preload,
+    Unload,
     Ping,
     RequestText {
         req_id: u64,
@@ -803,6 +804,13 @@ fn run_worker(ctx: WorkerContext, rx: Receiver<WorkerTask>) {
             break;
         }
 
+        if matches!(task, WorkerTask::Unload) {
+            if lock(&ctx.adapter).state == AdapterState::SUSPEND {
+                *lock(&ctx.loaded) = None;
+            }
+            continue;
+        }
+
         if let Err(e) = transition_busy(&ctx.adapter, &ctx.writer) {
             eprintln!(
                 "[phonon_tts:{}] failed to transition to BUSY: {}",
@@ -812,6 +820,7 @@ fn run_worker(ctx: WorkerContext, rx: Receiver<WorkerTask>) {
 
         let outcome = match task {
             WorkerTask::Preload => preload_model(&ctx),
+            WorkerTask::Unload => TaskOutcome::Completed,
             WorkerTask::Ping => {
                 if let Err(e) = send_adapter(
                     &ctx.writer,
@@ -964,7 +973,7 @@ fn main() -> io::Result<()> {
                     AdapterState::SUSPEND,
                 ) {
                     Ok(true) => {
-                        *lock(&loaded) = None;
+                        let _ = task_tx.send(WorkerTask::Unload);
                     }
                     Ok(false) => {}
                     Err(e) => {
