@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use crate::adapters::adapter_config::AdapterEntry;
 use voicy_protocol::{
-    recv_msg, send_msg, Adapter, AdapterMsg, AdapterStage, AdapterState, CoreMsg,
+    recv_adapter_msg, send_core_msg, Adapter, AdapterMsg, AdapterStage, AdapterState, AudioFrame,
+    CoreMsg, FLAG_STREAM_CHUNK, FLAG_STREAM_END,
 };
 
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
@@ -21,6 +22,20 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HALT_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const STREAM_CHANNEL_CAPACITY: usize = 32;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResponseEvent {
+    Chunk(AdapterMsg),
+    Done(AdapterMsg),
+    Err(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaltAfter {
+    AfterStream,
+    AfterPlayback,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnMode {
@@ -67,7 +82,7 @@ pub struct AdapterHandle {
     spec: AdapterSpec,
     child: Child,
     writer: Arc<Mutex<UnixStream>>,
-    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>,
+    pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>>,
     queue: VecDeque<CoreMsg>,
     output_tail: Arc<Mutex<VecDeque<String>>>,
     next_req_id: u64,
@@ -87,12 +102,15 @@ impl AdapterHandle {
 
     /// Fails all pending request and pong waiters, dropping their senders.
     pub fn fail_waiters(&mut self, reason: &str) {
-        let mut pending = self.pending.lock().unwrap();
-        for (_, tx) in pending.drain() {
-            let _ = tx.send(Err(reason.to_string()));
-        }
+        let waiters: Vec<mpsc::SyncSender<ResponseEvent>> = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.drain().map(|(_, tx)| tx).collect()
+        };
         self.pong_waiters.clear();
         self.queue.clear();
+        for tx in waiters {
+            let _ = tx.try_send(ResponseEvent::Err(reason.to_string()));
+        }
     }
 }
 
@@ -261,7 +279,7 @@ impl AdapterManager {
             stream.set_read_timeout(Some(DEFAULT_ACCEPT_TIMEOUT))?;
             let reader_stream = stream.try_clone()?;
             let mut reader = BufReader::new(reader_stream);
-            let hello = recv_msg(&mut reader)?;
+            let hello: Option<AdapterMsg> = recv_adapter_msg(&mut reader)?;
             stream.set_read_timeout(None)?;
             match hello {
                 Some(AdapterMsg::Hello { id, stage }) => Ok((stream, reader, id, stage)),
@@ -308,11 +326,11 @@ impl AdapterManager {
         id: String,
         instance_id: u64,
         mut reader: BufReader<UnixStream>,
-        pending: Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>,
+        pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>>,
     ) {
         let manager = self.clone();
         thread::spawn(move || loop {
-            let msg: Option<AdapterMsg> = match recv_msg(&mut reader) {
+            let msg: Option<AdapterMsg> = match recv_adapter_msg(&mut reader) {
                 Ok(m) => m,
                 Err(e) => {
                     println!("[voicy] Adapter '{}' read error: {}", id, e);
@@ -326,6 +344,17 @@ impl AdapterManager {
                 manager.handle_adapter_dead(&id, instance_id);
                 break;
             };
+
+            let response_meta = match &msg {
+                AdapterMsg::ResponseText { req_id, flags, .. }
+                | AdapterMsg::ResponseAudio { req_id, flags, .. }
+                | AdapterMsg::ResponseJson { req_id, flags, .. } => Some((*req_id, *flags)),
+                _ => None,
+            };
+            if let Some((req_id, flags)) = response_meta {
+                deliver_response(&pending, req_id, flags, msg);
+                continue;
+            }
 
             match msg {
                 AdapterMsg::Hello { .. } => {
@@ -352,28 +381,26 @@ impl AdapterManager {
                         let _ = tx.send(name.clone());
                     }
                 }
-                AdapterMsg::Response {
-                    id: req_id,
-                    payload,
-                } => {
-                    if let Some(tx) = pending.lock().unwrap().remove(&req_id) {
-                        let _ = tx.send(Ok(payload));
-                    }
-                }
                 AdapterMsg::Error {
-                    id: req_id,
+                    req_id,
                     message,
+                    ..
                 } => {
                     println!(
                         "[voicy] Adapter '{}' error (req {:?}): {}",
                         id, req_id, message
                     );
-                    if let Some(req_id) = req_id {
-                        if let Some(tx) = pending.lock().unwrap().remove(&req_id) {
-                            let _ = tx.send(Err(message));
-                        }
+                    let tx = {
+                        let mut pending = pending.lock().unwrap();
+                        req_id.and_then(|rid| pending.remove(&rid))
+                    };
+                    if let Some(tx) = tx {
+                        let _ = tx.send(ResponseEvent::Err(message));
                     }
                 }
+                AdapterMsg::ResponseText { .. }
+                | AdapterMsg::ResponseAudio { .. }
+                | AdapterMsg::ResponseJson { .. } => unreachable!(),
             }
         });
     }
@@ -609,66 +636,196 @@ impl AdapterManager {
         self.send_to_id(&id, msg)
     }
 
-    /// Sends a correlated Request to a specific adapter ID and waits for its response or timeout.
-    pub fn send_request_to_id(
+    /// Registers a streaming request and sends it to a specific adapter ID.
+    pub fn request_stream_id(
         &self,
         id: &str,
-        payload: Value,
-        timeout: Duration,
-    ) -> Result<Value, String> {
+        mut msg: CoreMsg,
+    ) -> io::Result<(u64, mpsc::Receiver<ResponseEvent>)> {
+        if !msg.is_request() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "request_stream_id requires a request message",
+            ));
+        }
+
         let (req_id, rx, pending, action) = {
             let mut adapters = self.adapters.lock().unwrap();
-            let handle = adapters
-                .get_mut(id)
-                .ok_or_else(|| format!("Adapter '{}' not found", id))?;
+            let handle = adapters.get_mut(id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Adapter '{}' not found", id),
+                )
+            })?;
 
             if handle.permanently_failed {
-                return Err(format!("Adapter '{}' permanently failed", id));
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("Adapter '{}' permanently failed", id),
+                ));
             }
             if !handle.is_alive() {
-                return Err(format!("Adapter '{}' is not running", id));
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("Adapter '{}' is not running", id),
+                ));
             }
 
             let req_id = handle.next_req_id;
             handle.next_req_id += 1;
-            let (tx, rx) = mpsc::channel();
+            msg.set_req_id(req_id);
+            let (tx, rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
             let pending = Arc::clone(&handle.pending);
             pending.lock().unwrap().insert(req_id, tx);
-            let msg = CoreMsg::Request { id: req_id, payload };
             let planned = match plan_send_locked(id, handle, msg) {
                 Ok(planned) => planned,
                 Err(e) => {
                     pending.lock().unwrap().remove(&req_id);
-                    return Err(e.to_string());
+                    return Err(e);
                 }
             };
-            let action = planned.map(|msg| {
-                (
-                    Arc::clone(&handle.writer),
-                    handle.instance_id,
-                    msg,
-                )
-            });
+            let action = planned.map(|msg| (Arc::clone(&handle.writer), handle.instance_id, msg));
             (req_id, rx, pending, action)
         };
 
         if let Some((writer, instance_id, msg)) = action {
             if let Err(e) = self.write_planned(id, instance_id, &writer, msg) {
                 pending.lock().unwrap().remove(&req_id);
-                return Err(e.to_string());
+                return Err(e);
             }
         }
 
-        match rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(_) => {
-                pending.lock().unwrap().remove(&req_id);
-                Err(format!("Request {} to adapter '{}' timed out", req_id, id))
+        Ok((req_id, rx))
+    }
+
+    /// Registers and sends a streaming RequestText to a specific adapter ID.
+    pub fn request_text_stream(
+        &self,
+        id: &str,
+        text: impl Into<String>,
+        meta: Option<Value>,
+    ) -> io::Result<(u64, mpsc::Receiver<ResponseEvent>)> {
+        self.request_stream_id(
+            id,
+            CoreMsg::RequestText {
+                req_id: 0,
+                text: text.into(),
+                meta,
+            },
+        )
+    }
+
+    /// Registers and sends a streaming RequestAudio to a specific adapter ID.
+    pub fn request_audio_stream(
+        &self,
+        id: &str,
+        audio: AudioFrame,
+        meta: Option<Value>,
+    ) -> io::Result<(u64, mpsc::Receiver<ResponseEvent>)> {
+        self.request_stream_id(
+            id,
+            CoreMsg::RequestAudio {
+                req_id: 0,
+                audio,
+                meta,
+            },
+        )
+    }
+
+    /// Registers and sends a streaming RequestJson to a specific adapter ID.
+    pub fn request_json_stream(
+        &self,
+        id: &str,
+        payload: Value,
+    ) -> io::Result<(u64, mpsc::Receiver<ResponseEvent>)> {
+        self.request_stream_id(
+            id,
+            CoreMsg::RequestJson {
+                req_id: 0,
+                payload,
+            },
+        )
+    }
+
+    fn remove_pending(&self, id: &str, req_id: u64) {
+        let pending = {
+            let adapters = self.adapters.lock().unwrap();
+            adapters.get(id).map(|handle| Arc::clone(&handle.pending))
+        };
+        if let Some(pending) = pending {
+            pending.lock().unwrap().remove(&req_id);
+        }
+    }
+
+    /// Wraps a streaming request, draining chunks until the final Done response.
+    pub fn request_id(
+        &self,
+        id: &str,
+        msg: CoreMsg,
+        timeout: Duration,
+    ) -> Result<AdapterMsg, String> {
+        let (req_id, rx) = self.request_stream_id(id, msg).map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) if !remaining.is_zero() => remaining,
+                _ => {
+                    let _ = self.cancel_request(id, req_id);
+                    self.remove_pending(id, req_id);
+                    return Err(format!(
+                        "Request {} to adapter '{}' timed out",
+                        req_id, id
+                    ));
+                }
+            };
+            match rx.recv_timeout(remaining) {
+                Ok(ResponseEvent::Chunk(_)) => continue,
+                Ok(ResponseEvent::Done(msg)) => return Ok(msg),
+                Ok(ResponseEvent::Err(e)) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.cancel_request(id, req_id);
+                    self.remove_pending(id, req_id);
+                    return Err(format!(
+                        "Request {} to adapter '{}' timed out",
+                        req_id, id
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.remove_pending(id, req_id);
+                    return Err(format!(
+                        "Request {} to adapter '{}' disconnected",
+                        req_id, id
+                    ));
+                }
             }
         }
     }
 
-    /// Sends a correlated Request to the primary adapter for the given stage.
+    /// Sends a correlated RequestJson to a specific adapter ID and waits for its response or timeout.
+    pub fn send_request_to_id(
+        &self,
+        id: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let response = self.request_id(
+            id,
+            CoreMsg::RequestJson {
+                req_id: 0,
+                payload,
+            },
+            timeout,
+        )?;
+        match response {
+            AdapterMsg::ResponseJson { payload, .. } => Ok(payload),
+            other => Err(format!(
+                "Unexpected response type from adapter '{}': {:?}",
+                id, other
+            )),
+        }
+    }
+
+    /// Sends a correlated RequestJson to the primary adapter for the given stage.
     pub fn send_request_to_stage(
         &self,
         stage: AdapterStage,
@@ -679,6 +836,11 @@ impl AdapterManager {
             .primary_id_for_stage(stage)
             .ok_or_else(|| format!("No adapter registered for stage {:?}", stage))?;
         self.send_request_to_id(&id, payload, timeout)
+    }
+
+    /// Sends Cancel directly to an adapter without queuing behind a BUSY request.
+    pub fn cancel_request(&self, id: &str, req_id: u64) -> io::Result<()> {
+        self.send_to_id(id, CoreMsg::Cancel { req_id })
     }
 
     /// Requests an IDLE adapter to release resources and transition to SUSPEND.
@@ -726,11 +888,29 @@ impl AdapterManager {
 
     /// Gracefully halts an adapter subprocess, killing it if it does not exit before the timeout.
     pub fn halt(&self, id: &str) -> io::Result<()> {
+        self.halt_checked(id, None)
+    }
+
+    /// Halts an adapter only if the given instance is still the active one.
+    pub fn halt_adapter_instance(&self, id: &str, instance_id: u64) -> io::Result<()> {
+        self.halt_checked(id, Some(instance_id))
+    }
+
+    fn halt_checked(&self, id: &str, expected_instance: Option<u64>) -> io::Result<()> {
         let writer = {
             let mut adapters = self.adapters.lock().unwrap();
             let Some(handle) = adapters.get_mut(id) else {
                 return Ok(());
             };
+            if let Some(expected) = expected_instance {
+                if handle.instance_id != expected {
+                    println!(
+                        "[voicy] Skipping halt for adapter '{}' (instance {} is no longer active)",
+                        id, expected
+                    );
+                    return Ok(());
+                }
+            }
             handle.halting = true;
             handle.last_idle_at = None;
             Arc::clone(&handle.writer)
@@ -745,6 +925,11 @@ impl AdapterManager {
                 let Some(handle) = adapters.get_mut(id) else {
                     return Ok(());
                 };
+                if let Some(expected) = expected_instance {
+                    if handle.instance_id != expected {
+                        return Ok(());
+                    }
+                }
                 match handle.child.try_wait()? {
                     Some(_) => {
                         handle.adapter.state = AdapterState::HALT;
@@ -761,10 +946,15 @@ impl AdapterManager {
             if Instant::now() >= deadline {
                 let mut adapters = self.adapters.lock().unwrap();
                 if let Some(handle) = adapters.get_mut(id) {
-                    let _ = handle.child.kill();
-                    let _ = handle.child.wait();
-                    handle.adapter.state = AdapterState::DEAD;
-                    handle.resume_sent = false;
+                    if expected_instance
+                        .map(|expected| handle.instance_id == expected)
+                        .unwrap_or(true)
+                    {
+                        let _ = handle.child.kill();
+                        let _ = handle.child.wait();
+                        handle.adapter.state = AdapterState::DEAD;
+                        handle.resume_sent = false;
+                    }
                 }
                 break;
             }
@@ -774,7 +964,12 @@ impl AdapterManager {
         {
             let mut adapters = self.adapters.lock().unwrap();
             if let Some(handle) = adapters.get_mut(id) {
-                handle.fail_waiters("adapter halted");
+                if expected_instance
+                    .map(|expected| handle.instance_id == expected)
+                    .unwrap_or(true)
+                {
+                    handle.fail_waiters("adapter halted");
+                }
             }
         }
         Ok(())
@@ -1020,38 +1215,92 @@ impl AdapterManager {
         }
     }
 
-    /// Spawns an adapter in one-shot mode, sends a single Request, and halts it afterward.
+    /// Spawns an adapter in one-shot mode, sends a single RequestJson, and halts it afterward.
     pub fn request_oneshot(
         &self,
         name: &str,
         payload: Value,
         timeout: Duration,
     ) -> io::Result<Value> {
-        let name = name.trim();
-        let mut spawned = false;
-        let result = (|| -> io::Result<Value> {
-            {
-                let _spawn_guard = self.spawn_lock.lock().unwrap();
-                let already_running = {
-                    let adapters = self.adapters.lock().unwrap();
-                    adapters.get(name).map(|h| h.is_alive()).unwrap_or(false)
-                };
-                if already_running {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!("Adapter '{}' is already running", name),
-                    ));
-                }
-                self.spawn_by_name_locked(name, SpawnMode::OneShot)?;
-                spawned = true;
-            }
-            self.send_request_to_id(name, payload, timeout)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
-        })();
-        if spawned {
-            let _ = self.halt_adapter(name);
+        let (response, _instance_id) = self.request_oneshot_with_halt_after(
+            name,
+            CoreMsg::RequestJson {
+                req_id: 0,
+                payload,
+            },
+            timeout,
+            HaltAfter::AfterStream,
+        )?;
+        match response {
+            AdapterMsg::ResponseJson { payload, .. } => Ok(payload),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Unexpected response from one-shot adapter '{}': {:?}",
+                    name, other
+                ),
+            )),
         }
-        result
+    }
+
+    /// Spawns an adapter in one-shot mode, sends a request, and applies the halt policy.
+    /// Returns the final response and the spawned instance id so `AfterPlayback` callers
+    /// can later call `halt_adapter_instance`.
+    pub fn request_oneshot_with_halt_after(
+        &self,
+        name: &str,
+        msg: CoreMsg,
+        timeout: Duration,
+        halt_after: HaltAfter,
+    ) -> io::Result<(AdapterMsg, u64)> {
+        let name = name.trim();
+        let instance_id = {
+            let _spawn_guard = self.spawn_lock.lock().unwrap();
+            let already_running = {
+                let adapters = self.adapters.lock().unwrap();
+                adapters.get(name).map(|h| h.is_alive()).unwrap_or(false)
+            };
+            if already_running {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Adapter '{}' is already running", name),
+                ));
+            }
+            self.spawn_by_name_locked(name, SpawnMode::OneShot)?;
+            let adapters = self.adapters.lock().unwrap();
+            adapters
+                .get(name)
+                .map(|h| h.instance_id)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("Adapter '{}' disappeared after spawn", name),
+                    )
+                })?
+        };
+
+        match self.request_id(name, msg, timeout) {
+            Ok(final_msg) => {
+                if halt_after == HaltAfter::AfterStream {
+                    if let Err(e) = self.halt_adapter_instance(name, instance_id) {
+                        println!(
+                            "[voicy] Failed to halt one-shot adapter '{}' (instance {}): {}",
+                            name, instance_id, e
+                        );
+                    }
+                }
+                Ok((final_msg, instance_id))
+            }
+            Err(e) => {
+                if let Err(he) = self.halt_adapter_instance(name, instance_id) {
+                    println!(
+                        "[voicy] Failed to halt one-shot adapter '{}' (instance {}) after error: {}",
+                        name, instance_id, he
+                    );
+                }
+                Err(io::Error::new(io::ErrorKind::Other, e))
+            }
+        }
     }
 }
 
@@ -1062,15 +1311,33 @@ fn plan_send_locked(
     msg: CoreMsg,
 ) -> io::Result<Option<CoreMsg>> {
     match (&msg, handle.adapter.state) {
-        (CoreMsg::Ping | CoreMsg::Request { .. }, AdapterState::IDLE) => {
+        (
+            CoreMsg::Ping
+            | CoreMsg::RequestText { .. }
+            | CoreMsg::RequestAudio { .. }
+            | CoreMsg::RequestJson { .. },
+            AdapterState::IDLE,
+        ) => {
             handle.last_idle_at = None;
             Ok(Some(msg))
         }
-        (CoreMsg::Ping | CoreMsg::Request { .. }, AdapterState::BUSY | AdapterState::LAZY) => {
+        (
+            CoreMsg::Ping
+            | CoreMsg::RequestText { .. }
+            | CoreMsg::RequestAudio { .. }
+            | CoreMsg::RequestJson { .. },
+            AdapterState::BUSY | AdapterState::LAZY,
+        ) => {
             handle.queue.push_back(msg);
             Ok(None)
         }
-        (CoreMsg::Ping | CoreMsg::Request { .. }, AdapterState::SUSPEND) => {
+        (
+            CoreMsg::Ping
+            | CoreMsg::RequestText { .. }
+            | CoreMsg::RequestAudio { .. }
+            | CoreMsg::RequestJson { .. },
+            AdapterState::SUSPEND,
+        ) => {
             handle.queue.push_back(msg);
             if !handle.resume_sent {
                 handle.resume_sent = true;
@@ -1079,6 +1346,14 @@ fn plan_send_locked(
                 Ok(None)
             }
         }
+        (
+            CoreMsg::Cancel { .. },
+            AdapterState::IDLE | AdapterState::BUSY | AdapterState::SUSPEND,
+        ) => Ok(Some(msg)),
+        (
+            CoreMsg::Cancel { .. },
+            AdapterState::LAZY | AdapterState::HALT | AdapterState::DEAD,
+        ) => Ok(None),
         (CoreMsg::Suspend, AdapterState::IDLE) => {
             handle.last_idle_at = None;
             Ok(Some(msg))
@@ -1135,7 +1410,35 @@ fn spawn_output_logger<R: std::io::Read + Send + 'static>(
     });
 }
 
+fn deliver_response(
+    pending: &Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>>,
+    req_id: u64,
+    flags: u8,
+    msg: AdapterMsg,
+) {
+    let is_chunk = flags & FLAG_STREAM_CHUNK != 0 && flags & FLAG_STREAM_END == 0;
+    let (tx, event) = {
+        let mut map = pending.lock().unwrap();
+        let tx = if is_chunk {
+            map.get(&req_id).cloned()
+        } else {
+            map.remove(&req_id)
+        };
+        let event = if is_chunk {
+            ResponseEvent::Chunk(msg)
+        } else {
+            ResponseEvent::Done(msg)
+        };
+        (tx, event)
+    };
+    if let Some(tx) = tx {
+        if tx.send(event).is_err() && is_chunk {
+            pending.lock().unwrap().remove(&req_id);
+        }
+    }
+}
+
 fn send_via_writer(writer: &Arc<Mutex<UnixStream>>, msg: &CoreMsg) -> io::Result<()> {
     let mut guard = writer.lock().unwrap();
-    send_msg(&mut *guard, msg)
+    send_core_msg(&mut *guard, msg)
 }

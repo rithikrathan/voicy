@@ -2,7 +2,7 @@ use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use voicy_protocol::{
-    recv_msg, send_msg, Adapter, AdapterMsg, AdapterStage, AdapterState, CoreMsg,
+    recv_core_msg, send_adapter_msg, Adapter, AdapterMsg, AdapterStage, AdapterState, CoreMsg,
 };
 
 fn ping(name: &str) {
@@ -34,7 +34,7 @@ fn main() -> io::Result<()> {
     let mut write_stream = UnixStream::connect(get_runtime_dir().join("voicyAdapter.sock"))?;
     let mut reader = BufReader::new(write_stream.try_clone()?);
 
-    send_msg(
+    send_adapter_msg(
         &mut write_stream,
         &AdapterMsg::Hello {
             id: template_adapter.id.clone(),
@@ -44,7 +44,7 @@ fn main() -> io::Result<()> {
     template_adapter.transition(AdapterState::IDLE, &mut write_stream)?;
 
     loop {
-        let msg: Option<CoreMsg> = match recv_msg(&mut reader) {
+        let msg: Option<CoreMsg> = match recv_core_msg(&mut reader) {
             Ok(msg) => msg,
             Err(e) => {
                 eprintln!("Invalid message: {}", e);
@@ -60,7 +60,7 @@ fn main() -> io::Result<()> {
             CoreMsg::Ping => {
                 template_adapter.transition(AdapterState::BUSY, &mut write_stream)?;
                 ping(&name);
-                send_msg(&mut write_stream, &AdapterMsg::Pong { name: name.clone() })?;
+                send_adapter_msg(&mut write_stream, &AdapterMsg::Pong { name: name.clone() })?;
                 println!("[template:{}] pong", name);
                 template_adapter.transition(AdapterState::IDLE, &mut write_stream)?;
             }
@@ -77,12 +77,18 @@ fn main() -> io::Result<()> {
                 template_adapter.transition(AdapterState::IDLE, &mut write_stream)?;
             }
             CoreMsg::Init { .. } => {}
-            CoreMsg::Request { id, .. } => {
+            CoreMsg::Cancel { req_id } => {
+                println!("[template:{}] cancel ignored for req {}", name, req_id);
+            }
+            CoreMsg::RequestText { req_id, .. }
+            | CoreMsg::RequestAudio { req_id, .. }
+            | CoreMsg::RequestJson { req_id, .. } => {
                 template_adapter.transition(AdapterState::BUSY, &mut write_stream)?;
-                send_msg(
+                send_adapter_msg(
                     &mut write_stream,
                     &AdapterMsg::Error {
-                        id: Some(id),
+                        req_id: Some(req_id),
+                        code: 1,
                         message: "Unsupported request on template adapter".to_string(),
                     },
                 )?;
