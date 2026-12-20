@@ -1078,16 +1078,17 @@ impl AdapterManager {
 
     /// Returns the active primary adapter ID and registered entry for a stage, if any.
     pub fn active_entry_for_stage(&self, stage: AdapterStage) -> Option<(String, AdapterEntry)> {
-        let primary_id = self
+        let primary_id = self.primary_id_for_stage(stage)?;
+        let alive = self
             .adapters
             .lock()
             .unwrap()
-            .iter()
-            .filter(|(_, h)| {
-                h.adapter.stage == stage && h.adapter.is_primary && h.is_alive()
-            })
-            .map(|(id, _)| id.clone())
-            .min()?;
+            .get(&primary_id)
+            .map(|h| h.is_alive())
+            .unwrap_or(false);
+        if !alive {
+            return None;
+        }
         let entry = self.entry_by_name(&primary_id)?;
         Some((primary_id, entry))
     }

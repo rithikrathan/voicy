@@ -427,6 +427,10 @@ impl PlaybackService {
         self.inner.job_counter.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    pub fn active_job_id(&self) -> u64 {
+        self.inner.active_job_id.load(Ordering::SeqCst)
+    }
+
     pub fn enqueue_pcm(&self, id: u64, samples: Vec<f32>, sample_rate: u32, volume: Option<f32>) {
         let _ = self.inner.playback_tx.send(PlaybackJob::Buffer {
             id,

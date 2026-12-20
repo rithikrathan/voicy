@@ -4,7 +4,7 @@ use crate::adapters::adapter_config::AdapterEntry;
 use crate::adapters::manager::{AdapterManager, HaltAfter, ResponseEvent, SpawnMode};
 use crate::stt;
 use crate::tts;
-use crate::tts::playback::PlaybackService;
+use crate::tts::playback::{PlaybackService, StreamPlaybackHandle};
 use crate::tts::TtsEngine;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,26 +62,52 @@ fn timeout_for_entry(entry: &AdapterEntry) -> Duration {
 }
 
 struct ActiveTtsGuard {
-    active: Arc<Mutex<Vec<(String, u64)>>>,
+    active: Arc<Mutex<Vec<(u64, String, u64)>>>,
+    job_id: u64,
     id: String,
     req_id: u64,
 }
 
 impl ActiveTtsGuard {
-    fn new(active: Arc<Mutex<Vec<(String, u64)>>>, id: String, req_id: u64) -> Self {
+    fn new(
+        active: Arc<Mutex<Vec<(u64, String, u64)>>>,
+        job_id: u64,
+        id: String,
+        req_id: u64,
+    ) -> Self {
         active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push((id.clone(), req_id));
-        Self { active, id, req_id }
+            .push((job_id, id.clone(), req_id));
+        Self {
+            active,
+            job_id,
+            id,
+            req_id,
+        }
     }
 }
 
 impl Drop for ActiveTtsGuard {
     fn drop(&mut self) {
         let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        active.retain(|(id, req_id)| !(id == &self.id && *req_id == self.req_id));
+        active.retain(|(job_id, id, req_id)| {
+            !(*job_id == self.job_id && id == &self.id && *req_id == self.req_id)
+        });
     }
+}
+
+fn select_active_tts_request(
+    active: &[(u64, String, u64)],
+    active_job_id: u64,
+) -> Option<(String, u64)> {
+    if active_job_id == 0 {
+        return None;
+    }
+    active
+        .iter()
+        .find(|(job_id, _, _)| *job_id == active_job_id)
+        .map(|(_, id, req_id)| (id.clone(), *req_id))
 }
 
 struct ActiveSttGuard {
@@ -376,7 +402,7 @@ pub struct PipelineRouter {
     manager: AdapterManager,
     playback: PlaybackService,
     active_stt: Arc<Mutex<Option<(String, u64)>>>,
-    active_tts: Arc<Mutex<Vec<(String, u64)>>>,
+    active_tts: Arc<Mutex<Vec<(u64, String, u64)>>>,
 }
 
 impl PipelineRouter {
@@ -577,9 +603,24 @@ impl PipelineRouter {
             "is_btw": is_btw,
             "target": target,
         });
-        if let Err(e) = request_json_adapter(&self.manager, &id, payload, timeout_for_entry(&entry))
+        let manager = self.manager.clone();
+        let timeout = timeout_for_entry(&entry);
+        let dispatch_id = id.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("dispatch-adapter".to_string())
+            .spawn(move || {
+                if let Err(e) = request_json_adapter(&manager, &dispatch_id, payload, timeout) {
+                    println!(
+                        "[voicy] [pipeline] Dispatch adapter '{}' failed: {}",
+                        dispatch_id, e
+                    );
+                }
+            })
         {
-            println!("[voicy] [pipeline] Dispatch adapter '{}' failed: {}", id, e);
+            println!(
+                "[voicy] [pipeline] Failed to spawn Dispatch adapter '{}' thread: {}",
+                id, e
+            );
         }
     }
 
@@ -693,8 +734,13 @@ impl PipelineRouter {
             (req_id, None, rx)
         };
 
-        let active_guard =
-            ActiveTtsGuard::new(Arc::clone(&self.active_tts), adapter_name.clone(), req_id);
+        let job_id = self.playback.next_job_id();
+        let active_guard = ActiveTtsGuard::new(
+            Arc::clone(&self.active_tts),
+            job_id,
+            adapter_name.clone(),
+            req_id,
+        );
         let manager = self.manager.clone();
         let playback = self.playback.clone();
         let halt_for_error = halt_instance.clone();
@@ -704,6 +750,7 @@ impl PipelineRouter {
                 run_tts_stream(
                     manager,
                     playback,
+                    job_id,
                     active_guard,
                     adapter_name,
                     req_id,
@@ -739,13 +786,12 @@ impl PipelineRouter {
     }
 
     pub fn cancel_tts_current(&self) {
-        let active = self
-            .active_tts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last()
-            .cloned();
-        if let Some((id, req_id)) = active {
+        let active_job_id = self.playback.active_job_id();
+        let selected = {
+            let active = self.active_tts.lock().unwrap_or_else(|e| e.into_inner());
+            select_active_tts_request(&active, active_job_id)
+        };
+        if let Some((id, req_id)) = selected {
             if let Err(e) = self.manager.cancel_request(&id, req_id) {
                 println!(
                     "[voicy] [pipeline] Failed to cancel TTS request {} on '{}': {}",
@@ -756,12 +802,12 @@ impl PipelineRouter {
     }
 
     pub fn cancel_tts_all(&self) {
-        let active: Vec<(String, u64)> = self
+        let active: Vec<(u64, String, u64)> = self
             .active_tts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        for (id, req_id) in active {
+        for (_, id, req_id) in active {
             if let Err(e) = self.manager.cancel_request(&id, req_id) {
                 println!(
                     "[voicy] [pipeline] Failed to cancel TTS request {} on '{}': {}",
@@ -805,10 +851,42 @@ fn apply_audio_postprocess(
     }
 }
 
+fn forward_tts_audio(
+    manager: &AdapterManager,
+    audio_postprocess: &Option<(String, AdapterEntry)>,
+    handle: &StreamPlaybackHandle,
+    adapter_id: &str,
+    req_id: u64,
+    audio: &voicy_protocol::AudioFrame,
+) {
+    match decode_pcm_mono(&audio.samples, audio.channels, audio.format) {
+        Ok(samples) => {
+            if samples.is_empty() {
+                return;
+            }
+            let samples = apply_audio_postprocess(
+                manager,
+                audio_postprocess,
+                samples,
+                audio.sample_rate,
+                adapter_id,
+            );
+            handle.push_chunk(samples, audio.sample_rate);
+        }
+        Err(e) => {
+            println!(
+                "[voicy] [pipeline] Failed to decode TTS chunk from '{}' (req {}): {}",
+                adapter_id, req_id, e
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_tts_stream(
     manager: AdapterManager,
     playback: PlaybackService,
+    job_id: u64,
     _active_guard: ActiveTtsGuard,
     adapter_id: String,
     req_id: u64,
@@ -818,7 +896,6 @@ fn run_tts_stream(
     skip_stages: Vec<AdapterStage>,
 ) {
     let (done_tx, done_rx) = mpsc::channel();
-    let job_id = playback.next_job_id();
     let handle = playback.begin_stream(job_id, volume, Some(done_tx));
 
     let audio_postprocess = if skip_stages.contains(&AdapterStage::AudioPostprocess) {
@@ -828,46 +905,30 @@ fn run_tts_stream(
     };
 
     loop {
-        match rx.recv() {
+        if playback.is_cancelled(job_id) {
+            let _ = manager.cancel_request(&adapter_id, req_id);
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(40)) {
             Ok(ResponseEvent::Chunk(AdapterMsg::ResponseAudio { audio, .. })) => {
-                match decode_pcm_mono(&audio.samples, audio.channels, audio.format) {
-                    Ok(samples) => {
-                        let samples = apply_audio_postprocess(
-                            &manager,
-                            &audio_postprocess,
-                            samples,
-                            audio.sample_rate,
-                            &adapter_id,
-                        );
-                        handle.push_chunk(samples, audio.sample_rate);
-                    }
-                    Err(e) => {
-                        println!(
-                            "[voicy] [pipeline] Failed to decode TTS chunk from '{}' (req {}): {}",
-                            adapter_id, req_id, e
-                        );
-                    }
-                }
+                forward_tts_audio(
+                    &manager,
+                    &audio_postprocess,
+                    &handle,
+                    &adapter_id,
+                    req_id,
+                    &audio,
+                );
             }
             Ok(ResponseEvent::Done(AdapterMsg::ResponseAudio { audio, .. })) => {
-                match decode_pcm_mono(&audio.samples, audio.channels, audio.format) {
-                    Ok(samples) => {
-                        let samples = apply_audio_postprocess(
-                            &manager,
-                            &audio_postprocess,
-                            samples,
-                            audio.sample_rate,
-                            &adapter_id,
-                        );
-                        handle.push_chunk(samples, audio.sample_rate);
-                    }
-                    Err(e) => {
-                        println!(
-                            "[voicy] [pipeline] Failed to decode final TTS chunk from '{}' (req {}): {}",
-                            adapter_id, req_id, e
-                        );
-                    }
-                }
+                forward_tts_audio(
+                    &manager,
+                    &audio_postprocess,
+                    &handle,
+                    &adapter_id,
+                    req_id,
+                    &audio,
+                );
                 break;
             }
             Ok(ResponseEvent::Err(e)) => {
@@ -890,7 +951,8 @@ fn run_tts_stream(
                     adapter_id, req_id, other
                 );
             }
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
@@ -1013,11 +1075,34 @@ mod tests {
 
     #[test]
     fn active_tts_guard_clears_only_its_request() {
-        let active = Arc::new(Mutex::new(vec![("a".to_string(), 2)]));
+        let active = Arc::new(Mutex::new(vec![(7, "a".to_string(), 2)]));
         {
-            let _guard = ActiveTtsGuard::new(Arc::clone(&active), "a".to_string(), 1);
+            let _guard = ActiveTtsGuard::new(Arc::clone(&active), 3, "a".to_string(), 1);
             assert_eq!(active.lock().unwrap().len(), 2);
         }
-        assert_eq!(*active.lock().unwrap(), vec![("a".to_string(), 2)]);
+        assert_eq!(*active.lock().unwrap(), vec![(7, "a".to_string(), 2)]);
+    }
+
+    #[test]
+    fn cancel_tts_current_selects_matching_job_id() {
+        let active = vec![
+            (5, "first".to_string(), 10),
+            (7, "second".to_string(), 20),
+            (9, "third".to_string(), 30),
+        ];
+        assert_eq!(
+            select_active_tts_request(&active, 5),
+            Some(("first".to_string(), 10))
+        );
+        assert_eq!(
+            select_active_tts_request(&active, 7),
+            Some(("second".to_string(), 20))
+        );
+        assert_eq!(
+            select_active_tts_request(&active, 9),
+            Some(("third".to_string(), 30))
+        );
+        assert_eq!(select_active_tts_request(&active, 8), None);
+        assert_eq!(select_active_tts_request(&active, 0), None);
     }
 }
