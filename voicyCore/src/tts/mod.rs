@@ -1,6 +1,8 @@
 //! Text-to-Speech (TTS) engine traits and factory.
 
 pub mod engine;
+pub mod playback;
+pub mod preprocess;
 
 use std::path::Path;
 use std::sync::Arc;
