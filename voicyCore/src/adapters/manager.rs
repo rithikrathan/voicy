@@ -840,7 +840,51 @@ impl AdapterManager {
 
     /// Sends Cancel directly to an adapter without queuing behind a BUSY request.
     pub fn cancel_request(&self, id: &str, req_id: u64) -> io::Result<()> {
-        self.send_to_id(id, CoreMsg::Cancel { req_id })
+        let (action, cancelled_tx) = {
+            let mut adapters = self.adapters.lock().unwrap();
+            let handle = adapters.get_mut(id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Adapter '{}' not found", id),
+                )
+            })?;
+
+            if handle.permanently_failed {
+                if handle.adapter.is_primary {
+                    println!(
+                        "[voicy] Ignoring message for permanently failed primary adapter '{}'",
+                        id
+                    );
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("Adapter '{}' permanently failed", id),
+                ));
+            }
+
+            let was_queued = handle
+                .queue
+                .iter()
+                .any(|queued| queued_request_id(queued) == Some(req_id));
+            let action = plan_send_locked(id, handle, CoreMsg::Cancel { req_id })?.map(|msg| {
+                (Arc::clone(&handle.writer), handle.instance_id, msg)
+            });
+            let cancelled_tx = if was_queued {
+                handle.pending.lock().unwrap().remove(&req_id)
+            } else {
+                None
+            };
+            (action, cancelled_tx)
+        };
+
+        if let Some(tx) = cancelled_tx {
+            let _ = tx.try_send(ResponseEvent::Err("request cancelled".to_string()));
+        }
+        if let Some((writer, instance_id, msg)) = action {
+            self.write_planned(id, instance_id, &writer, msg)?;
+        }
+        Ok(())
     }
 
     /// Requests an IDLE adapter to release resources and transition to SUSPEND.
@@ -1304,6 +1348,23 @@ impl AdapterManager {
     }
 }
 
+fn queued_request_id(msg: &CoreMsg) -> Option<u64> {
+    match msg {
+        CoreMsg::RequestText { req_id, .. }
+        | CoreMsg::RequestAudio { req_id, .. }
+        | CoreMsg::RequestJson { req_id, .. } => Some(*req_id),
+        _ => None,
+    }
+}
+
+fn remove_queued_request(handle: &mut AdapterHandle, req_id: u64) -> bool {
+    let before = handle.queue.len();
+    handle
+        .queue
+        .retain(|queued| queued_request_id(queued) != Some(req_id));
+    handle.queue.len() != before
+}
+
 /// Routes a message according to adapter state and returns any message to write after unlocking.
 fn plan_send_locked(
     id: &str,
@@ -1347,13 +1408,22 @@ fn plan_send_locked(
             }
         }
         (
-            CoreMsg::Cancel { .. },
+            CoreMsg::Cancel { req_id },
             AdapterState::IDLE | AdapterState::BUSY | AdapterState::SUSPEND,
-        ) => Ok(Some(msg)),
+        ) => {
+            if remove_queued_request(handle, *req_id) {
+                Ok(None)
+            } else {
+                Ok(Some(msg))
+            }
+        }
         (
-            CoreMsg::Cancel { .. },
+            CoreMsg::Cancel { req_id },
             AdapterState::LAZY | AdapterState::HALT | AdapterState::DEAD,
-        ) => Ok(None),
+        ) => {
+            remove_queued_request(handle, *req_id);
+            Ok(None)
+        }
         (CoreMsg::Suspend, AdapterState::IDLE) => {
             handle.last_idle_at = None;
             Ok(Some(msg))
@@ -1441,4 +1511,138 @@ fn deliver_response(
 fn send_via_writer(writer: &Arc<Mutex<UnixStream>>, msg: &CoreMsg) -> io::Result<()> {
     let mut guard = writer.lock().unwrap();
     send_core_msg(&mut *guard, msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_TEST_SOCK: AtomicU64 = AtomicU64::new(1);
+
+    fn request_json(req_id: u64) -> CoreMsg {
+        CoreMsg::RequestJson {
+            req_id,
+            payload: serde_json::json!({ "id": req_id }),
+        }
+    }
+
+    fn new_test_manager(
+        state: AdapterState,
+        queue: Vec<CoreMsg>,
+        pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>>,
+    ) -> (AdapterManager, UnixStream) {
+        let path = std::env::temp_dir().join(format!(
+            "voicy-manager-test-{}-{}.sock",
+            std::process::id(),
+            NEXT_TEST_SOCK.fetch_add(1, Ordering::SeqCst)
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let manager = AdapterManager::new(listener);
+        let (writer, peer) = UnixStream::pair().unwrap();
+        let child = Command::new("true").spawn().unwrap();
+        let handle = AdapterHandle {
+            adapter: Adapter {
+                id: "test".to_string(),
+                stage: AdapterStage::Test,
+                state,
+                is_primary: true,
+            },
+            instance_id: 1,
+            spec: AdapterSpec::new("/bin/true"),
+            child,
+            writer: Arc::new(Mutex::new(writer)),
+            pending,
+            queue: queue.into(),
+            output_tail: Arc::new(Mutex::new(VecDeque::new())),
+            next_req_id: 100,
+            last_idle_at: None,
+            consecutive_failures: 0,
+            permanently_failed: false,
+            halting: false,
+            resume_sent: false,
+            pong_waiters: Vec::new(),
+        };
+        manager
+            .adapters
+            .lock()
+            .unwrap()
+            .insert("test".to_string(), handle);
+        (manager, peer)
+    }
+
+    #[test]
+    fn cancel_queued_request_removes_it_and_fails_waiter() {
+        let pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
+        pending.lock().unwrap().insert(7, tx);
+
+        let (manager, mut peer) = new_test_manager(
+            AdapterState::BUSY,
+            vec![request_json(7), request_json(8), CoreMsg::Ping],
+            Arc::clone(&pending),
+        );
+
+        manager.cancel_request("test", 7).unwrap();
+
+        {
+            let adapters = manager.adapters.lock().unwrap();
+            let handle = adapters.get("test").unwrap();
+            let queued: Vec<CoreMsg> = handle.queue.iter().cloned().collect();
+            assert_eq!(queued, vec![request_json(8), CoreMsg::Ping]);
+            assert!(!handle.pending.lock().unwrap().contains_key(&7));
+        }
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ResponseEvent::Err("request cancelled".to_string())
+        );
+
+        peer.set_nonblocking(true).unwrap();
+        let mut byte = [0u8; 1];
+        match peer.read(&mut byte) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Ok(n) => panic!("expected no Cancel frame for queued request, read {} bytes", n),
+            Err(e) => panic!("unexpected peer read error: {}", e),
+        }
+    }
+
+    #[test]
+    fn cancel_active_request_sends_cancel() {
+        let pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
+        pending.lock().unwrap().insert(7, tx);
+
+        let (manager, mut peer) =
+            new_test_manager(AdapterState::BUSY, Vec::new(), Arc::clone(&pending));
+
+        manager.cancel_request("test", 7).unwrap();
+
+        let frame = voicy_protocol::read_frame(&mut peer).unwrap().unwrap();
+        assert_eq!(
+            CoreMsg::from_frame(frame).unwrap(),
+            CoreMsg::Cancel { req_id: 7 }
+        );
+        assert!(manager
+            .adapters
+            .lock()
+            .unwrap()
+            .get("test")
+            .unwrap()
+            .pending
+            .lock()
+            .unwrap()
+            .contains_key(&7));
+
+        let planned = {
+            let mut adapters = manager.adapters.lock().unwrap();
+            let handle = adapters.get_mut("test").unwrap();
+            plan_send_locked("test", handle, CoreMsg::Cancel { req_id: 7 }).unwrap()
+        };
+        assert_eq!(planned, Some(CoreMsg::Cancel { req_id: 7 }));
+    }
 }
