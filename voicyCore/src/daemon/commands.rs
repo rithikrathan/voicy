@@ -242,7 +242,14 @@ pub(super) fn handle_recording_command(
         }
 
         "CANCEL" => {
-            cancel_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+            cancel_recording(
+                recorder,
+                recording_state,
+                worker,
+                &ctx.tts_manager,
+                &ctx.pipeline,
+                stream,
+            );
             let _ = stream.flush();
         }
 
@@ -278,12 +285,7 @@ pub(super) fn get_daemon_status(
         "client_transmitting"
     } else if worker.is_typing.load(Ordering::SeqCst) {
         "typing"
-    } else if ctx
-        .tts_manager
-        .as_ref()
-        .map(|t| t.is_speaking())
-        .unwrap_or(false)
-    {
+    } else if ctx.playback.is_speaking() {
         "speaking"
     } else {
         "idle"
@@ -312,12 +314,7 @@ pub(super) fn handle_status_command(
             "transcribing"
         } else if worker.is_typing.load(Ordering::SeqCst) {
             "typing"
-        } else if ctx
-            .tts_manager
-            .as_ref()
-            .map(|t| t.is_speaking())
-            .unwrap_or(false)
-        {
+        } else if ctx.playback.is_speaking() {
             "speaking"
         } else {
             "idle"
@@ -325,11 +322,7 @@ pub(super) fn handle_status_command(
 
         let target_lock = ctx.active_target.lock().ok();
         let target_val = target_lock.as_deref().and_then(|t| t.clone());
-        let is_speaking = ctx
-            .tts_manager
-            .as_ref()
-            .map(|t| t.is_speaking())
-            .unwrap_or(false);
+        let is_speaking = ctx.playback.is_speaking();
         let current_voice = ctx
             .tts_manager
             .as_ref()

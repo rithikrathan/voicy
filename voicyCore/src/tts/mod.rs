@@ -25,9 +25,18 @@ pub fn create_engine(
     engine_name: &str,
     model_dir: &Path,
 ) -> Result<Arc<dyn TtsEngine>, Box<dyn std::error::Error>> {
+    create_engine_with_playback(engine_name, model_dir, playback::PlaybackService::new())
+}
+
+/// Creates a TTS engine instance using an existing shared playback service.
+pub fn create_engine_with_playback(
+    engine_name: &str,
+    model_dir: &Path,
+    playback: playback::PlaybackService,
+) -> Result<Arc<dyn TtsEngine>, Box<dyn std::error::Error>> {
     match engine_name.to_lowercase().as_str() {
         "phonon" => {
-            let mgr = engine::phonon::TtsManager::new(model_dir)?;
+            let mgr = engine::phonon::TtsManager::with_playback(model_dir, playback)?;
             Ok(Arc::new(mgr))
         }
         unknown => Err(format!(

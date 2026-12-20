@@ -68,16 +68,35 @@ pub(super) fn handle_tts_command(
             text: String,
             voice: Option<String>,
             volume: Option<f32>,
+            adapter: Option<String>,
+            #[serde(default)]
+            oneshot: bool,
+            model: Option<String>,
+            options: Option<serde_json::Value>,
         }
 
-        let (text_to_speak, voice_opt, volume_opt) =
+        let (text_to_speak, voice_opt, volume_opt, adapter_opt, oneshot, model_opt, options_opt) =
             if let Ok(parsed) = serde_json::from_str::<SpeakPayload>(json_str) {
-                (parsed.text, parsed.voice, parsed.volume)
+                (
+                    parsed.text,
+                    parsed.voice,
+                    parsed.volume,
+                    parsed.adapter,
+                    parsed.oneshot,
+                    parsed.model,
+                    parsed.options,
+                )
             } else {
-                (json_str.to_string(), None, None)
+                (json_str.to_string(), None, None, None, false, None, None)
             };
 
-        let should_route_to_phone = ctx.shared_state.route_tts_to_phone.load(Ordering::SeqCst)
+        let explicit_adapter = adapter_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .is_some();
+        let should_route_to_phone = !explicit_adapter
+            && ctx.shared_state.route_tts_to_phone.load(Ordering::SeqCst)
             && ctx.shared_state.client_connected.load(Ordering::SeqCst);
 
         if should_route_to_phone {
@@ -86,11 +105,24 @@ pub(super) fn handle_tts_command(
                     text: text_to_speak,
                 });
             let _ = stream.write_all(b"ok\n");
-        } else if let Some(ref tts) = ctx.tts_manager {
-            tts.enqueue_speech(text_to_speak, voice_opt, volume_opt);
-            let _ = stream.write_all(b"ok\n");
         } else {
-            let _ = stream.write_all(b"ok\n");
+            let req = crate::adapters::pipeline::SpeakRequest {
+                text: text_to_speak,
+                voice: voice_opt,
+                volume: volume_opt,
+                adapter: adapter_opt,
+                oneshot,
+                model: model_opt,
+                options: options_opt,
+            };
+            match ctx.pipeline.speak(req, &ctx.tts_manager) {
+                Ok(()) => {
+                    let _ = stream.write_all(b"ok\n");
+                }
+                Err(e) => {
+                    let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
+                }
+            }
         }
         let _ = stream.flush();
         return;
@@ -98,15 +130,13 @@ pub(super) fn handle_tts_command(
 
     match cmd.as_str() {
         "STOP_TTS" => {
-            if let Some(ref tts) = ctx.tts_manager {
-                tts.stop_current();
-            }
+            ctx.pipeline.cancel_tts_current();
+            ctx.playback.stop_current();
             let _ = stream.write_all(b"ok\n");
         }
         "TTS_CLEAR_AND_STOP" => {
-            if let Some(ref tts) = ctx.tts_manager {
-                tts.queue_free();
-            }
+            ctx.pipeline.cancel_tts_all();
+            ctx.playback.queue_free();
             let _ = stream.write_all(b"ok\n");
         }
         "LIST_VOICES" => {

@@ -1076,6 +1076,31 @@ impl AdapterManager {
             .min()
     }
 
+    /// Returns the active primary adapter ID and registered entry for a stage, if any.
+    pub fn active_entry_for_stage(&self, stage: AdapterStage) -> Option<(String, AdapterEntry)> {
+        let primary_id = self
+            .adapters
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, h)| {
+                h.adapter.stage == stage && h.adapter.is_primary && h.is_alive()
+            })
+            .map(|(id, _)| id.clone())
+            .min()?;
+        let entry = self.entry_by_name(&primary_id)?;
+        Some((primary_id, entry))
+    }
+
+    /// Returns the registered adapter entry for the given name.
+    pub fn entry_by_name(&self, name: &str) -> Option<AdapterEntry> {
+        self.registry
+            .lock()
+            .unwrap()
+            .get(name.trim())
+            .cloned()
+    }
+
     /// Registers configured adapter entries for on-demand spawn and lookup by name.
     pub fn register_entries(&self, entries: Vec<AdapterEntry>) {
         let mut registry = self.registry.lock().unwrap();
@@ -1284,6 +1309,56 @@ impl AdapterManager {
                     name, other
                 ),
             )),
+        }
+    }
+
+    /// Spawns an adapter in one-shot mode and registers a streaming request with it.
+    /// The caller owns draining the receiver and halting the returned instance according
+    /// to `halt_after` after the stream or playback completes.
+    pub fn request_oneshot_stream(
+        &self,
+        name: &str,
+        msg: CoreMsg,
+        halt_after: HaltAfter,
+    ) -> io::Result<(u64, u64, mpsc::Receiver<ResponseEvent>)> {
+        let name = name.trim();
+        let _ = halt_after;
+        let instance_id = {
+            let _spawn_guard = self.spawn_lock.lock().unwrap();
+            let already_running = {
+                let adapters = self.adapters.lock().unwrap();
+                adapters.get(name).map(|h| h.is_alive()).unwrap_or(false)
+            };
+            if already_running {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Adapter '{}' is already running", name),
+                ));
+            }
+            self.spawn_by_name_locked(name, SpawnMode::OneShot)?;
+            let adapters = self.adapters.lock().unwrap();
+            adapters
+                .get(name)
+                .map(|h| h.instance_id)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("Adapter '{}' disappeared after spawn", name),
+                    )
+                })?
+        };
+
+        match self.request_stream_id(name, msg) {
+            Ok((req_id, rx)) => Ok((req_id, instance_id, rx)),
+            Err(e) => {
+                if let Err(he) = self.halt_adapter_instance(name, instance_id) {
+                    println!(
+                        "[voicy] Failed to halt one-shot adapter '{}' (instance {}) after stream error: {}",
+                        name, instance_id, he
+                    );
+                }
+                Err(e)
+            }
         }
     }
 

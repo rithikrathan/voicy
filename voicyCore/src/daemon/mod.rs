@@ -5,12 +5,14 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use crate::adapters::interface;
+use crate::adapters::pipeline::PipelineRouter;
 use crate::comms::ipc;
 use crate::comms::remote::ws_server;
 use crate::config;
 use crate::host::{sink, TargetState};
 use crate::stt::{self, audio};
 use crate::tts;
+use crate::tts::playback::PlaybackService;
 
 mod commands;
 mod handlers;
@@ -41,6 +43,10 @@ pub(super) struct DaemonContext {
     pub(super) shared_state: Arc<ws_server::SharedDaemonState>,
     pub(super) ws_server: ws_server::WsServer,
     pub(super) tts_manager: Option<Arc<dyn tts::TtsEngine>>,
+    pub(super) playback: PlaybackService,
+    #[allow(dead_code)]
+    pub(super) adapter_manager: crate::adapters::manager::AdapterManager,
+    pub(super) pipeline: Arc<PipelineRouter>,
 }
 
 // =============================================================================
@@ -92,14 +98,21 @@ fn load_daemon_config(
     (voicy_cfg, model_name, model_profile)
 }
 
-fn initialize_tts(voicy_cfg: &config::VoicyConfig) -> Option<Arc<dyn tts::TtsEngine>> {
+fn initialize_tts(
+    voicy_cfg: &config::VoicyConfig,
+    playback: &PlaybackService,
+) -> Option<Arc<dyn tts::TtsEngine>> {
     if voicy_cfg.tts.enabled && voicy_cfg.tts.model_dir.exists() {
         crate::log_info!(
             "[voicy] Initializing local {} TTS engine from {}...",
             voicy_cfg.tts.engine,
             voicy_cfg.tts.model_dir.display()
         );
-        match tts::create_engine(&voicy_cfg.tts.engine, &voicy_cfg.tts.model_dir) {
+        match tts::create_engine_with_playback(
+            &voicy_cfg.tts.engine,
+            &voicy_cfg.tts.model_dir,
+            playback.clone(),
+        ) {
             Ok(mgr) => {
                 mgr.set_default_voice(&voicy_cfg.tts.default_voice);
                 crate::log_info!(
@@ -180,24 +193,12 @@ pub fn run_daemon(
         );
     }
 
-    let log_file = voicy_cfg.dataset.log_file.clone();
-    let _worker_handle = start_stt_worker(
-        model_profile.clone(),
-        voicy_cfg.audio.clone(),
-        rx,
-        Arc::clone(&is_transcribing),
-        Arc::clone(&is_typing),
-        Arc::clone(&canceled_task_id),
-        Arc::clone(&active_target),
-        log_file,
-        Arc::clone(&dataset_settings),
-    );
-
     crate::log_info!("[voicy] Initializing audio recorder with arithmetic chunker...");
     let mut recorder = audio::AudioRecorder::new(voicy_cfg.audio.silence_threshold)?;
 
-    // 4. Initialize TTS Engine
-    let tts_manager = initialize_tts(&voicy_cfg);
+    // 4. Initialize shared playback and TTS Engine
+    let playback = PlaybackService::new();
+    let tts_manager = initialize_tts(&voicy_cfg, &playback);
 
     // start adapters and control sockets
     let voicy_socket_listener = ipc::connect_or_clean(&voicy_socket_path)?;
@@ -218,6 +219,24 @@ pub fn run_daemon(
     let adapters_cfg = crate::adapters::adapter_config::AdaptersConfig::load();
     adapter_manager.register_entries(adapters_cfg.adapters);
     adapter_manager.spawn_primaries();
+    let pipeline = Arc::new(PipelineRouter::new(
+        adapter_manager.clone(),
+        playback.clone(),
+    ));
+
+    let log_file = voicy_cfg.dataset.log_file.clone();
+    let _worker_handle = start_stt_worker(
+        model_profile.clone(),
+        voicy_cfg.audio.clone(),
+        rx,
+        Arc::clone(&is_transcribing),
+        Arc::clone(&is_typing),
+        Arc::clone(&canceled_task_id),
+        Arc::clone(&active_target),
+        log_file,
+        Arc::clone(&dataset_settings),
+        Arc::clone(&pipeline),
+    );
 
     let voicy_sock_for_cleanup = voicy_socket_path.clone();
     let adapter_sock_for_cleanup = adapter_socket_path.clone();
@@ -248,6 +267,9 @@ pub fn run_daemon(
         shared_state,
         ws_server: ws_server_instance,
         tts_manager,
+        playback,
+        adapter_manager: adapter_manager.clone(),
+        pipeline,
     };
 
     // voicy socket listenning and handline

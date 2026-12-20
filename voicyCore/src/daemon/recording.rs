@@ -4,6 +4,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::adapters::pipeline::PipelineRouter;
 use crate::host::{sink, TargetState};
 use crate::stt::audio;
 use crate::tts;
@@ -131,6 +132,7 @@ pub(super) fn cancel_recording(
     recording_state: &mut RecordingState,
     worker: &WorkerState,
     tts_manager: &Option<Arc<dyn tts::TtsEngine>>,
+    pipeline: &PipelineRouter,
     stream: &mut std::os::unix::net::UnixStream,
 ) {
     if recorder.is_recording() {
@@ -145,11 +147,13 @@ pub(super) fn cancel_recording(
         }
         let current_tid = worker.task_counter.load(Ordering::SeqCst);
         worker.canceled_task_id.store(current_tid, Ordering::SeqCst);
+        pipeline.cancel_stt();
         crate::log_info!("[voicy] [cancel] Top of stack: Active recording canceled and discarded.");
         let _ = stream.write_all(b"canceled_recording\n");
     } else if worker.is_transcribing.load(Ordering::SeqCst) {
         let current_tid = worker.task_counter.load(Ordering::SeqCst);
         worker.canceled_task_id.store(current_tid, Ordering::SeqCst);
+        pipeline.cancel_stt();
         crate::log_info!(
             "[voicy] [cancel] In-flight transcription task #{} marked canceled and output suppressed.",
             current_tid

@@ -279,10 +279,15 @@ pub fn append_to_dataset_log(text: &str, log_file: Option<&Path>) {
 }
 
 /// Unified multi-channel delivery router
-fn format_delivered_text(text: &str, is_btw: bool, is_first: bool) -> String {
+fn format_delivered_text(
+    text: &str,
+    is_btw: bool,
+    is_first: bool,
+    skip_postprocess: bool,
+) -> String {
     if is_btw {
         format_btw_instruction(text)
-    } else if is_first {
+    } else if is_first && !skip_postprocess {
         postprocess::post_process(text)
     } else {
         text.to_string()
@@ -317,6 +322,28 @@ pub fn deliver_text_with_mode(
     log_file: Option<&Path>,
     press_enter: bool,
 ) {
+    deliver_text_with_options(
+        text,
+        is_dictate,
+        is_btw,
+        is_first,
+        target,
+        log_file,
+        press_enter,
+        false,
+    );
+}
+
+pub fn deliver_text_with_options(
+    text: &str,
+    is_dictate: bool,
+    is_btw: bool,
+    is_first: bool,
+    target: Option<&str>,
+    log_file: Option<&Path>,
+    press_enter: bool,
+    skip_postprocess: bool,
+) {
     if text.trim().is_empty() {
         return;
     }
@@ -326,7 +353,7 @@ pub fn deliver_text_with_mode(
     // Channel 1: Dictation Mode (Active GUI Window typing)
     if is_dictate {
         crate::log_info!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
-        let delivered_text = format_delivered_text(text, is_btw, is_first);
+        let delivered_text = format_delivered_text(text, is_btw, is_first, skip_postprocess);
         type_text(&delivered_text, press_enter);
         return;
     }
@@ -335,7 +362,7 @@ pub fn deliver_text_with_mode(
     if let Some(t) = target {
         if t != "none" && !t.is_empty() {
             crate::log_info!("[voicy] [output] Delivering to tmux target '{}'...", t);
-            let processed_text = format_delivered_text(text, is_btw, is_first);
+            let processed_text = format_delivered_text(text, is_btw, is_first, skip_postprocess);
 
             // Check for resend command
             let text_to_send = if processed_text.trim() == "__VOICY_RESEND__" {
