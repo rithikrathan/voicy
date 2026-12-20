@@ -3,11 +3,11 @@ use std::fs;
 use std::io::{self, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ const PCM_SAMPLE_BYTES: usize = 4;
 const GENERIC_ERROR_CODE: u16 = 1;
 const CANCELLED_ERROR_CODE: u16 = 499;
 const MIN_CHUNK_SAMPLES: usize = 256;
+const STDERR_CAP_BYTES: usize = 64 * 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -269,9 +270,31 @@ struct WorkerContext {
     writer: Arc<Mutex<UnixStream>>,
     settings: Arc<Mutex<EdgeSettings>>,
     active_child: Arc<Mutex<Option<Child>>>,
+    active_req_id: Arc<AtomicU64>,
     cancelled: Arc<Mutex<HashSet<u64>>>,
     shutdown: Arc<AtomicBool>,
     name: String,
+}
+
+struct ActiveRequestGuard {
+    active_req_id: Arc<AtomicU64>,
+}
+
+impl ActiveRequestGuard {
+    fn new(active_req_id: Arc<AtomicU64>, req_id: u64) -> Self {
+        active_req_id.store(req_id, Ordering::SeqCst);
+        Self { active_req_id }
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.active_req_id.store(0, Ordering::SeqCst);
+    }
+}
+
+fn should_kill_for_cancel(active_req_id: u64, cancel_req_id: u64) -> bool {
+    active_req_id != 0 && active_req_id == cancel_req_id
 }
 
 enum WorkerTask {
@@ -325,6 +348,21 @@ enum EdgeAttempt {
 fn send_adapter(writer: &Arc<Mutex<UnixStream>>, msg: &AdapterMsg) -> io::Result<()> {
     let mut writer = lock(writer);
     send_adapter_msg(&mut *writer, msg)
+}
+
+fn transition_if_state(
+    adapter: &Arc<Mutex<Adapter>>,
+    writer: &Arc<Mutex<UnixStream>>,
+    expected: AdapterState,
+    next: AdapterState,
+) -> io::Result<bool> {
+    let mut adapter = lock(adapter);
+    if adapter.state != expected || !adapter.state.can_transition_to(next) {
+        return Ok(false);
+    }
+    let mut writer = lock(writer);
+    adapter.transition(next, &mut *writer)?;
+    Ok(true)
 }
 
 fn transition_adapter_parts(
@@ -415,13 +453,36 @@ fn wait_active_child(ctx: &WorkerContext, req_id: u64) -> io::Result<WaitResult>
     }
 }
 
-fn read_pipe_to_string<R: Read>(pipe: &mut Option<R>) -> String {
-    let Some(mut pipe) = pipe.take() else {
-        return String::new();
-    };
-    let mut bytes = Vec::new();
-    let _ = pipe.read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+fn drain_reader_capped<R: Read>(mut reader: R, cap: usize) -> String {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
+fn spawn_stderr_drain(stderr: Option<ChildStderr>) -> Option<JoinHandle<String>> {
+    let stderr = stderr?;
+    Some(thread::spawn(move || {
+        drain_reader_capped(stderr, STDERR_CAP_BYTES)
+    }))
+}
+
+fn join_stderr_drain(handle: Option<JoinHandle<String>>) -> String {
+    handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default()
 }
 
 fn sleep_interruptible(ctx: &WorkerContext, req_id: u64, total_ms: u64) -> Option<Interrupt> {
@@ -492,12 +553,18 @@ fn run_edge_attempt(
             ));
         }
     };
-    let mut stderr = child.stderr.take();
+    let mut stderr_drain = spawn_stderr_drain(child.stderr.take());
     *lock(&ctx.active_child) = Some(child);
+    if let Some(interrupt) = check_interrupt(ctx, req_id) {
+        terminate_active_child(&ctx.active_child);
+        let _ = join_stderr_drain(stderr_drain.take());
+        return EdgeAttempt::Interrupted(interrupt);
+    }
 
-    match wait_active_child(ctx, req_id) {
+    let wait_result = wait_active_child(ctx, req_id);
+    let stderr_text = join_stderr_drain(stderr_drain.take());
+    match wait_result {
         Ok(WaitResult::Exited(status)) => {
-            let stderr_text = read_pipe_to_string(&mut stderr);
             if status.success() {
                 EdgeAttempt::Exited {
                     success: true,
@@ -557,13 +624,19 @@ fn run_ffmpeg_stream(
             ));
         }
     };
+    let mut stderr_drain = spawn_stderr_drain(child.stderr.take());
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
+        let _ = join_stderr_drain(stderr_drain.take());
         return TaskOutcome::Failed("ffmpeg stdout was not piped".to_string());
     };
-    let mut stderr = child.stderr.take();
     *lock(&ctx.active_child) = Some(child);
+    if let Some(interrupt) = check_interrupt(ctx, req_id) {
+        terminate_active_child(&ctx.active_child);
+        let _ = join_stderr_drain(stderr_drain.take());
+        return interrupt.into();
+    }
 
     let mut chunker = PcmChunker::new(settings.chunk_samples);
     let mut read_buf = [0u8; 8192];
@@ -572,6 +645,7 @@ fn run_ffmpeg_stream(
     loop {
         if let Some(interrupt) = check_interrupt(ctx, req_id) {
             terminate_active_child(&ctx.active_child);
+            let _ = join_stderr_drain(stderr_drain.take());
             return interrupt.into();
         }
         match stdout.read(&mut read_buf) {
@@ -580,6 +654,7 @@ fn run_ffmpeg_stream(
                 for chunk in chunker.push(&read_buf[..n]) {
                     if let Some(interrupt) = check_interrupt(ctx, req_id) {
                         terminate_active_child(&ctx.active_child);
+                        let _ = join_stderr_drain(stderr_drain.take());
                         return interrupt.into();
                     }
                     if let Err(e) = send_audio_chunk(
@@ -590,6 +665,7 @@ fn run_ffmpeg_stream(
                         FLAG_STREAM_CHUNK,
                     ) {
                         terminate_active_child(&ctx.active_child);
+                        let _ = join_stderr_drain(stderr_drain.take());
                         return TaskOutcome::Failed(format!(
                             "failed to send ffmpeg audio chunk: {}",
                             e
@@ -608,6 +684,7 @@ fn run_ffmpeg_stream(
 
     if let Some(interrupt) = check_interrupt(ctx, req_id) {
         terminate_active_child(&ctx.active_child);
+        let _ = join_stderr_drain(stderr_drain.take());
         return interrupt.into();
     }
 
@@ -615,14 +692,15 @@ fn run_ffmpeg_stream(
         Ok(result) => result,
         Err(e) => {
             terminate_active_child(&ctx.active_child);
+            let _ = join_stderr_drain(stderr_drain.take());
             return TaskOutcome::Failed(format!("failed waiting for ffmpeg: {}", e));
         }
     };
+    let stderr_text = join_stderr_drain(stderr_drain.take());
     match wait_result {
         WaitResult::Interrupted(interrupt) => interrupt.into(),
         WaitResult::Missing => TaskOutcome::Failed("ffmpeg child disappeared".to_string()),
         WaitResult::Exited(status) => {
-            let stderr_text = read_pipe_to_string(&mut stderr);
             if let Some(interrupt) = check_interrupt(ctx, req_id) {
                 return interrupt.into();
             }
@@ -788,7 +866,11 @@ fn run_worker(ctx: WorkerContext, rx: Receiver<WorkerTask>) {
                 TaskOutcome::Completed
             }
             WorkerTask::RequestText { req_id, text, meta } => {
-                let outcome = process_request_text(&ctx, req_id, &text, meta.as_ref());
+                let outcome = {
+                    let _active_guard =
+                        ActiveRequestGuard::new(Arc::clone(&ctx.active_req_id), req_id);
+                    process_request_text(&ctx, req_id, &text, meta.as_ref())
+                };
                 lock(&ctx.cancelled).remove(&req_id);
                 if !ctx.shutdown.load(Ordering::SeqCst) {
                     match &outcome {
@@ -846,6 +928,7 @@ fn main() -> io::Result<()> {
 
     let settings = Arc::new(Mutex::new(EdgeSettings::default()));
     let active_child = Arc::new(Mutex::new(None));
+    let active_req_id = Arc::new(AtomicU64::new(0));
     let cancelled = Arc::new(Mutex::new(HashSet::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -854,6 +937,7 @@ fn main() -> io::Result<()> {
         writer,
         settings: Arc::clone(&settings),
         active_child: Arc::clone(&active_child),
+        active_req_id: Arc::clone(&active_req_id),
         cancelled: Arc::clone(&cancelled),
         shutdown: Arc::clone(&shutdown),
         name: name.clone(),
@@ -899,7 +983,9 @@ fn main() -> io::Result<()> {
             }
             CoreMsg::Cancel { req_id } => {
                 lock(&cancelled).insert(req_id);
-                kill_active_child(&active_child);
+                if should_kill_for_cancel(active_req_id.load(Ordering::SeqCst), req_id) {
+                    kill_active_child(&active_child);
+                }
             }
             CoreMsg::Suspend => {
                 if let Err(e) =
@@ -909,9 +995,12 @@ fn main() -> io::Result<()> {
                 }
             }
             CoreMsg::Resume => {
-                if let Err(e) =
-                    transition_adapter_parts(&ctx.adapter, &ctx.writer, AdapterState::IDLE)
-                {
+                if let Err(e) = transition_if_state(
+                    &ctx.adapter,
+                    &ctx.writer,
+                    AdapterState::SUSPEND,
+                    AdapterState::IDLE,
+                ) {
                     eprintln!("[edge_tts:{}] failed to transition to IDLE: {}", name, e);
                 }
             }
@@ -1133,5 +1222,32 @@ mod tests {
         let mut chunks = chunker.push(&[0u8; 16]);
         chunks.push(chunker.finish());
         assert_eq!(chunks, vec![vec![0u8; 8], vec![0u8; 8], Vec::new()]);
+    }
+
+    #[test]
+    fn should_kill_for_cancel_only_matches_active_request() {
+        assert!(!should_kill_for_cancel(0, 0));
+        assert!(!should_kill_for_cancel(0, 7));
+        assert!(should_kill_for_cancel(7, 7));
+        assert!(!should_kill_for_cancel(7, 8));
+        assert!(!should_kill_for_cancel(8, 7));
+    }
+
+    #[test]
+    fn stderr_drain_caps_text_and_drains_pipe() {
+        let total = STDERR_CAP_BYTES * 2 + 17;
+        let data = vec![b'a'; total];
+        let mut cursor = io::Cursor::new(data);
+        let text = drain_reader_capped(&mut cursor, STDERR_CAP_BYTES);
+        assert_eq!(text.len(), STDERR_CAP_BYTES);
+        assert!(text.bytes().all(|byte| byte == b'a'));
+        assert_eq!(cursor.position(), total as u64);
+
+        let mut short = io::Cursor::new(b"short error".to_vec());
+        assert_eq!(drain_reader_capped(&mut short, 64), "short error");
+
+        let mut empty = io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(drain_reader_capped(&mut empty, 64), "");
+        assert_eq!(join_stderr_drain(None), "");
     }
 }
