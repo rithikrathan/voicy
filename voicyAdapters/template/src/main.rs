@@ -5,9 +5,9 @@ use voicy_protocol::{
     recv_msg, send_msg, Adapter, AdapterMsg, AdapterStage, AdapterState, CoreMsg,
 };
 
-fn ping() {
+fn ping(name: &str) {
     for i in 0..5 {
-        println!("[testingAdapter] Ping {}", i);
+        println!("[template:{}] Ping {}", name, i);
         delay(1000);
     }
 }
@@ -25,7 +25,12 @@ fn get_runtime_dir() -> PathBuf {
 }
 
 fn main() -> io::Result<()> {
-    let mut template_adapter = Adapter::new("Template", AdapterStage::Test, true);
+    let name = std::env::var("VOICY_ADAPTER_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Template".to_string());
+    println!("[template:{}] starting", name);
+    let mut template_adapter = Adapter::new(name.clone(), AdapterStage::Test, true);
     let mut write_stream = UnixStream::connect(get_runtime_dir().join("voicyAdapter.sock"))?;
     let mut reader = BufReader::new(write_stream.try_clone()?);
 
@@ -54,17 +59,18 @@ fn main() -> io::Result<()> {
         match msg {
             CoreMsg::Ping => {
                 template_adapter.transition(AdapterState::BUSY, &mut write_stream)?;
-                ping();
-                send_msg(&mut write_stream, &AdapterMsg::Pong)?;
+                ping(&name);
+                send_msg(&mut write_stream, &AdapterMsg::Pong { name: name.clone() })?;
+                println!("[template:{}] pong", name);
                 template_adapter.transition(AdapterState::IDLE, &mut write_stream)?;
             }
             CoreMsg::Halt => {
                 template_adapter.transition(AdapterState::HALT, &mut write_stream)?;
-                println!("Adapter is halted, exiting...");
+                println!("[template:{}] Adapter is halted, exiting...", name);
                 break;
             }
             CoreMsg::Suspend => {
-                println!("resources released");
+                println!("[template:{}] resources released", name);
                 template_adapter.transition(AdapterState::SUSPEND, &mut write_stream)?;
             }
             CoreMsg::Resume => {

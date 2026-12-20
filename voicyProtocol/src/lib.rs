@@ -97,7 +97,7 @@ pub enum CoreMsg {
 pub enum AdapterMsg {
     Hello { id: String, stage: AdapterStage },
     StateChanged { state: AdapterState },
-    Pong,
+    Pong { name: String },
     Response { id: u64, payload: Value },
     Error { id: Option<u64>, message: String },
 }

@@ -35,7 +35,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum TestCommand {
-    Ping,
+    Ping {
+        #[arg(long)]
+        name: Option<String>,
+    },
     Close,
 }
 
@@ -209,10 +212,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         Commands::Test { command } => {
             let cmd = match command {
-                TestCommand::Ping => "TEST:PING",
-                TestCommand::Close => "TEST:CLOSE",
+                TestCommand::Ping { name } => match name {
+                    Some(n) if !n.trim().is_empty() => format!("TEST:PING:{}", n.trim()),
+                    _ => "TEST:PING".to_string(),
+                },
+                TestCommand::Close => "TEST:CLOSE".to_string(),
             };
-            if let Some(resp) = send_daemon_command(cmd) {
+            if let Some(resp) = send_daemon_command(&cmd) {
                 println!("Daemon response: {}", resp.trim());
             }
         }

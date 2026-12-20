@@ -7,6 +7,7 @@ pub const DEFAULT_TARGETS_FILENAME: &str = "targets.json";
 pub const DEFAULT_CONFIG_FILENAME: &str = "config.toml";
 pub const DEFAULT_RULES_FILENAME: &str = "rules.toml";
 pub const DEFAULT_VOICES_FILENAME: &str = "voices.json";
+pub const DEFAULT_ADAPTERS_FILENAME: &str = "adapters.toml";
 
 // points to the tmp dir where we will place the additional runtime files like sock and targets.json
 pub fn get_runtime_dir() -> PathBuf {
@@ -53,6 +54,10 @@ pub fn get_config_path() -> PathBuf {
 
 pub fn get_rules_path() -> PathBuf {
     get_config_dir().join(DEFAULT_RULES_FILENAME)
+}
+
+pub fn get_adapters_config_path() -> PathBuf {
+    get_config_dir().join(DEFAULT_ADAPTERS_FILENAME)
 }
 
 pub fn get_data_assets_dir() -> Option<PathBuf> {
