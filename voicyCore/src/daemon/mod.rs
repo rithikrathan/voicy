@@ -202,7 +202,6 @@ pub fn run_daemon(
     // start adapters and control sockets
     let voicy_socket_listener = ipc::connect_or_clean(&voicy_socket_path)?;
     let adapter_socket_listener = ipc::connect_or_clean(&adapter_socket_path)?;
-    interface::start_adapter()?;
 
     crate::log_info!(
         "[voicy] Control socket listening on: {}",
@@ -214,14 +213,24 @@ pub fn run_daemon(
         adapter_socket_path.display()
     );
 
+    let adapter_manager = interface::AdapterManager::new(adapter_socket_listener);
+    adapter_manager.start_idle_watchdog();
+    if let Err(e) = adapter_manager.spawn_adapter(interface::AdapterSpec::new(
+        "/mnt/sda4/projects/voicy/target/debug/template",
+    )) {
+        println!("[voicy] Failed to spawn template adapter: {}", e);
+    }
+
     let voicy_sock_for_cleanup = voicy_socket_path.clone();
     let adapter_sock_for_cleanup = adapter_socket_path.clone();
+    let adapter_manager_for_cleanup = adapter_manager.clone();
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
 
     //INFO: CLEANUP IS THERE A WAY TO MAKE THE CLEANUP SCRITP A FILE
     ctrlc::set_handler(move || {
         crate::log_info!("\n[voicy] Received termination signal. Cleaning up...");
+        adapter_manager_for_cleanup.halt_all();
         sink::resume_media();
         let _ = std::fs::remove_file(&voicy_sock_for_cleanup);
         let _ = std::fs::remove_file(&adapter_sock_for_cleanup);
@@ -230,7 +239,6 @@ pub fn run_daemon(
     })?;
 
     voicy_socket_listener.set_nonblocking(false)?;
-    adapter_socket_listener.set_nonblocking(false)?;
 
     let mut recording_state = RecordingState::new();
     let mut ctx = DaemonContext {
@@ -244,7 +252,6 @@ pub fn run_daemon(
         tts_manager,
     };
 
-    let (mut adapter_stream, _) = adapter_socket_listener.accept()?;
     // voicy socket listenning and handline
     for stream in voicy_socket_listener.incoming() {
         if !running.load(Ordering::SeqCst) {
@@ -271,7 +278,11 @@ pub fn run_daemon(
             match test_cmd {
                 "PING" => {
                     println!("[voicy] Received TEST:PING command. Responding with PONG.");
-                    interface::send_msg(&mut adapter_stream, &interface::CoreMsg::Ping)?;
+                    if let Err(e) = adapter_manager
+                        .send_to_stage(interface::AdapterStage::Test, interface::CoreMsg::Ping)
+                    {
+                        println!("[voicy] Failed to forward Ping to Test adapter: {}", e);
+                    }
                     let _ = stream.write_all(b"Bing Bong!\n")?;
                 }
                 _ => {
@@ -356,53 +367,34 @@ pub fn run_daemon(
             continue;
         }
 
-        crate::log_warn!("[voicy] Unknown command received: {}", base_cmd);
-        let _ = stream.write_all(b"unknown command\n");
-        let _ = stream.flush();
-    }
+        // ADAPTER:<name>:RELOAD - restart the named adapter through the manager
+        if base_cmd.to_ascii_uppercase().starts_with("ADAPTER:") {
+            let parts: Vec<&str> = base_cmd.split(':').collect();
+            let action = parts.get(2).copied().unwrap_or("").trim().to_ascii_uppercase();
 
-    // adapter socket listenning and handline
-    for stream in adapter_socket_listener.incoming() {
-        if !running.load(Ordering::SeqCst) {
-            break;
-        }
-
-        let mut stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                crate::log_warn!("[voicy] Incoming adapter socket connection error: {}", e);
-                continue;
-            }
-        };
-
-        let mut reader = BufReader::new(&stream);
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() {
-            continue;
-        }
-        drop(reader);
-
-        // <question:14> what the fuck does this do?
-        if line.trim() == "LOG_STREAM" {
-            let rx = crate::utils::logger::subscribe();
-            std::thread::spawn(move || {
-                for message in rx {
-                    if stream.write_all(message.as_bytes()).is_err()
-                        || stream.write_all(b"\n").is_err()
-                        || stream.flush().is_err()
-                    {
-                        break;
+            if action == "RELOAD" {
+                let name = parts.get(1).copied().unwrap_or("").trim();
+                if name.is_empty() {
+                    println!("[voicy] ADAPTER:RELOAD received without an adapter name");
+                    let _ = stream.write_all(b"error: missing adapter name\n");
+                } else {
+                    match adapter_manager.reload_adapter(name) {
+                        Ok(_) => {
+                            println!("[voicy] Adapter '{}' reloaded successfully", name);
+                            let _ = stream.write_all(b"ok\n");
+                        }
+                        Err(e) => {
+                            println!("[voicy] Failed to reload adapter '{}': {}", name, e);
+                            let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
+                        }
                     }
                 }
-            });
+            } else {
+                println!("[voicy] Unknown ADAPTER action received: {}", base_cmd);
+                let _ = stream.write_all(b"unknown command\n");
+            }
+            let _ = stream.flush();
             continue;
-        }
-
-        let parsed = parse_command(&line);
-        let base_cmd = parsed.base_cmd.as_str();
-
-        if base_cmd == "template" {
-            crate::log_info!("[voicy] pong: {}", base_cmd);
         }
 
         crate::log_warn!("[voicy] Unknown command received: {}", base_cmd);
@@ -410,7 +402,9 @@ pub fn run_daemon(
         let _ = stream.flush();
     }
 
+    adapter_manager.halt_all();
     sink::force_resume_media();
     let _ = std::fs::remove_file(&voicy_socket_path);
+    let _ = std::fs::remove_file(&adapter_socket_path);
     Ok(())
 }

@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Shared Adapter Protocol (`voicyProtocol`)**:
+  - Added a workspace `voicy_protocol` crate defining `Adapter`, `AdapterStage`, `AdapterState`, `CoreMsg`, and `AdapterMsg`, plus newline-delimited JSON `send_msg`/`recv_msg` framing.
+  - Added `is_primary` to `Adapter`, made `AdapterStage` hashable for stage registries, and added a `DEAD` adapter state.
+- **Adapter Lifecycle Manager (`voicyCore/src/adapters/manager.rs`)**:
+  - Spawns adapter subprocesses, performs the `Hello`/`Init` handshake, and registers adapters by stage with primary adapters ordered first.
+  - Routes `CoreMsg::Request`/`Ping` to adapters with correlated responses, request timeouts, queuing while `BUSY`, and automatic `Resume` from `SUSPEND`.
+  - Validates adapter-reported state transitions and drains queued messages when an adapter returns to `IDLE`.
+  - Runs an idle watchdog (50 s default) that suspends idle adapters with empty queues.
+  - Captures adapter stdout/stderr with prefixed logs and a 20-line crash tail, logs exit status/signal and buffered output on unexpected death, fails pending request waiters, and restarts failed adapters up to a configurable limit (3 default) while retaining consecutive failure counts.
+  - Added `suspend`, `resume`, `halt`, `halt_all`, `reload_adapter`, `send_to_id`, `send_to_stage`, `send_request_to_id`, and `send_request_to_stage` APIs.
+- **Adapter Control CLI & Daemon IPC**:
+  - Added `voicy adapter <name> reload`, sending `ADAPTER:<name>:RELOAD` over the control socket; the daemon halts and respawns the named adapter, resetting its failure count and replying `ok` or `error: <err>`.
+  - Added `voicy test ping` / `voicy test close` and a separate adapter IPC socket (`$XDG_RUNTIME_DIR/voicyAdapter.sock`) with `Sockets::Adapter`/`get_adapter_path()`.
+
+### Changed
+- **Workspace Layout**:
+  - Relocated the core crate to `voicyCore/`, added `voicyProtocol/` to the workspace, and converted adapter crates into standalone binaries under `voicyAdapters/`.
+  - Migrated the template adapter (`voicyAdapters/template`) to the shared protocol, including explicit `BUSY`/`IDLE` transitions around requests and `SUSPEND`/`Resume` resource handling.
+  - Moved adapter socket handling out of the daemon's blocking accept loops into `AdapterManager`; `TEST:PING` now routes to the Test-stage adapter through the manager, and shutdown halts all adapters and removes the adapter socket.
+
+### Removed
+- Removed the inline protocol unit tests from `voicyProtocol/src/lib.rs`.
+
 ---
 
 ## [1.0.0] - 2026-12-14

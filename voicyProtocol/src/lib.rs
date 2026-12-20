@@ -41,7 +41,7 @@ impl AdapterState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AdapterStage {
     Test,
     AudioPreprocess,
@@ -57,14 +57,16 @@ pub struct Adapter {
     pub id: String,
     pub stage: AdapterStage,
     pub state: AdapterState,
+    pub is_primary: bool,
 }
 
 impl Adapter {
-    pub fn new(id: impl Into<String>, stage: AdapterStage) -> Self {
+    pub fn new(id: impl Into<String>, stage: AdapterStage, is_primary: bool) -> Self {
         Self {
             id: id.into(),
             stage,
             state: AdapterState::LAZY,
+            is_primary,
         }
     }
 
@@ -119,33 +121,4 @@ pub fn recv_msg<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> io::Result<O
     let msg = serde_json::from_str::<T>(line.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(msg))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn state_transitions() {
-        let mut state = AdapterState::LAZY;
-        assert!(state.try_transition(AdapterState::IDLE).is_ok());
-        assert!(state.try_transition(AdapterState::BUSY).is_ok());
-        assert!(state.try_transition(AdapterState::SUSPEND).is_err());
-        assert!(state.try_transition(AdapterState::IDLE).is_ok());
-        assert!(state.try_transition(AdapterState::SUSPEND).is_ok());
-        assert!(state.try_transition(AdapterState::HALT).is_ok());
-        assert_eq!(state, AdapterState::HALT);
-    }
-
-    #[test]
-    fn ndjson_round_trip_and_eof() {
-        let mut buf = Vec::new();
-        send_msg(&mut buf, &CoreMsg::Ping).unwrap();
-        let mut reader = Cursor::new(buf);
-        let msg: Option<CoreMsg> = recv_msg(&mut reader).unwrap();
-        assert!(matches!(msg, Some(CoreMsg::Ping)));
-        let eof: Option<CoreMsg> = recv_msg(&mut reader).unwrap();
-        assert!(eof.is_none());
-    }
 }

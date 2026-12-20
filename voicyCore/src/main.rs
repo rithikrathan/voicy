@@ -40,6 +40,12 @@ enum TestCommand {
 }
 
 #[derive(Subcommand)]
+enum AdapterAction {
+    /// Restart the adapter subprocess (halt and respawn it)
+    Reload,
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Start the background daemon
     Daemon {
@@ -54,6 +60,14 @@ enum Commands {
     Test {
         #[command(subcommand)]
         command: TestCommand,
+    },
+
+    /// Manage adapter subprocesses (e.g. restart one by name)
+    Adapter {
+        /// Adapter name/ID to control
+        name: String,
+        #[command(subcommand)]
+        action: AdapterAction,
     },
 
     /// Stream live daemon logs to stdout or append to a file
@@ -202,6 +216,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Daemon response: {}", resp.trim());
             }
         }
+
+        Commands::Adapter { name, action } => match action {
+            AdapterAction::Reload => {
+                let cmd = format!("ADAPTER:{}:RELOAD", name.trim());
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("{}", resp.trim());
+                }
+            }
+        },
 
         Commands::Log {
             file,

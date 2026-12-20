@@ -25,7 +25,7 @@ fn get_runtime_dir() -> PathBuf {
 }
 
 fn main() -> io::Result<()> {
-    let mut template_adapter = Adapter::new("Template", AdapterStage::Test);
+    let mut template_adapter = Adapter::new("Template", AdapterStage::Test, true);
     let mut write_stream = UnixStream::connect(get_runtime_dir().join("voicyAdapter.sock"))?;
     let mut reader = BufReader::new(write_stream.try_clone()?);
 
@@ -51,11 +51,12 @@ fn main() -> io::Result<()> {
             break;
         };
 
-        template_adapter.transition(AdapterState::BUSY, &mut write_stream)?;
         match msg {
             CoreMsg::Ping => {
+                template_adapter.transition(AdapterState::BUSY, &mut write_stream)?;
                 ping();
                 send_msg(&mut write_stream, &AdapterMsg::Pong)?;
+                template_adapter.transition(AdapterState::IDLE, &mut write_stream)?;
             }
             CoreMsg::Halt => {
                 template_adapter.transition(AdapterState::HALT, &mut write_stream)?;
@@ -63,12 +64,15 @@ fn main() -> io::Result<()> {
                 break;
             }
             CoreMsg::Suspend => {
-                template_adapter.transition(AdapterState::IDLE, &mut write_stream)?;
+                println!("resources released");
                 template_adapter.transition(AdapterState::SUSPEND, &mut write_stream)?;
-                continue;
             }
-            CoreMsg::Resume | CoreMsg::Init { .. } => {}
+            CoreMsg::Resume => {
+                template_adapter.transition(AdapterState::IDLE, &mut write_stream)?;
+            }
+            CoreMsg::Init { .. } => {}
             CoreMsg::Request { id, .. } => {
+                template_adapter.transition(AdapterState::BUSY, &mut write_stream)?;
                 send_msg(
                     &mut write_stream,
                     &AdapterMsg::Error {
@@ -76,10 +80,9 @@ fn main() -> io::Result<()> {
                         message: "Unsupported request on template adapter".to_string(),
                     },
                 )?;
+                template_adapter.transition(AdapterState::IDLE, &mut write_stream)?;
             }
         }
-
-        template_adapter.transition(AdapterState::IDLE, &mut write_stream)?;
     }
     Ok(())
 }
