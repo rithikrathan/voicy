@@ -17,6 +17,7 @@ use voicy_protocol::{
 
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
 pub const DEFAULT_MAX_FAILURES: u32 = 3;
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HALT_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -37,6 +38,9 @@ pub struct AdapterSpec {
     pub idle_timeout: Duration,
     pub max_failures: u32,
     pub spawn_mode: SpawnMode,
+    pub request_timeout: Duration,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
 }
 
 impl AdapterSpec {
@@ -49,6 +53,9 @@ impl AdapterSpec {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_failures: DEFAULT_MAX_FAILURES,
             spawn_mode: SpawnMode::Primary,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            args: Vec::new(),
+            env: HashMap::new(),
         }
     }
 }
@@ -164,6 +171,8 @@ impl AdapterManager {
             spec.bin_path.display()
         );
         let mut cmd = Command::new(&spec.bin_path);
+        cmd.args(&spec.args);
+        cmd.envs(&spec.env);
         if let Some(ref name) = spec.name {
             cmd.env("VOICY_ADAPTER_ID", name);
         }
@@ -699,6 +708,22 @@ impl AdapterManager {
         Ok(())
     }
 
+    /// Reloads an adapter by halting it and spawning a fresh instance from a freshly loaded spec.
+    pub fn reload_adapter_with_spec(&self, id: &str, spec: AdapterSpec) -> io::Result<()> {
+        {
+            let adapters = self.adapters.lock().unwrap();
+            if !adapters.contains_key(id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Adapter '{}' not found", id),
+                ));
+            }
+        }
+        self.halt(id)?;
+        self.spawn_adapter_with_failures(spec, 0)?;
+        Ok(())
+    }
+
     /// Gracefully halts an adapter subprocess, killing it if it does not exit before the timeout.
     pub fn halt(&self, id: &str) -> io::Result<()> {
         let writer = {
@@ -824,6 +849,12 @@ impl AdapterManager {
             entry.name = name.clone();
             registry.insert(name, entry);
         }
+    }
+
+    /// Replaces the registered adapter entries with a freshly loaded configuration.
+    pub fn replace_entries(&self, entries: Vec<AdapterEntry>) {
+        self.registry.lock().unwrap().clear();
+        self.register_entries(entries);
     }
 
     /// Spawns every registered adapter that is enabled and marked primary.

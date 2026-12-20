@@ -48,8 +48,31 @@ pub enum AdapterStage {
     STT,
     TextPreprocess,
     TextPostprocess,
+    Dispatch,
     TTS,
     AudioPostprocess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdapterMode {
+    Extend,
+    Override,
+}
+
+impl AdapterStage {
+    pub fn supports_mode(self, mode: AdapterMode) -> bool {
+        match self {
+            AdapterStage::AudioPreprocess
+            | AdapterStage::TextPostprocess
+            | AdapterStage::TextPreprocess => matches!(mode, AdapterMode::Extend | AdapterMode::Override),
+            AdapterStage::Dispatch => matches!(mode, AdapterMode::Extend),
+            AdapterStage::STT
+            | AdapterStage::TTS
+            | AdapterStage::AudioPostprocess
+            | AdapterStage::Test => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,4 +144,41 @@ pub fn recv_msg<R: BufRead, T: DeserializeOwned>(reader: &mut R) -> io::Result<O
     let msg = serde_json::from_str::<T>(line.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_supports_mode_matrix() {
+        let cases = [
+            (AdapterStage::AudioPreprocess, true, true),
+            (AdapterStage::TextPostprocess, true, true),
+            (AdapterStage::TextPreprocess, true, true),
+            (AdapterStage::Dispatch, true, false),
+            (AdapterStage::STT, false, false),
+            (AdapterStage::TTS, false, false),
+            (AdapterStage::AudioPostprocess, false, false),
+            (AdapterStage::Test, false, false),
+        ];
+        for (stage, extend, override_) in cases {
+            assert_eq!(stage.supports_mode(AdapterMode::Extend), extend, "{:?} extend", stage);
+            assert_eq!(stage.supports_mode(AdapterMode::Override), override_, "{:?} override", stage);
+        }
+    }
+
+    #[test]
+    fn adapter_mode_serde_lowercase_roundtrip() {
+        for (mode, lower) in [
+            (AdapterMode::Extend, "extend"),
+            (AdapterMode::Override, "override"),
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, format!("\"{}\"", lower));
+            let parsed: AdapterMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, mode);
+        }
+        assert!(serde_json::from_str::<AdapterMode>("\"Extend\"").is_err());
+    }
 }
