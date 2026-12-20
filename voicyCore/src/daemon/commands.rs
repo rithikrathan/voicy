@@ -553,27 +553,15 @@ pub(super) fn handle_adapter_command(
             let _ = stream.write_all(b"error: missing adapter name\n");
         } else {
             let cfg = crate::adapters::adapter_config::AdaptersConfig::load();
-            match cfg.find_by_name(name) {
-                Some(entry) if entry.enabled => {
-                    let spec = entry.to_spec();
-                    adapter_manager.register_entries(vec![entry.clone()]);
-                    match adapter_manager.reload_adapter_with_spec(name, spec) {
-                        Ok(_) => {
-                            println!("[voicy] Adapter '{}' reloaded successfully", name);
-                            let _ = stream.write_all(b"ok\n");
-                        }
-                        Err(e) => {
-                            println!("[voicy] Failed to reload adapter '{}': {}", name, e);
-                            let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
-                        }
-                    }
-                }
+            let spec = match cfg.find_by_name(name) {
+                Some(entry) if entry.enabled => Some(entry.to_spec()),
                 Some(_) => {
                     println!(
                         "[voicy] Adapter '{}' is disabled in adapters.toml; skipping reload",
                         name
                     );
                     let _ = stream.write_all(b"error: adapter is disabled\n");
+                    None
                 }
                 None => {
                     println!(
@@ -581,6 +569,20 @@ pub(super) fn handle_adapter_command(
                         name
                     );
                     let _ = stream.write_all(b"error: adapter not found in config\n");
+                    None
+                }
+            };
+            if let Some(spec) = spec {
+                adapter_manager.replace_entries(cfg.adapters);
+                match adapter_manager.reload_adapter_with_spec(name, spec) {
+                    Ok(_) => {
+                        println!("[voicy] Adapter '{}' reloaded successfully", name);
+                        let _ = stream.write_all(b"ok\n");
+                    }
+                    Err(e) => {
+                        println!("[voicy] Failed to reload adapter '{}': {}", name, e);
+                        let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
+                    }
                 }
             }
         }
