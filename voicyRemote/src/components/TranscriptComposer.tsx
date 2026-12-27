@@ -6,6 +6,7 @@ export interface TranscriptComposerProps {
   onChange: (value: string) => void;
   onClear: () => void;
   isRecording: boolean;
+  onFocusChange?: (focused: boolean) => void;
 }
 
 export function TranscriptComposer({
@@ -13,6 +14,7 @@ export function TranscriptComposer({
   onChange,
   onClear,
   isRecording,
+  onFocusChange,
 }: TranscriptComposerProps) {
   const hasText = text.length > 0;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -44,22 +46,16 @@ export function TranscriptComposer({
       )}
 
       <div className="relative flex-1 min-h-0 flex flex-col">
-        {!text && (
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-0 pt-2">
-            <p className={`text-base font-medium ${isRecording ? 'text-red-400' : 'text-zinc-500'}`}>
-              {isRecording ? 'Listening…' : 'Speak or type'}
-            </p>
-          </div>
-        )}
-
         <textarea
           ref={textareaRef}
           value={text}
           onChange={(e) => onChange(e.target.value)}
-          placeholder=""
+          onFocus={() => onFocusChange?.(true)}
+          onBlur={() => onFocusChange?.(false)}
+          placeholder={isRecording ? '' : 'Speak or type'}
           rows={4}
           spellCheck={false}
-          className="relative z-10 w-full flex-1 min-h-0 bg-transparent border-0 outline-none focus:outline-none focus:ring-0 ring-0 resize-none text-zinc-100 text-[21px] leading-relaxed font-normal overflow-y-auto selection:bg-red-900/40 select-text caret-red-500"
+          className="relative z-10 w-full flex-1 min-h-0 bg-transparent border-0 outline-none focus:outline-none focus:ring-0 ring-0 resize-none text-zinc-100 placeholder:text-zinc-500 text-[21px] leading-relaxed font-normal overflow-y-auto selection:bg-red-900/40 select-text caret-red-500"
         />
         {isOverflowing && (
           <div className="pointer-events-none absolute bottom-1 right-1 z-20 text-zinc-500/75 animate-pulse">

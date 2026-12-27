@@ -1,47 +1,40 @@
-# Voicy Client <-> Daemon Parity & Architecture Plan
+# Voicy Client <-> Daemon Contract (Android-Only STT/TTS + Local Dataset Dump)
 
-**Branch**: `feat/daemon-parity` (branched from `master` `d1de882`)  
-**Principle**: The `voicy` daemon is the **single source of truth**. `voicyClient` (Android/Tauri) acts as a **remote control** exposing every daemon capability without changing the core user interaction flow (orb + toggle/PTT mic + swipe-to-discard + quick actions).  
-**Scope Lock**:
-- Do **NOT** modify `voicy` daemon core files (`daemon.rs`, `main.rs`, `output.rs`, etc.).
-- Daemon-side bridge changes are permitted **only** in `/mnt/sda4/projects/voicy/src/client/remote/ws_server.rs` (if needed to forward/broadcast daemon state or action results cleanly).
+**Branch**: `feat/android-only-dataset`
 
----
+## 1. Speech Engines
+- **Phone STT**: Android `SpeechRecognizer` (via `VoicyBridge.kt`).
+  - API 33+ attempts `AudioRecord` PCM16 mono 16 kHz tee through `ParcelFileDescriptor.createPipe()` and `RecognizerIntent.EXTRA_AUDIO_SOURCE`.
+  - Falls back to plain `SpeechRecognizer` on API < 33, `AudioRecord` initialization failure, or early `ERROR_AUDIO` / `ERROR_CLIENT` before any partial/final result.
+- **Phone TTS**: Android `TextToSpeech` (via `VoicyBridge.kt`).
+  - Synthesizes chunks with `synthesizeToFile(...)`, normalizes to mono 16-bit LE PCM, optionally saves locally with RIFF `LIST`/`INFO` metadata, and plays via streaming `AudioTrack` with immediate cancellation.
+- Bundled Sherpa-ONNX Kotlin wrappers (`com.k2fsa`), `ptts`, and `jni` dependencies have been removed.
 
-## 1. Confirmed Decisions
+## 2. Optional WebSocket Auth (`ws_auth_token`)
+- When `authToken` is non-empty:
+  1. Connect to `ws://<host>:<port>?token=<url-encoded-token>`.
+  2. Send `{ "type": "AUTH", "token": "<token>" }` as the very first frame in `ws.onopen` before `SET_TTS_ROUTING` and `refreshAll()`.
 
-1. **Speech-to-Text (STT) Mode**:
-   - Keep on-device Sherpa-ONNX Whisper (`AndroidVoicy.transcribeAudioBase64` in `LocalSttService.ts`) as the phone's primary STT engine (100% offline, no Android OS `SpeechRecognizer` silence cut-offs or cloud dependency).
-   - **Do NOT** add remote desktop mic trigger controls (`toggle` / `cancel` for desktop recording) to the Android app.
+## 3. Local Dataset Storage & WAV Contract
+- Stored under app-private `filesDir/dataset/` with `pending/stt/`, `pending/tts/`, `tmp/`, and atomic `dataset_index.json`.
+- Container: mono, 16-bit signed little-endian PCM WAV. Accepted sample rates: `8000, 16000, 22050, 24000, 44100, 48000` Hz (native rate preserved).
+- RIFF `LIST`/`INFO` subchunks (tag + `u32le(utf8.size + 1)` + UTF-8 bytes + `0x00` terminator + `0x00` pad byte if length odd):
+  - `INAM`: final transcript (`raw` or user-edited for STT; spoken text for TTS)
+  - `IART`: `"client_stt"` or `"client_tts"`
+  - `ICRD`: ISO-8601 UTC timestamp
+  - `ICMT`: compact JSON metadata (`schema_version`, `sample_id`, `source`, `created_at`, `raw_text`, `final_text`, `locale`, `voice`, `engine`, `target`, `session_id`, `sample_rate`, `channels`, `bits_per_sample`, `duration_ms`, `pcm_sha256`, `preprocessed`)
+- `file_sha256` is NEVER embedded inside the WAV; it is stored in `dataset_index.json` and sent in `DATASET_SAMPLE_BEGIN`.
 
-2. **`Stop Speech` & `Queue Free` Buttons**:
-   - Fix `handleStopTts()` and `handleQueueFree()` in `src/App.tsx` so they stop **both** phone-local TTS (`localTts.stop()`) **and** desktop daemon Phonon TTS (`{ type: 'ACTION', action: 'stop_tts' }` and `{ type: 'ACTION', action: 'queue_free' }`).
-
----
-
-## 2. Full Daemon <-> Client Feature Gaps
-
-### A. Broken / Unwired WebSocket Messages
-- Fix `STOP_TTS` and `QUEUE_FREE` in `src/App.tsx` to send `{ type: 'ACTION', action: 'stop_tts' }` and `{ type: 'ACTION', action: 'queue_free' }` alongside `localTts.stop()`.
-- Handle `STATE_UPDATE` and `ACTION_RESULT` from `ws_server.rs` (and update `ws_server.rs` to actually send `DaemonOutMessage::ActionResult` back to clients so queries like `STATUS_FULL`, `LIST_VOICES`, `TARGET:LIST`, `MODEL`, `DATASET:STATUS` populate UI state).
-- Fix `App.tsx` WebSocket `useEffect` dependencies (`[daemonHost, daemonPort, activeVoice, volume]` currently closes & reconnects the WebSocket on every volume/voice change).
-
-### B. Target & Slot Control (`0–9` / `0..=255` + `--dictate`)
-- Expose primary target + slots (`0..=9` quick slots and `0..=255` support) via `TARGET:LIST`, `TARGET:<dest>`, `TARGET:<dest>:SLOT:<n>`, `TARGET:CLR_ALL`.
-- Support switching between tmux targeted delivery and desktop dictation (`--dictate`), instead of hardcoding `is_dictate: false` on `DELIVER_TEXT`.
-
-### C. Daemon Status & Diagnostics (No Desktop Mic Trigger)
-- Fetch & display `STATUS_FULL`: daemon state (`recording`, `transcribing`, `typing`, `speaking`, `idle`), `client_mode_enabled`, process RSS/virtual memory, STT/TTS model memory, active Whisper model, TTS enabled/speaking status, and active desktop voice.
-
-### D. STT Model & Dataset Controls
-- Query available Whisper profiles (`MODEL`) and allow hot-swapping active daemon model (`MODEL:<name>`).
-- View and toggle daemon dataset collection (`DATASET:STATUS`, `DATASET:AUDIO:ON/OFF`, `DATASET:TEXT:ON/OFF`).
-
-### E. Full TTS Voice Catalog & Desktop `SPEAK`
-- Replace hardcoded 9 `favoriteVoices` in `App.tsx` with the daemon's `voices.json` catalog (`LIST_VOICES`) synced from the daemon.
-- Support triggering desktop speech (`ACTION: "speak"`) in addition to phone TTS playback routing (`SET_TTS_ROUTING`).
-- Review local TTS fallback wording/engine state in `LocalTtsService.ts` (`AndroidVoicy` native bridge vs WebView `speechSynthesis`).
-
-### F. Virtual Keys, Resend & Unused Components
-- Expand key controls beyond `Enter`, `ESC`, `Ctrl+C`, `Alt+M` (`Backspace`, `Tab`, arrows, `Ctrl+D`, `Ctrl+Z`, and `resend` / `__VOICY_RESEND__`).
-- Wire or clean up unused components (`ModelPromptDialog.tsx`, `ThinkingOrb.tsx`, `WebpOrb.tsx`, `PlexusWaveBackup.tsx`) and `onPartial` transcript preview.
+## 4. WebSocket Binary Chunked Dump Protocol
+- Batches default to max `500` files / `500 MiB` (`524288000` bytes) and respect daemon limits returned in `DATASET_DUMP_READY`.
+- Sequence per batch:
+  1. Client -> `DATASET_DUMP_BEGIN` `{ dump_id, expected_count, total_bytes }`
+  2. Daemon -> `DATASET_DUMP_READY` `{ dump_id, max_chunk_bytes, max_file_bytes, max_batch_files, max_batch_bytes }`
+  3. Per sample:
+     - Client -> `DATASET_SAMPLE_BEGIN` `{ dump_id, sample_id, source: "stt"|"tts", filename, size_bytes, file_sha256, sample_rate, duration_ms, created_at }`
+     - Client -> raw binary `Uint8Array` chunks (`<= max_chunk_bytes`, default `65536`)
+     - Client -> `DATASET_SAMPLE_END` `{ dump_id, sample_id }`
+     - Daemon -> `DATASET_SAMPLE_ACK` `{ dump_id, sample_id, status: "staged_verified"|"already_exists_verified"|"failed", reason? }`
+  4. Client -> `DATASET_DUMP_COMMIT` `{ dump_id }` (or `DATASET_DUMP_ABORT` if 0 staged / error)
+  5. Daemon -> `DATASET_DUMP_ACK` `{ dump_id, verified: [{ sample_id, file_sha256, status }], failed: [{ sample_id, reason }] }`
+- **Deletion invariant**: Delete a local sample ONLY when BOTH its `sample_id` AND exact `file_sha256` appear in `DATASET_DUMP_ACK.verified[]` with `status == "committed" || status == "already_exists_verified"`.

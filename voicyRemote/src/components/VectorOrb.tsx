@@ -84,9 +84,8 @@ export const VectorOrb: React.FC<VectorOrbProps> = ({
 
     const resize = () => {
       const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      const cssW = rect.width || canvas.clientWidth || 1;
-      const cssH = rect.height || canvas.clientHeight || 1;
+      const cssW = canvas.clientWidth || 1;
+      const cssH = canvas.clientHeight || 1;
       const w = Math.max(1, Math.round(cssW * dpr));
       const h = Math.max(1, Math.round(cssH * dpr));
       if (canvas.width !== w || canvas.height !== h) {

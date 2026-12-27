@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="108" viewBox="0 0 108 108">
+  <defs>
+    <radialGradient id="voicy-bg-glow" cx="54" cy="54" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B0B14" />
+      <stop offset="52%" stop-color="#14060A" />
+      <stop offset="100%" stop-color="#050507" />
+    </radialGradient>
+    <linearGradient id="voicy-petal-center" x1="54" y1="30" x2="54" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB7185" />
+      <stop offset="55%" stop-color="#EF4444" />
+      <stop offset="100%" stop-color="#B91C1C" />
+    </linearGradient>
+    <linearGradient id="voicy-petal-inner" x1="54" y1="38" x2="54" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EF4444" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#991B1B" stop-opacity="0.95" />
+    </linearGradient>
+    <linearGradient id="voicy-petal-outer" x1="54" y1="50" x2="54" y2="68" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DC2626" stop-opacity="0.90" />
+      <stop offset="100%" stop-color="#7F1D1D" stop-opacity="0.92" />
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="108" height="108" fill="#050507" />
+  <circle cx="54" cy="54" r="46" fill="url(#voicy-bg-glow)" />
+  <circle cx="54" cy="54" r="30.5" fill="none" stroke="#EF4444" stroke-opacity="0.32" stroke-width="1.4" />
+  <circle cx="54" cy="54" r="25.5" fill="#EF4444" fill-opacity="0.06" />
+  <path d="M54 65.2C43.1 64.9 34.4 60.2 28.8 51.2C37.8 50.6 45.3 54.3 54 65.2Z" fill="url(#voicy-petal-outer)" stroke="#F87171" stroke-opacity="0.45" stroke-width="0.9" stroke-linejoin="round" />
+  <path d="M54 65.2C64.9 64.9 73.6 60.2 79.2 51.2C70.2 50.6 62.7 54.3 54 65.2Z" fill="url(#voicy-petal-outer)" stroke="#F87171" stroke-opacity="0.45" stroke-width="0.9" stroke-linejoin="round" />
+  <path d="M54 61C46.2 56 40.3 48.4 39.4 38.6C47.8 41.1 52.9 47.6 54 61Z" fill="url(#voicy-petal-inner)" stroke="#FCA5A5" stroke-opacity="0.48" stroke-width="0.9" stroke-linejoin="round" />
+  <path d="M54 61C61.8 56 67.7 48.4 68.6 38.6C60.2 41.1 55.1 47.6 54 61Z" fill="url(#voicy-petal-inner)" stroke="#FCA5A5" stroke-opacity="0.48" stroke-width="0.9" stroke-linejoin="round" />
+  <path d="M54 30.2C60.2 38.9 61.8 48.1 54 61C46.2 48.1 47.8 38.9 54 30.2Z" fill="url(#voicy-petal-center)" stroke="#FECACA" stroke-opacity="0.65" stroke-width="1.0" stroke-linejoin="round" />
+  <path d="M37.2 74.6C47.8 77.5 60.2 77.5 70.8 74.6" fill="none" stroke="#F87171" stroke-width="2.4" stroke-linecap="round" />
+  <circle cx="54" cy="49.5" r="2.6" fill="#FFF1F2" />
+</svg>

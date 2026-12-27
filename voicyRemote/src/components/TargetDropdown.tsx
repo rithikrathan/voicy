@@ -12,6 +12,7 @@ export interface TargetDropdownProps {
   onSelectDeliveryMode: (mode: DeliveryTargetSelection) => void;
   primaryTarget: string | null;
   slots: Record<string, string>;
+  paneNames?: Record<string, string>;
   onRain?: () => void;
 }
 
@@ -32,6 +33,7 @@ export const TargetDropdown: React.FC<TargetDropdownProps> = ({
   onSelectDeliveryMode,
   primaryTarget,
   slots,
+  paneNames,
   onRain,
 }) => {
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -82,7 +84,12 @@ export const TargetDropdown: React.FC<TargetDropdownProps> = ({
     };
   }, [isOpen]);
 
-  const primaryLabel = primaryTarget && primaryTarget !== 'none' ? primaryTarget : 'dictate';
+  const formatTargetName = (dest?: string | null): string => {
+    if (!dest) return '—';
+    return paneNames?.[dest] || extractWindowName(dest);
+  };
+
+  const primaryLabel = primaryTarget && primaryTarget !== 'none' ? (paneNames?.[primaryTarget] || primaryTarget) : 'dictate';
 
   const handleSelect = (mode: DeliveryTargetSelection) => {
     onSelectDeliveryMode(mode);
@@ -108,7 +115,7 @@ export const TargetDropdown: React.FC<TargetDropdownProps> = ({
         )}
         {selection.kind === 'slot' && (
           <span className="min-w-0 truncate text-red-400 font-medium">
-            {slots[String(selection.slot)] || `Slot ${selection.slot}`}
+            {paneNames?.[slots[String(selection.slot)]] || slots[String(selection.slot)] || `Slot ${selection.slot}`}
           </span>
         )}
         {selection.kind === 'dictate' && (
@@ -223,7 +230,7 @@ export const TargetDropdown: React.FC<TargetDropdownProps> = ({
                       >
                         <span className="text-xs font-semibold font-mono tabular-nums">{slot}</span>
                         <span className={`max-w-full truncate text-[11px] font-mono ${isAssigned ? 'text-zinc-300' : 'text-zinc-600'}`}>
-                          {extractWindowName(dest)}
+                          {formatTargetName(dest)}
                         </span>
                       </button>
                     );

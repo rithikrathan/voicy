@@ -1,7 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Cpu,
   Send,
   Server,
   Settings,
@@ -9,17 +8,23 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
-import { FAVORITE_VOICES, STORAGE_KEYS } from './types/voicy';
+import { STORAGE_KEYS } from './types/voicy';
 import type {
+  AndroidVoiceInfo,
   DaemonStatusFull,
   DeliveryTargetSelection,
-  ModelsSnapshot,
   OrbState,
   TmuxPaneInfo,
-  VoiceCatalogEntry,
+  TtsPromptEvent,
 } from './types/voicy';
 import { useDaemonSocket } from './services/DaemonClient';
 import type { DaemonClientApi } from './services/DaemonClient';
+import {
+  localDataset,
+  type DatasetDumpProgress,
+  type DatasetDumpSummary,
+  type DatasetStats,
+} from './services/LocalDatasetService';
 import { VectorOrb } from './components/VectorOrb';
 import { TargetDropdown } from './components/TargetDropdown';
 import { TranscriptComposer } from './components/TranscriptComposer';
@@ -72,6 +77,13 @@ const buildDeliveryOptions = (selection: DeliveryTargetSelection) => ({
   slot: selection.kind === 'slot' ? selection.slot : undefined,
 });
 
+const readInitialLocalDatasetEnabled = (): boolean => {
+  const stored = localStorage.getItem(STORAGE_KEYS.localDatasetEnabled);
+  if (stored === 'true') return true;
+  if (stored === 'false') return false;
+  return localDataset.isCollectionEnabled();
+};
+
 export default function App() {
   // Connection and settings
   const [daemonHost, setDaemonHost] = useState(
@@ -80,12 +92,11 @@ export default function App() {
   const [daemonPort, setDaemonPort] = useState(
     () => localStorage.getItem(STORAGE_KEYS.port) || '9099',
   );
+  const [authToken, setAuthToken] = useState(
+    () => localStorage.getItem(STORAGE_KEYS.authToken) || '',
+  );
   const [showSettings, setShowSettings] = useState(false);
   const [connected, setConnected] = useState(false);
-  const [isModelLoaded, setIsModelLoaded] = useState(() => localStt.isModelReady());
-  const [isModelLoading, setIsModelLoading] = useState(() => localStt.isModelLoading());
-  const [modelProgressPercent, setModelProgressPercent] = useState(0);
-  const [, setModelProgressStatus] = useState('');
 
   // Client / delivery state
   const [clientEnabled, setClientEnabled] = useState(true);
@@ -96,14 +107,14 @@ export default function App() {
     useState<DeliveryTargetSelection>(readStoredTargetSelection);
   const [primaryTarget, setPrimaryTarget] = useState<string | null>(null);
   const [slots, setSlots] = useState<Record<string, string>>({});
+  const [paneNames, setPaneNames] = useState<Record<string, string>>({});
 
   // UI / orb state
   const [activeState, setActiveState] = useState<OrbState>('idle');
   const [lastAction, setLastAction] = useState('');
   const [activeVoice, setActiveVoice] = useState(
-    () => localStorage.getItem(STORAGE_KEYS.activeVoice) || 'Alba',
+    () => localStorage.getItem(STORAGE_KEYS.activeVoice) || '',
   );
-  const [useAndroidTts, setUseAndroidTts] = useState(() => localStorage.getItem('voicy_use_android_tts') === 'true');
   const [volume, setVolume] = useState(() => {
     const raw = localStorage.getItem(STORAGE_KEYS.volume);
     if (raw === null) return 100;
@@ -117,17 +128,22 @@ export default function App() {
   const [headsetMode, setHeadsetMode] = useState<'toggle' | 'ptt'>(
     () => (localStorage.getItem(STORAGE_KEYS.headsetMode) as 'toggle' | 'ptt') || 'toggle',
   );
-  const [sttAvailable, setSttAvailable] = useState(true);
+  const [sttAvailable, setSttAvailable] = useState(false);
   const [isTtsSpeaking, setIsTtsSpeaking] = useState(false);
 
-  // Daemon telemetry / catalog
+  // Daemon telemetry & Android voices
   const [daemonStatusFull, setDaemonStatusFull] = useState<DaemonStatusFull | null>(null);
-  const [modelsSnapshot, setModelsSnapshot] = useState<ModelsSnapshot | null>(null);
-  const [voicesCatalog, setVoicesCatalog] = useState<VoiceCatalogEntry[]>(() =>
-    FAVORITE_VOICES.map((name) => ({ name, description: 'Bundled default voice' })),
-  );
+  const [androidVoices, setAndroidVoices] = useState<AndroidVoiceInfo[]>([]);
   const [, setTmuxPanes] = useState<TmuxPaneInfo[]>([]);
-  const [isSwitchingModel, setIsSwitchingModel] = useState(false);
+
+  // Local dataset state
+  const [localDatasetEnabled, setLocalDatasetEnabled] = useState<boolean>(
+    readInitialLocalDatasetEnabled,
+  );
+  const [datasetStats, setDatasetStats] = useState<DatasetStats>(() => localDataset.getStats());
+  const [isDumpingDataset, setIsDumpingDataset] = useState(false);
+  const [dumpProgress, setDumpProgress] = useState<DatasetDumpProgress | null>(null);
+  const [lastDumpSummary, setLastDumpSummary] = useState<DatasetDumpSummary | null>(null);
 
   // Recording / gesture state
   const [isRecording, setIsRecording] = useState(false);
@@ -136,12 +152,15 @@ export default function App() {
   const [isDiscarding, setIsDiscarding] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isTargetMenuOpen, setIsTargetMenuOpen] = useState(false);
+  const [isViewportShrunk, setIsViewportShrunk] = useState(false);
+  const isKeyboardOpen = isViewportShrunk;
   const [draftText, setDraftText] = useState(
     () => localStorage.getItem(STORAGE_KEYS.draftText) || '',
   );
 
   // Refs
   const phoneTtsEnabledRef = useRef(phoneTtsEnabled);
+  const localDatasetEnabledRef = useRef(localDatasetEnabled);
   const activeVoiceRef = useRef(activeVoice);
   const volumeRef = useRef(volume);
   const isBtwRef = useRef(isBtwMode);
@@ -149,7 +168,11 @@ export default function App() {
   const activeStateRef = useRef<OrbState>(activeState);
   const isTtsSpeakingRef = useRef(isTtsSpeaking);
   const targetSelectionRef = useRef(targetSelection);
+  const primaryTargetRef = useRef(primaryTarget);
+  const slotsRef = useRef(slots);
   const draftTextRef = useRef(draftText);
+  const lastSttSampleIdsRef = useRef<string[]>([]);
+  const daemonTtsRequestIdsRef = useRef<Set<string>>(new Set());
   const audioLevelRef = useRef(0);
   const dragOffsetYRef = useRef(0);
   const isDraggingRef = useRef(false);
@@ -166,6 +189,12 @@ export default function App() {
     phoneTtsEnabledRef.current = phoneTtsEnabled;
     localStorage.setItem(STORAGE_KEYS.phoneTts, String(phoneTtsEnabled));
   }, [phoneTtsEnabled]);
+
+  useEffect(() => {
+    localDatasetEnabledRef.current = localDatasetEnabled;
+    localStorage.setItem(STORAGE_KEYS.localDatasetEnabled, String(localDatasetEnabled));
+    localDataset.setCollectionEnabled(localDatasetEnabled);
+  }, [localDatasetEnabled]);
 
   useEffect(() => {
     activeVoiceRef.current = activeVoice;
@@ -201,9 +230,81 @@ export default function App() {
   }, [targetSelection]);
 
   useEffect(() => {
+    primaryTargetRef.current = primaryTarget;
+  }, [primaryTarget]);
+
+  useEffect(() => {
+    slotsRef.current = slots;
+  }, [slots]);
+
+  useEffect(() => {
     draftTextRef.current = draftText;
     localStorage.setItem(STORAGE_KEYS.draftText, draftText);
   }, [draftText]);
+
+  const refreshAndroidVoices = useCallback(() => {
+    setAndroidVoices(localTts.listVoices());
+  }, []);
+
+  const refreshDatasetStats = useCallback(() => {
+    setDatasetStats(localDataset.getStats());
+  }, []);
+
+  // Sync native bridge availability, voices, dataset stats, and dataset change events.
+  useEffect(() => {
+    setSttAvailable(localStt.isAvailable() || localStt.isNativeBridgeAvailable());
+    localDataset.setCollectionEnabled(localDatasetEnabledRef.current);
+    refreshAndroidVoices();
+    refreshDatasetStats();
+
+    const unsubscribe = localDataset.onDatasetChanged(() => {
+      refreshDatasetStats();
+    });
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setSttAvailable(localStt.isAvailable() || localStt.isNativeBridgeAvailable());
+        refreshAndroidVoices();
+        refreshDatasetStats();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [refreshAndroidVoices, refreshDatasetStats]);
+
+  // Wire TTS lifecycle events -> daemon TTS_ACK (for daemon-issued requests) and orb state.
+  useEffect(() => {
+    localTts.setEventListener((requestId, status, message) => {
+      if (daemonTtsRequestIdsRef.current.has(requestId)) {
+        daemonRef.current?.sendTtsAck(requestId, status, message || undefined);
+        if (status !== 'started') {
+          daemonTtsRequestIdsRef.current.delete(requestId);
+        }
+      }
+
+      if (status === 'started') {
+        setIsTtsSpeaking(true);
+        setActiveState('response');
+      } else if (!localTts.isSpeaking()) {
+        setIsTtsSpeaking(false);
+        if (!isRecordingRef.current && activeStateRef.current === 'response') {
+          setActiveState('idle');
+        }
+      }
+
+      if (status === 'error' && message) {
+        setLastAction(`TTS error: ${message}`);
+      }
+    });
+
+    return () => {
+      localTts.setEventListener(null);
+    };
+  }, []);
 
   // Pre-instantiated audio pool to prevent first-play latency / clipping.
   useEffect(() => {
@@ -242,47 +343,9 @@ export default function App() {
     }
   };
 
-  // Auto-load the on-device Whisper model on launch and on resume.
-  useEffect(() => {
-    localStt.onModelStatusChange((loaded) => {
-      setIsModelLoaded(loaded);
-      setIsModelLoading(localStt.isModelLoading());
-    });
-    localStt.onModelProgress((percent, status) => {
-      setModelProgressPercent(percent);
-      setModelProgressStatus(status);
-    });
-
-    if (!localStt.isModelReady() && !localStt.isModelLoading()) {
-      setIsModelLoading(true);
-      localStt.triggerLoadModel();
-    }
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        if (!localStt.isModelReady() && !localStt.isModelLoading()) {
-          setIsModelLoading(true);
-          localStt.triggerLoadModel();
-        }
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', handleVisibilityChange);
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', handleVisibilityChange);
-    };
-  }, []);
-
-  useEffect(() => {
-    setSttAvailable(localStt.isNativeBridgeAvailable());
-  }, []);
-
   // Android hardware back button: close overlays in priority order.
   useEffect(() => {
-    (window as any).handleHardwareBack = () => {
+    (window as unknown as { handleHardwareBack?: () => string }).handleHardwareBack = () => {
       if (isTargetMenuOpen) {
         setIsTargetMenuOpen(false);
         return 'true';
@@ -299,43 +362,98 @@ export default function App() {
     };
 
     return () => {
-      delete (window as any).handleHardwareBack;
+      delete (window as unknown as { handleHardwareBack?: () => string }).handleHardwareBack;
     };
   }, [isTargetMenuOpen, isDrawerOpen, showSettings]);
 
-  // Headset button routing.
+  // Track onscreen keyboard authoritatively via Android WindowInsetsCompat.Type.ime()
+  // (so Back-button dismiss always restores UI), with visualViewport fallback on web.
   useEffect(() => {
-    (window as any).onHeadsetEvent = (evt: 'down' | 'up' | 'toggle') => {
+    let nativeImeActive = false;
+    let wasOpen = false;
+    const applyImeState = (open: boolean) => {
+      setIsViewportShrunk(open);
+      if (wasOpen && !open) {
+        const el = document.activeElement;
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          el.blur();
+        }
+      }
+      wasOpen = open;
+    };
+
+    (window as unknown as { onVoicyImeChanged?: (visible: boolean, heightPx?: number) => void }).onVoicyImeChanged = (
+      visible: boolean,
+    ) => {
+      nativeImeActive = true;
+      applyImeState(Boolean(visible));
+    };
+
+    const vv = window.visualViewport;
+    let baseline = vv ? Math.max(window.innerHeight, vv.height) : window.innerHeight;
+    const checkViewport = () => {
+      if (nativeImeActive) return;
+      const h = vv ? vv.height : window.innerHeight;
+      if (h > baseline) baseline = h;
+      applyImeState(baseline - h > 120);
+    };
+
+    vv?.addEventListener('resize', checkViewport);
+    window.addEventListener('resize', checkViewport);
+    return () => {
+      delete (window as unknown as { onVoicyImeChanged?: (visible: boolean, heightPx?: number) => void }).onVoicyImeChanged;
+      vv?.removeEventListener('resize', checkViewport);
+      window.removeEventListener('resize', checkViewport);
+    };
+  }, []);
+
+  // Headset button routing (auto-send immediately after headset recording stops).
+  useEffect(() => {
+    (window as unknown as { onHeadsetEvent?: (evt: 'down' | 'up' | 'toggle') => void }).onHeadsetEvent = (
+      evt: 'down' | 'up' | 'toggle',
+    ) => {
       if (!clientEnabled) return;
       if (evt === 'toggle') {
+        if (isRecordingRef.current) {
+          autoSendAfterStopRef.current = true;
+        }
         toggleRecordingRef.current();
       } else if (headsetMode === 'ptt') {
         if (evt === 'down') {
           if (!isRecordingRef.current) startRecordingRef.current();
         } else if (evt === 'up') {
-          if (isRecordingRef.current) stopRecordingRef.current();
+          if (isRecordingRef.current) {
+            autoSendAfterStopRef.current = true;
+            stopRecordingRef.current();
+          }
         }
       } else if (evt === 'down') {
+        if (isRecordingRef.current) {
+          autoSendAfterStopRef.current = true;
+        }
         toggleRecordingRef.current();
       }
     };
 
     return () => {
-      delete (window as any).onHeadsetEvent;
+      delete (window as unknown as { onHeadsetEvent?: (evt: 'down' | 'up' | 'toggle') => void }).onHeadsetEvent;
     };
   }, [clientEnabled, headsetMode]);
 
   const daemon = useDaemonSocket({
     host: daemonHost,
     port: daemonPort,
+    authToken,
     phoneTtsEnabled,
     onClientStatus: (enabled) => {
       setClientEnabled(enabled);
       if (!enabled) setLastAction('Client disabled by daemon');
     },
-    onStatusUpdate: (target) => {
+    onStatusUpdate: (target, _isBtw, targetName) => {
       setPrimaryTarget(target);
-      // TARGETS_UPDATE only follows ws target actions / connect, so refresh.
+      if (target && targetName) {
+        setPaneNames((prev) => ({ ...prev, [target]: targetName }));
+      }
       void daemonRef.current?.fetchTargets();
     },
     onStateUpdate: (state) => {
@@ -352,19 +470,37 @@ export default function App() {
     onTargetsUpdate: (snapshot) => {
       setPrimaryTarget(snapshot.primary);
       setSlots(snapshot.slots);
+      if (snapshot.pane_names) {
+        setPaneNames(snapshot.pane_names);
+      }
     },
-    onTtsPrompt: (text) => {
+    onTtsPrompt: (event: TtsPromptEvent) => {
       playSound('/sounds/tts_start.wav');
       if (!phoneTtsEnabledRef.current) return;
-      setActiveState('response');
-      setIsTtsSpeaking(true);
-      setLastAction(`Phone TTS: "${text.slice(0, 20)}..."`);
-      localTts
-        .speak(text, { voice: activeVoiceRef.current, volume: volumeRef.current })
-        .finally(() => {
-          setIsTtsSpeaking(false);
-          setActiveState('idle');
-        });
+      const localId = `local_tts_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      const reqId = event.request_id || localId;
+      if (event.request_id) {
+        daemonTtsRequestIdsRef.current.add(event.request_id);
+      }
+      localTts.speakQueued({
+        requestId: reqId,
+        text: event.text,
+        rawText: event.raw_text || event.text,
+        voice: activeVoiceRef.current,
+        volume: volumeRef.current,
+        interrupt: event.interrupt === true,
+        saveToDataset: localDatasetEnabledRef.current,
+      });
+    },
+    onTtsCancel: (requestId) => {
+      localTts.cancel(requestId);
+    },
+    onTtsClear: () => {
+      localTts.clearQueue();
+      setIsTtsSpeaking(false);
+      if (!isRecordingRef.current && activeStateRef.current === 'response') {
+        setActiveState('idle');
+      }
     },
     onActionError: (message) => {
       setLastAction(`Error: ${message}`);
@@ -373,12 +509,9 @@ export default function App() {
       setDaemonStatusFull(status);
       setPrimaryTarget(status.target);
       setSlots(status.slots);
-    },
-    onVoicesLoaded: (voices) => {
-      if (voices.length > 0) setVoicesCatalog(voices);
-    },
-    onModelsLoaded: (models) => {
-      setModelsSnapshot(models);
+      if (status.pane_names) {
+        setPaneNames(status.pane_names);
+      }
     },
     onTmuxPanesLoaded: (panes) => {
       setTmuxPanes(panes);
@@ -398,9 +531,16 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.port, port);
   };
 
-  const handleTriggerLoadModel = () => {
-    setIsModelLoading(true);
-    localStt.triggerLoadModel();
+  const saveAuthToken = (token: string) => {
+    setAuthToken(token);
+    localStorage.setItem(STORAGE_KEYS.authToken, token);
+  };
+
+  const resolveCurrentTargetLabel = (): string => {
+    const sel = targetSelectionRef.current;
+    if (sel.kind === 'dictate') return 'dictate';
+    if (sel.kind === 'slot') return slotsRef.current[String(sel.slot)] || `slot:${sel.slot}`;
+    return primaryTargetRef.current || '';
   };
 
   const deliverCurrentText = (textToSend: string) => {
@@ -412,12 +552,14 @@ export default function App() {
     }
 
     const options = buildDeliveryOptions(targetSelectionRef.current);
+    const requestId = `del_${Date.now()}`;
     const delivered = daemonRef.current?.deliverText({
       text: clean,
       isBtw: isBtwRef.current,
       isDictate: options.isDictate,
       slot: options.slot,
       pressEnter: true,
+      requestId,
     });
 
     if (!delivered) {
@@ -425,6 +567,17 @@ export default function App() {
       setActiveState('idle');
       return;
     }
+
+    // Update local STT sample metadata if this delivery corresponds to a single captured utterance.
+    if (lastSttSampleIdsRef.current.length === 1) {
+      localDataset.updateSttSampleMetadata(
+        lastSttSampleIdsRef.current[0],
+        clean,
+        resolveCurrentTargetLabel(),
+      );
+      refreshDatasetStats();
+    }
+    lastSttSampleIdsRef.current = [];
 
     setDraftText('');
     draftTextRef.current = '';
@@ -436,10 +589,6 @@ export default function App() {
 
   const startRecording = () => {
     if (activeStateRef.current === 'transcribing') return;
-    if (!isModelLoaded && !localStt.isModelReady()) {
-      setLastAction('Model is loading...');
-      return;
-    }
     if (!clientEnabled) {
       setLastAction('Client disabled by daemon');
       return;
@@ -449,19 +598,34 @@ export default function App() {
     setIsRecording(true);
     isRecordingRef.current = true;
     setActiveState('listening');
-    setLastAction('Listening (on-device)');
+    setLastAction('');
     daemonRef.current?.sendClientState('LISTENING');
 
-    void localStt.start({
-      onPartial: () => {},
-      onFinal: (text) => {
-        const incoming = text.trim();
-        const base = draftTextRef.current;
-        const nextText = !incoming
-          ? base
-          : !base.trim()
-            ? incoming
-            : `${base}${/\s$/.test(base) ? '' : ' '}${incoming}`;
+    const baseDraft = draftTextRef.current;
+    let lastPartial = '';
+    const joinDraft = (incoming: string) => {
+      const trimmed = incoming.trim();
+      if (!trimmed) return baseDraft;
+      if (!baseDraft.trim()) return trimmed;
+      return `${baseDraft}${/\s$/.test(baseDraft) ? '' : ' '}${trimmed}`;
+    };
+
+    localStt.start({
+      onPartial: (partial) => {
+        const trimmed = partial.trim();
+        if (!trimmed) return;
+        lastPartial = trimmed;
+        const nextText = joinDraft(trimmed);
+        setDraftText(nextText);
+        draftTextRef.current = nextText;
+      },
+      onFinal: (text, sampleId, _hasAudio) => {
+        const incoming = text.trim() || lastPartial;
+        const nextText = joinDraft(incoming);
+
+        if (incoming && sampleId) {
+          lastSttSampleIdsRef.current = [...lastSttSampleIdsRef.current, sampleId];
+        }
 
         setDraftText(nextText);
         draftTextRef.current = nextText;
@@ -475,20 +639,34 @@ export default function App() {
           } else {
             setActiveState('idle');
             daemonRef.current?.sendClientState('IDLE');
-            setLastAction('Nothing captured');
+            setLastAction('');
           }
         } else {
           setActiveState('idle');
           daemonRef.current?.sendClientState('IDLE');
-          setLastAction(
-            incoming ? 'Transcript added — edit or swipe up to send' : 'No speech detected',
-          );
+          setLastAction('');
         }
       },
       onError: (err) => {
-        autoSendAfterStopRef.current = false;
         setIsRecording(false);
         isRecordingRef.current = false;
+
+        if (lastPartial) {
+          const nextText = joinDraft(lastPartial);
+          setDraftText(nextText);
+          draftTextRef.current = nextText;
+          if (autoSendAfterStopRef.current) {
+            autoSendAfterStopRef.current = false;
+            deliverCurrentText(nextText);
+            return;
+          }
+          setActiveState('idle');
+          daemonRef.current?.sendClientState('IDLE');
+          setLastAction('');
+          return;
+        }
+
+        autoSendAfterStopRef.current = false;
         setActiveState('idle');
         daemonRef.current?.sendClientState('IDLE');
         setLastAction(`STT notice: ${err}`);
@@ -511,7 +689,7 @@ export default function App() {
     setDragY(0);
     dragOffsetYRef.current = 0;
     setActiveState('transcribing');
-    setLastAction('Transcribing...');
+    setLastAction('');
     daemonRef.current?.sendClientState('TRANSMITTING');
     localStt.stop();
   };
@@ -530,7 +708,7 @@ export default function App() {
       isRecordingRef.current = false;
       setIsDiscarding(false);
       setActiveState('idle');
-      setLastAction('Discarded');
+      setLastAction('');
     }, 280);
   };
 
@@ -543,7 +721,6 @@ export default function App() {
     }
   };
 
-  // Keep effect-driven headset handlers pointing at the latest closures.
   startRecordingRef.current = startRecording;
   stopRecordingRef.current = stopRecording;
   toggleRecordingRef.current = toggleRecording;
@@ -553,7 +730,6 @@ export default function App() {
     if (
       !clientEnabled ||
       isDiscarding ||
-      isModelLoading ||
       isSendingAnim ||
       activeStateRef.current === 'transcribing'
     ) {
@@ -640,23 +816,23 @@ export default function App() {
       wasSwipeGestureRef.current = false;
       return;
     }
-    if (!clientEnabled || isDiscarding || isModelLoading) return;
+    if (!clientEnabled || isDiscarding) return;
     toggleRecording();
   };
 
   const handleStopTts = () => {
-    localTts.stop();
+    localTts.clearQueue();
     setIsTtsSpeaking(false);
     setActiveState('idle');
-    setLastAction('TTS playback stopped');
+    setLastAction('');
     void daemonRef.current?.stopDaemonTts();
   };
 
   const handleQueueFree = () => {
-    localTts.stop();
+    localTts.clearQueue();
     setIsTtsSpeaking(false);
     setActiveState('idle');
-    setLastAction('TTS queue cleared');
+    setLastAction('');
     void daemonRef.current?.queueFreeDaemonTts();
   };
 
@@ -667,10 +843,10 @@ export default function App() {
         isDictate: options.isDictate,
         slot: options.slot,
       }) ?? false;
-    setLastAction(sent ? 'Resent last delivery' : 'Resend unavailable');
+    if (!sent) setLastAction('Resend unavailable');
   };
 
-  const sendRemoteKey = (key: string, label: string) => {
+  const sendRemoteKey = (key: string, _label: string) => {
     if (!clientEnabled) return;
     const options = buildDeliveryOptions(targetSelectionRef.current);
     const sent =
@@ -679,14 +855,24 @@ export default function App() {
         isDictate: options.isDictate,
         slot: options.slot,
       }) ?? false;
-    setLastAction(sent ? `Key: ${label}` : 'Daemon offline — key not sent');
+    if (!sent) setLastAction('Daemon offline');
   };
 
   const handleSpeakDesktop = (text: string) => {
     const target = daemonRef.current;
-    if (!target) return;
-    setLastAction(`Desktop SPEAK: "${text.slice(0, 20)}..."`);
-    void target.speakDesktop(text, activeVoiceRef.current, volumeRef.current).then((result) => {
+    if (!connected || !target) {
+      localTts.speakQueued({
+        requestId: `local_speak_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+        text,
+        rawText: text,
+        voice: activeVoiceRef.current,
+        volume: volumeRef.current,
+        interrupt: false,
+        saveToDataset: localDatasetEnabledRef.current,
+      });
+      return;
+    }
+    void target.speakDesktop(text, undefined, volumeRef.current).then((result) => {
       if (!result.success) setLastAction(`Speak failed: ${result.message}`);
     });
   };
@@ -695,7 +881,6 @@ export default function App() {
     const next = !isBtwRef.current;
     isBtwRef.current = next;
     setIsBtwMode(next);
-    setLastAction(`/btw Mode: ${next ? 'ON' : 'OFF'}`);
   };
 
   const handleToggleDictate = () => {
@@ -703,59 +888,50 @@ export default function App() {
       targetSelectionRef.current.kind === 'dictate' ? { kind: 'primary' } : { kind: 'dictate' };
     targetSelectionRef.current = next;
     setTargetSelection(next);
-    setLastAction(next.kind === 'dictate' ? 'Delivery: --dictate' : 'Delivery: primary target');
   };
 
   const handleSelectVoice = (voice: string) => {
     setActiveVoice(voice);
-    setLastAction(`Voice: ${voice}`);
   };
 
   const testVoicePlayback = () => {
-    setActiveState('response');
-    setIsTtsSpeaking(true);
-    setLastAction(`Testing voice: ${activeVoice}`);
-    localTts
-      .speak(`Voicy on-device speech engine active with ${activeVoice} voice.`, {
-        voice: activeVoice,
-        volume,
-      })
-      .finally(() => {
-        setIsTtsSpeaking(false);
-        setActiveState('idle');
+    const voiceLabel = activeVoice || 'system default';
+    localTts.speakQueued({
+      requestId: `test_${Date.now()}`,
+      text: `Voicy Android speech engine active with ${voiceLabel} voice.`,
+      rawText: `Voicy Android speech engine active with ${voiceLabel} voice.`,
+      voice: activeVoice,
+      volume,
+      interrupt: true,
+      saveToDataset: false,
+    });
+  };
+
+  const handleToggleLocalDataset = (enabled: boolean) => {
+    setLocalDatasetEnabled(enabled);
+    localDataset.setCollectionEnabled(enabled);
+    refreshDatasetStats();
+  };
+
+  const handleDumpDataset = async () => {
+    const target = daemonRef.current;
+    if (!target || isDumpingDataset) return;
+    setIsDumpingDataset(true);
+    setDumpProgress(null);
+    setLastDumpSummary(null);
+    setLastAction('Dumping local dataset...');
+    try {
+      const summary = await target.dumpDataset((progress) => {
+        setDumpProgress(progress);
       });
-  };
-
-  const handleSelectModel = (name: string) => {
-    const target = daemonRef.current;
-    if (!target) return;
-    setIsSwitchingModel(true);
-    setLastAction(`Switching model to ${name}...`);
-    void target
-      .setModel(name)
-      .then((result) => {
-        setLastAction(result.success ? `Model: ${name}` : `Model switch failed: ${result.message}`);
-        if (result.success) void target.fetchStatusFull();
-      })
-      .finally(() => setIsSwitchingModel(false));
-  };
-
-  const handleToggleDatasetAudio = (enabled: boolean) => {
-    const target = daemonRef.current;
-    if (!target) return;
-    setLastAction(`Dataset audio: ${enabled ? 'ON' : 'OFF'}`);
-    void target.setDatasetAudio(enabled).then((result) => {
-      if (!result.success) setLastAction(`Dataset audio failed: ${result.message}`);
-    });
-  };
-
-  const handleToggleDatasetText = (enabled: boolean) => {
-    const target = daemonRef.current;
-    if (!target) return;
-    setLastAction(`Dataset text: ${enabled ? 'ON' : 'OFF'}`);
-    void target.setDatasetText(enabled).then((result) => {
-      if (!result.success) setLastAction(`Dataset text failed: ${result.message}`);
-    });
+      setLastDumpSummary(summary);
+      refreshDatasetStats();
+      setLastAction(
+        `Dump done: ${summary.committed} committed, ${summary.alreadyExisted} existed, ${summary.failed} failed`,
+      );
+    } finally {
+      setIsDumpingDataset(false);
+    }
   };
 
   const handleRefreshStatus = () => {
@@ -790,9 +966,7 @@ export default function App() {
   const showSendPopup = dragY < -SWIPE_ACTIVATE_PX || isSendingAnim;
   const showDiscardPopup = dragY > SWIPE_ACTIVATE_PX || isDiscarding;
   const ttsEngineLabel = localTts.getEngineInfo().label;
-  const displayedAction = isModelLoading
-    ? `Loading Whisper · ${modelProgressPercent}%`
-    : lastAction;
+  const displayedAction = lastAction;
   const actionIsDelivered =
     displayedAction.startsWith('Delivered') || displayedAction.startsWith('Resent');
   const actionIsError =
@@ -800,7 +974,7 @@ export default function App() {
     displayedAction.includes('failed') ||
     displayedAction.includes('offline');
   const actionIsLoading =
-    displayedAction.startsWith('Loading') || displayedAction.startsWith('Transcribing');
+    displayedAction.startsWith('Dumping') || displayedAction.startsWith('Finishing');
   const actionDotClass = actionIsDelivered
     ? 'bg-emerald-400 shadow-[0_0_6px_rgba(16,185,129,0.7)]'
     : actionIsError
@@ -865,6 +1039,7 @@ export default function App() {
               onSelectDeliveryMode={handleSelectDeliveryMode}
               primaryTarget={primaryTarget}
               slots={slots}
+              paneNames={paneNames}
               onRain={() => daemonRef.current?.sendKey({ key: 'rain' })}
             />
 
@@ -874,6 +1049,8 @@ export default function App() {
                   setShowSettings(true);
                   setIsTargetMenuOpen(false);
                   setIsDrawerOpen(false);
+                  refreshAndroidVoices();
+                  refreshDatasetStats();
                 }}
                 className="flex min-w-[40px] min-h-[40px] items-center justify-center rounded-2xl border border-white/[0.08] bg-zinc-950 voicy-control text-zinc-300 hover:border-red-500/40 hover:text-red-400 active:scale-95 transition"
                 aria-label="Settings"
@@ -884,19 +1061,6 @@ export default function App() {
           </div>
         </div>
 
-        {!showSettings && displayedAction && (
-          <div className="pointer-events-none absolute inset-x-0 -bottom-8 flex justify-center px-4">
-            <div
-              key={actionIsDelivered ? displayedAction : undefined}
-              className={`inline-flex min-h-[26px] max-w-full items-center gap-2 rounded-full border border-white/[0.08] bg-zinc-950/95 px-3 py-0.5 font-mono text-[11px] tabular-nums shadow-lg ${actionTextClass} ${
-                actionIsDelivered ? 'animate-peak-confirm' : ''
-              }`}
-            >
-              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${actionDotClass}`} />
-              <span className="min-w-0 truncate">{displayedAction}</span>
-            </div>
-          </div>
-        )}
       </header>
 
       {!showSettings ? (
@@ -911,12 +1075,14 @@ export default function App() {
               onClear={() => {
                 setDraftText('');
                 draftTextRef.current = '';
+                lastSttSampleIdsRef.current = [];
               }}
               isRecording={isRecording}
             />
 
-            {/* Record button zone positioned lower with floating z-20 popups & discard clearance */}
-            <div className="shrink-0 flex flex-col items-center justify-end pt-2 pb-12 relative">
+            {/* Record button zone (hidden when onscreen keyboard is active) */}
+            {!isKeyboardOpen && (
+            <div className="shrink-0 flex flex-col items-center justify-end pt-2 pb-4 relative">
               {/* Send paper rocket popup floating directly above button */}
               <div
                 className={`pointer-events-none absolute -top-16 z-20 flex flex-col items-center gap-1 transition-all duration-200 ${
@@ -946,17 +1112,15 @@ export default function App() {
                 onClick={handleRecordClick}
                 className="relative flex touch-none items-center justify-center"
               >
-                {isModelLoading ? (
-                  <div className="pointer-events-none absolute h-44 w-44 rounded-full border-2 border-red-500/20 border-t-red-500 animate-spin" />
-                ) : isRecording && !isDiscarding ? (
+                {isRecording && !isDiscarding ? (
                   <div className="pointer-events-none absolute h-44 w-44 rounded-full bg-red-600/20 animate-ping" />
-                ) : (isTtsSpeaking || activeState === 'response') ? (
+                ) : isTtsSpeaking || activeState === 'response' ? (
                   <div className="pointer-events-none absolute h-48 w-48 rounded-full border border-red-500/40 animate-pulse" />
                 ) : null}
 
                 <button
                   type="button"
-                  aria-disabled={!clientEnabled || isDiscarding || isModelLoading}
+                  aria-disabled={!clientEnabled || isDiscarding}
                   style={{
                     transform: isDiscarding
                       ? 'translateY(120px) scale(0.15)'
@@ -974,7 +1138,7 @@ export default function App() {
                           : 'transform 150ms ease-out',
                   }}
                   className={`relative z-10 flex h-40 w-40 cursor-pointer items-center justify-center overflow-hidden rounded-full border shadow-2xl active:scale-95 ${
-                    !clientEnabled || isModelLoading
+                    !clientEnabled
                       ? 'bg-black border-zinc-800/30 opacity-50 cursor-not-allowed'
                       : isRecording
                         ? 'voicy-orb-rim bg-black border-red-500/40 shadow-[0_0_35px_rgba(239,68,68,0.55)] ring-4 ring-red-950/60'
@@ -993,7 +1157,22 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Trash can drop popup floating directly below button inside pb-16 discard zone */}
+              {/* Action status bubble below the orb */}
+              <div className="mt-4 flex h-7 w-full items-center justify-center px-4">
+                {displayedAction && (
+                  <div
+                    key={actionIsDelivered ? displayedAction : undefined}
+                    className={`inline-flex min-h-[26px] max-w-full items-center gap-2 rounded-full border border-white/[0.08] bg-zinc-950/95 px-3 py-0.5 font-mono text-[11px] tabular-nums shadow-lg ${actionTextClass} ${
+                      actionIsDelivered ? 'animate-peak-confirm' : ''
+                    }`}
+                  >
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${actionDotClass}`} />
+                    <span className="min-w-0 truncate">{displayedAction}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Trash can drop popup floating directly below button */}
               <div
                 className={`pointer-events-none absolute bottom-0 z-20 flex flex-col items-center gap-1 transition-all duration-200 ${
                   showDiscardPopup
@@ -1014,8 +1193,10 @@ export default function App() {
                 </div>
               </div>
             </div>
+            )}
           </main>
 
+          {(!isKeyboardOpen || isDrawerOpen) && (
           <ActionDrawer
             isOpen={isDrawerOpen}
             onOpen={() => setIsDrawerOpen(true)}
@@ -1039,8 +1220,11 @@ export default function App() {
             onOpenSettings={() => {
               setIsDrawerOpen(false);
               setShowSettings(true);
+              refreshAndroidVoices();
+              refreshDatasetStats();
             }}
           />
+          )}
         </>
       ) : (
         /* Settings screen with safe areas */
@@ -1054,7 +1238,7 @@ export default function App() {
                 </h2>
               </div>
 
-              <div className="voicy-surface rounded-2xl p-4">
+              <div className="voicy-surface rounded-2xl p-4 space-y-3">
                 <div className="grid grid-cols-3 gap-3">
                   <div className="col-span-2">
                     <label className="text-xs font-medium text-zinc-400">
@@ -1082,59 +1266,19 @@ export default function App() {
                     />
                   </div>
                 </div>
-              </div>
-            </div>
 
-            {/* Phone Whisper */}
-            <div className="space-y-3">
-              <h2 className="text-xs font-semibold tracking-wider text-zinc-400 uppercase flex items-center gap-2">
-                <Cpu size={15} /> Phone Whisper
-              </h2>
-              <div className="voicy-surface rounded-2xl p-4 space-y-3">
-                <div className="flex items-center justify-between gap-3 text-xs">
-                  <span className="text-zinc-300">Status</span>
-                  <span
-                    className={
-                      'truncate text-right font-mono text-[11px] ' +
-                      (isModelLoaded
-                        ? 'text-emerald-400 font-semibold'
-                        : isModelLoading
-                          ? 'text-amber-400'
-                          : 'text-zinc-500')
-                    }
-                  >
-                    {isModelLoaded
-                      ? 'Ready'
-                      : isModelLoading
-                        ? `${modelProgressPercent}%`
-                        : 'Not loaded'}
-                  </span>
+                <div>
+                  <label className="text-xs font-medium text-zinc-400">
+                    Auth Token (optional)
+                  </label>
+                  <input
+                    type="password"
+                    value={authToken}
+                    onChange={(e) => saveAuthToken(e.target.value)}
+                    className="w-full mt-1.5 min-h-[44px] px-3 bg-black border border-white/[0.08] rounded-xl text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-red-500"
+                    placeholder="Leave empty if disabled on daemon"
+                  />
                 </div>
-                {isModelLoading && (
-                  <div className="h-2 w-full rounded-full bg-black border border-white/[0.08] overflow-hidden">
-                    <div
-                      className="bg-red-600 h-full transition-all duration-300"
-                      style={{ width: `${modelProgressPercent}%` }}
-                    />
-                  </div>
-                )}
-                <button
-                  onClick={handleTriggerLoadModel}
-                  disabled={isModelLoaded || isModelLoading}
-                  className={
-                    'w-full min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition ' +
-                    (isModelLoaded
-                      ? 'bg-zinc-900 text-zinc-500 cursor-default'
-                      : isModelLoading
-                        ? 'bg-amber-600/30 text-amber-300 border border-amber-600/50'
-                        : 'bg-red-600 hover:bg-red-500 text-white shadow-lg shadow-red-950/50 active:scale-95')
-                  }
-                >
-                  <Cpu size={14} />
-                  <span>
-                    {isModelLoaded ? 'Ready' : isModelLoading ? 'Loading…' : 'Load'}
-                  </span>
-                </button>
               </div>
             </div>
 
@@ -1165,31 +1309,6 @@ export default function App() {
                     <span
                       className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
                         phoneTtsEnabled ? 'translate-x-6' : 'translate-x-1'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                <div className="flex items-center justify-between gap-3 pt-3 border-t border-white/[0.06]">
-                  <span className="text-xs font-medium text-zinc-200">Android TTS</span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={useAndroidTts}
-                    onClick={() => {
-                      const next = !useAndroidTts;
-                      setUseAndroidTts(next);
-                      localStorage.setItem('voicy_use_android_tts', String(next));
-                    }}
-                    className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors ${
-                      useAndroidTts
-                        ? 'border-red-500/60 bg-red-600'
-                        : 'border-white/[0.12] bg-zinc-800'
-                    }`}
-                  >
-                    <span
-                      className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-                        useAndroidTts ? 'translate-x-6' : 'translate-x-1'
                       }`}
                     />
                   </button>
@@ -1247,24 +1366,29 @@ export default function App() {
               </div>
             </div>
 
-            {/* Daemon telemetry, voices, datasets (Info at bottom) */}
+            {/* Daemon telemetry, local dataset, Android TTS voices */}
             <div className="pb-6">
               <DaemonSettingsSection
                 connected={connected}
                 statusFull={daemonStatusFull}
-                modelsSnapshot={modelsSnapshot}
-                isSwitchingModel={isSwitchingModel}
-                voices={voicesCatalog}
+                voices={androidVoices}
                 activeVoice={activeVoice}
                 onSelectVoice={handleSelectVoice}
+                onRefreshVoices={refreshAndroidVoices}
                 onTestVoice={testVoicePlayback}
                 onRefreshStatus={handleRefreshStatus}
-                onSelectModel={handleSelectModel}
-                onToggleDatasetAudio={handleToggleDatasetAudio}
-                onToggleDatasetText={handleToggleDatasetText}
                 sttAvailable={sttAvailable}
                 ttsEngineLabel={ttsEngineLabel}
-                useAndroidTts={useAndroidTts}
+                localDatasetEnabled={localDatasetEnabled}
+                onToggleLocalDataset={handleToggleLocalDataset}
+                datasetStats={datasetStats}
+                onRefreshDatasetStats={refreshDatasetStats}
+                onDumpDataset={() => {
+                  void handleDumpDataset();
+                }}
+                isDumping={isDumpingDataset}
+                dumpProgress={dumpProgress}
+                lastDumpSummary={lastDumpSummary}
               />
             </div>
           </div>

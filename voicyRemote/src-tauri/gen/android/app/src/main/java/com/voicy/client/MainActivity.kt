@@ -20,6 +20,19 @@ import androidx.core.view.WindowInsetsCompat
 class MainActivity : TauriActivity() {
   private var voicyBridge: VoicyBridge? = null
   private var webViewRef: WebView? = null
+  private var lastImeVisible: Boolean? = null
+  private var lastHeadsetEvt: String = ""
+  private var lastHeadsetEvtMs: Long = 0L
+
+  private fun dispatchHeadsetEvent(evt: String) {
+    val now = System.currentTimeMillis()
+    if (evt == lastHeadsetEvt && now - lastHeadsetEvtMs < 80L) return
+    lastHeadsetEvt = evt
+    lastHeadsetEvtMs = now
+    webViewRef?.post {
+      webViewRef?.evaluateJavascript("window.onHeadsetEvent && window.onHeadsetEvent('$evt');", null)
+    }
+  }
 
   private val testReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
@@ -48,11 +61,20 @@ class MainActivity : TauriActivity() {
         bars.right,
         maxOf(bars.bottom, ime.bottom)
       )
+      val imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime()) || ime.bottom > 0
+      if (imeVisible != lastImeVisible) {
+        lastImeVisible = imeVisible
+        webViewRef?.post {
+          webViewRef?.evaluateJavascript(
+            "window.onVoicyImeChanged && window.onVoicyImeChanged($imeVisible, ${ime.bottom});",
+            null
+          )
+        }
+      }
       WindowInsetsCompat.CONSUMED
     }
 
     val filter = IntentFilter().apply {
-      addAction("com.voicy.client.LOAD_MODEL")
       addAction("com.voicy.client.TTS")
       addAction("com.voicy.client.STOP_TTS")
       addAction("com.voicy.client.TOGGLE_MIC")
@@ -70,16 +92,25 @@ class MainActivity : TauriActivity() {
   }
 
   override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-    if (keyCode == KeyEvent.KEYCODE_HEADSETHOOK || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
-      webViewRef?.evaluateJavascript("window.onHeadsetEvent && window.onHeadsetEvent('down');", null)
+    if ((keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) &&
+        (event == null || event.repeatCount == 0)
+    ) {
+      dispatchHeadsetEvent("down")
       return true
     }
     return super.onKeyDown(keyCode, event)
   }
 
   override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-    if (keyCode == KeyEvent.KEYCODE_HEADSETHOOK || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
-      webViewRef?.evaluateJavascript("window.onHeadsetEvent && window.onHeadsetEvent('up');", null)
+    if (keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+        keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE
+    ) {
+      dispatchHeadsetEvent("up")
       return true
     }
     return super.onKeyUp(keyCode, event)
@@ -105,22 +136,18 @@ class MainActivity : TauriActivity() {
     val action = intent?.action ?: intent?.getStringExtra("action") ?: return
     Log.i("VoicyTest", "Handling intent/broadcast action: $action")
     when (action) {
-      "com.voicy.client.LOAD_MODEL", "load_model" -> {
-        Log.i("VoicyTest", "Triggering loadModel via ADB")
-        voicyBridge?.loadModel()
-      }
       "com.voicy.client.TTS", "tts" -> {
         val text = intent?.getStringExtra("text") ?: "Voicy on-device speech test."
-        val voice = intent?.getStringExtra("voice") ?: "Alba"
+        val voice = intent?.getStringExtra("voice") ?: ""
         Log.i("VoicyTest", "Triggering TTS via ADB: voice=$voice text=\"$text\"")
-        voicyBridge?.speak(text, voice, 1.0f, 1.0f)
+        voicyBridge?.speakQueued("adb_${System.currentTimeMillis()}", text, text, voice, 100, 1.0f, 1.0f, true, false)
       }
       "com.voicy.client.STOP_TTS", "stop_tts" -> {
         Log.i("VoicyTest", "Stopping TTS via ADB")
-        voicyBridge?.stopSpeak()
+        voicyBridge?.clearTtsQueue()
       }
       "com.voicy.client.TOGGLE_MIC", "toggle_mic" -> {
-        webViewRef?.evaluateJavascript("window.onHeadsetEvent && window.onHeadsetEvent('toggle');", null)
+        dispatchHeadsetEvent("toggle")
       }
     }
   }
@@ -137,13 +164,35 @@ class MainActivity : TauriActivity() {
     }
     voicyBridge = VoicyBridge(this, webView)
     webView.addJavascriptInterface(voicyBridge!!, "AndroidVoicy")
+    VoicyBackgroundService.headsetCallback = { evt -> dispatchHeadsetEvent(evt) }
+    VoicyBackgroundService.start(this)
 
     // Handle any intent extras passed at launch
     intent?.let { handleIntentAction(it) }
   }
 
+  override fun onResume() {
+    super.onResume()
+    if (!VoicyBackgroundService.isRunning) {
+      VoicyBackgroundService.start(this)
+    }
+  }
+
+  override fun onPause() {
+    super.onPause()
+    if (!isFinishing && VoicyBackgroundService.isRunning) {
+      webViewRef?.onResume()
+      webViewRef?.resumeTimers()
+    }
+  }
+
   override fun onDestroy() {
     super.onDestroy()
+    VoicyBackgroundService.headsetCallback = null
+    if (isFinishing) {
+      VoicyBackgroundService.stop(this)
+    }
+    voicyBridge?.destroy()
     try {
       unregisterReceiver(testReceiver)
     } catch (_: Throwable) {}
