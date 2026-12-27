@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::comms::remote::ws_server;
 use crate::config;
@@ -9,6 +9,8 @@ use voicy_protocol::AdapterStage;
 
 use super::commands::ParsedCommand;
 use super::DaemonContext;
+
+static TTS_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn handle_client_command(
     parsed: &ParsedCommand,
@@ -97,9 +99,18 @@ pub(super) fn handle_tts_command(
             && ctx.shared_state.client_connected.load(Ordering::SeqCst);
 
         if should_route_to_phone {
+            let skip_stages = ctx.pipeline.skip_stages_for_stage(AdapterStage::TTS);
+            let preprocessed = ctx
+                .pipeline
+                .preprocess_text_for_adapter(&text_to_speak, &skip_stages);
+            let request_id = format!("tts-{}", TTS_REQ_SEQ.fetch_add(1, Ordering::Relaxed));
             ctx.ws_server
                 .broadcast(&ws_server::DaemonOutMessage::TtsPrompt {
-                    text: text_to_speak,
+                    request_id,
+                    text: preprocessed,
+                    raw_text: Some(text_to_speak),
+                    preprocessed: true,
+                    interrupt: false,
                 });
             let _ = stream.write_all(b"ok\n");
         } else {
@@ -129,11 +140,23 @@ pub(super) fn handle_tts_command(
         "STOP_TTS" => {
             ctx.pipeline.cancel_tts_current();
             ctx.playback.stop_current();
+            if ctx.shared_state.route_tts_to_phone.load(Ordering::SeqCst)
+                && ctx.shared_state.client_connected.load(Ordering::SeqCst)
+            {
+                ctx.ws_server
+                    .broadcast(&ws_server::DaemonOutMessage::TtsCancel { request_id: None });
+            }
             let _ = stream.write_all(b"ok\n");
         }
         "TTS_CLEAR_AND_STOP" => {
             ctx.pipeline.cancel_tts_all();
             ctx.playback.queue_free();
+            if ctx.shared_state.route_tts_to_phone.load(Ordering::SeqCst)
+                && ctx.shared_state.client_connected.load(Ordering::SeqCst)
+            {
+                ctx.ws_server
+                    .broadcast(&ws_server::DaemonOutMessage::TtsClear {});
+            }
             let _ = stream.write_all(b"ok\n");
         }
         "LIST_VOICES" => {

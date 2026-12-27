@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::adapters::interface;
 use crate::adapters::pipeline::PipelineRouter;
@@ -94,6 +94,7 @@ pub fn run_daemon(
     let initial_target_state = TargetState::load();
     let active_target = Arc::new(Mutex::new(initial_target_state.target));
 
+    let pipeline_slot: Arc<OnceLock<Arc<PipelineRouter>>> = Arc::new(OnceLock::new());
     let shared_state = Arc::new(ws_server::SharedDaemonState {
         client_mode_enabled: AtomicBool::new(false),
         client_connected: AtomicBool::new(false),
@@ -104,6 +105,10 @@ pub fn run_daemon(
         is_typing: Arc::clone(&is_typing),
         log_file: voicy_cfg.dataset.log_file.clone(),
         socket_path: voicy_socket_path.clone(),
+        ws_auth_token: voicy_cfg.ws_auth_token.clone(),
+        dataset_audio_dir: voicy_cfg.dataset.audio_dir.clone(),
+        pipeline: Arc::clone(&pipeline_slot),
+        dataset_commit_lock: Arc::new(Mutex::new(())),
     });
 
     let ws_port = voicy_cfg.ws_port;
@@ -145,6 +150,7 @@ pub fn run_daemon(
         adapter_manager.clone(),
         playback.clone(),
     ));
+    let _ = pipeline_slot.set(Arc::clone(&pipeline));
 
     let log_file = voicy_cfg.dataset.log_file.clone();
     let _worker_handle = start_stt_worker(

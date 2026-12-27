@@ -1,15 +1,14 @@
-use std::collections::HashMap;
-use std::net::TcpStream;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use tungstenite::protocol::WebSocket;
+use std::sync::mpsc::SyncSender;
 
 use crate::host::target::TargetState;
+use voicy_protocol::AdapterStage;
 
 use super::actions::dispatch_action;
+use super::dataset::UploadCmd;
 use super::keys::{normalize_key_for_tmux, send_desktop_key};
 use super::protocol::{ClientInMessage, DaemonOutMessage};
-use super::{broadcast_msg, send_to_client, SharedDaemonState};
+use super::{broadcast_msg, send_to_client, ClientMap, ClientSender, SharedDaemonState};
 
 enum ResolvedTarget {
     Dictate,
@@ -48,11 +47,16 @@ fn resolve_target(
 pub(super) fn handle_client_message(
     json_str: &str,
     client_id: usize,
-    clients: &Arc<Mutex<HashMap<usize, WebSocket<TcpStream>>>>,
+    _client_tx: &ClientSender,
+    upload_tx: &SyncSender<UploadCmd>,
+    clients: &ClientMap,
     state: &SharedDaemonState,
 ) {
     if let Ok(msg) = serde_json::from_str::<ClientInMessage>(json_str) {
         match msg {
+            ClientInMessage::Auth { .. } => {
+                // AUTH is handled in the connection auth gate before handle_client_message.
+            }
             ClientInMessage::DeliverText {
                 text,
                 is_btw,
@@ -60,6 +64,7 @@ pub(super) fn handle_client_message(
                 slot,
                 target,
                 press_enter,
+                request_id,
             } => {
                 crate::log_info!(
                     "[voicy] [ws] Received text delivery from client (len: {}, btw: {}, dictate: {}, slot: {:?})",
@@ -84,7 +89,7 @@ pub(super) fn handle_client_message(
                                     action: "resend".to_string(),
                                     success: false,
                                     message: "No previous message recorded to resend".to_string(),
-                                    request_id: None,
+                                    request_id,
                                 },
                             );
                             return;
@@ -110,7 +115,7 @@ pub(super) fn handle_client_message(
                                         "There are no targets attached to target {}.",
                                         s
                                     ),
-                                    request_id: None,
+                                    request_id,
                                 },
                             );
                             if let Ok(mut st) = state.client_active_state.lock() {
@@ -132,15 +137,67 @@ pub(super) fn handle_client_message(
                     },
                 );
 
-                crate::host::output::deliver_text_with_mode(
-                    &effective_text,
-                    is_dictate_eff,
-                    effective_btw,
-                    run_postprocess,
-                    target_str.as_deref(),
-                    state.log_file.as_deref(),
-                    false,
-                );
+                let mut final_delivered_text = effective_text.clone();
+                if run_postprocess {
+                    if let Some(pipeline) = state.pipeline.get() {
+                        let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
+                        let postprocessed = pipeline.postprocess_text(
+                            &effective_text,
+                            effective_btw,
+                            true,
+                            &skip_stages,
+                        );
+                        if let Some(ref processed) = postprocessed {
+                            final_delivered_text = processed.clone();
+                            crate::host::output::deliver_text_with_options(
+                                processed,
+                                is_dictate_eff,
+                                effective_btw,
+                                true,
+                                target_str.as_deref(),
+                                state.log_file.as_deref(),
+                                false,
+                                true,
+                            );
+                        } else {
+                            crate::host::output::deliver_text_with_mode(
+                                &effective_text,
+                                is_dictate_eff,
+                                effective_btw,
+                                true,
+                                target_str.as_deref(),
+                                state.log_file.as_deref(),
+                                false,
+                            );
+                        }
+                        pipeline.dispatch_text(
+                            postprocessed.as_deref().unwrap_or(&effective_text),
+                            is_dictate_eff,
+                            effective_btw,
+                            target_str.as_deref(),
+                        );
+                    } else {
+                        crate::host::output::deliver_text_with_mode(
+                            &effective_text,
+                            is_dictate_eff,
+                            effective_btw,
+                            true,
+                            target_str.as_deref(),
+                            state.log_file.as_deref(),
+                            false,
+                        );
+                    }
+                } else {
+                    crate::host::output::deliver_text_with_mode(
+                        &effective_text,
+                        is_dictate_eff,
+                        effective_btw,
+                        false,
+                        target_str.as_deref(),
+                        state.log_file.as_deref(),
+                        false,
+                    );
+                }
 
                 if press_enter {
                     crate::host::output::press_enter_key(
@@ -150,6 +207,19 @@ pub(super) fn handle_client_message(
                 }
 
                 crate::utils::sound::play_delivered_sound();
+
+                if let Some(req_id) = request_id {
+                    send_to_client(
+                        clients,
+                        client_id,
+                        &DaemonOutMessage::ActionResult {
+                            action: "deliver_text".to_string(),
+                            success: true,
+                            message: final_delivered_text,
+                            request_id: Some(req_id),
+                        },
+                    );
+                }
 
                 state.is_typing.store(false, Ordering::SeqCst);
                 if let Ok(mut st) = state.client_active_state.lock() {
@@ -243,6 +313,61 @@ pub(super) fn handle_client_message(
                 state
                     .route_tts_to_phone
                     .store(route_to_phone, Ordering::SeqCst);
+            }
+            ClientInMessage::TtsAck {
+                request_id,
+                status,
+                message,
+            } => {
+                crate::log_info!(
+                    "[voicy] [ws] TTS_ACK req={} status={} msg={:?}",
+                    request_id,
+                    status,
+                    message
+                );
+            }
+            ClientInMessage::DatasetDumpBegin {
+                dump_id,
+                expected_count,
+                total_bytes,
+            } => {
+                let _ = upload_tx.send(UploadCmd::Begin {
+                    dump_id,
+                    expected_count,
+                    total_bytes,
+                });
+            }
+            ClientInMessage::DatasetSampleBegin {
+                dump_id,
+                sample_id,
+                source,
+                filename,
+                size_bytes,
+                file_sha256,
+                sample_rate,
+                duration_ms,
+                created_at,
+            } => {
+                let _ = upload_tx.send(UploadCmd::SampleBegin {
+                    dump_id,
+                    sample_id,
+                    source,
+                    filename,
+                    size_bytes,
+                    file_sha256,
+                    sample_rate,
+                    duration_ms,
+                    created_at,
+                });
+            }
+            ClientInMessage::DatasetSampleEnd { dump_id, sample_id } => {
+                let _ = upload_tx.send(UploadCmd::SampleEnd { dump_id, sample_id });
+            }
+            ClientInMessage::DatasetDumpCommit { dump_id } => {
+                let _ = upload_tx.send(UploadCmd::Commit { dump_id });
+            }
+            ClientInMessage::DatasetDumpAbort { dump_id } => {
+                let _ = upload_tx.send(UploadCmd::Abort { dump_id });
             }
             ClientInMessage::Action {
                 action,
