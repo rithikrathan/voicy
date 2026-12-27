@@ -40,11 +40,20 @@ fn get_runtime_dir() -> PathBuf {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum MissingVoicePolicy {
+    #[default]
+    Fallback,
+    Error,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct PhononSettings {
     default_model: Option<String>,
     default_voice: Option<String>,
+    missing_voice_policy: MissingVoicePolicy,
     temperature: Option<f32>,
     seed: Option<u64>,
     cfg_coef: Option<f32>,
@@ -58,6 +67,7 @@ impl Default for PhononSettings {
         Self {
             default_model: None,
             default_voice: None,
+            missing_voice_policy: MissingVoicePolicy::default(),
             temperature: None,
             seed: None,
             cfg_coef: None,
@@ -77,6 +87,10 @@ impl PhononSettings {
             }
             if let Some(value) = parse_setting::<String>(values, "default_voice") {
                 settings.default_voice = trim_non_empty(value);
+            }
+            if let Some(value) = parse_setting::<MissingVoicePolicy>(values, "missing_voice_policy")
+            {
+                settings.missing_voice_policy = value;
             }
             if let Some(value) = parse_setting::<f32>(values, "temperature") {
                 settings.temperature = Some(value);
@@ -394,6 +408,7 @@ impl PcmChunker {
 struct LoadedModel {
     key: String,
     synth: Synth,
+    available_voices: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -526,7 +541,7 @@ fn check_interrupt(ctx: &WorkerContext, req_id: u64) -> Option<Interrupt> {
     }
 }
 
-fn build_synth(model: &PhononModelConfig) -> Result<Synth, String> {
+fn build_synth(model: &PhononModelConfig) -> Result<(Synth, Vec<String>), String> {
     let config_path = model.model_dir.join(&model.config_file);
     let model_path = model.model_dir.join(&model.model_file);
     let tokenizer_path = model.model_dir.join(&model.tokenizer_file);
@@ -551,9 +566,11 @@ fn build_synth(model: &PhononModelConfig) -> Result<Synth, String> {
         )
     })?;
     let mut builder = Synth::builder(cfg, &model_path, Lang::En).tokenizer_file(&tokenizer_path);
+    let mut available_voices = Vec::new();
 
     if default_voice_path.exists() {
         builder = builder.add_voice("default", &default_voice_path);
+        available_voices.push("default".to_string());
     }
     if voices_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&voices_dir) {
@@ -566,18 +583,70 @@ fn build_synth(model: &PhononModelConfig) -> Result<Synth, String> {
             for path in voice_paths {
                 if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
                     builder = builder.add_voice(stem, &path);
+                    if !available_voices.iter().any(|existing| existing == stem) {
+                        available_voices.push(stem.to_string());
+                    }
                 }
             }
         }
     }
 
-    builder.build().map_err(|e| {
+    let synth = builder.build().map_err(|e| {
         format!(
             "failed to load phonon model '{}': {}",
             model.model_dir.display(),
             e
         )
-    })
+    })?;
+    Ok((synth, available_voices))
+}
+
+fn resolve_voice(
+    requested: Option<&str>,
+    available_voices: &[String],
+    model_default_voice: &str,
+    policy: MissingVoicePolicy,
+) -> Result<String, String> {
+    let candidate = requested
+        .map(str::trim)
+        .filter(|voice| !voice.is_empty())
+        .unwrap_or(model_default_voice);
+
+    if available_voices.iter().any(|voice| voice == candidate) {
+        return Ok(candidate.to_string());
+    }
+
+    if available_voices.is_empty() {
+        return match policy {
+            MissingVoicePolicy::Fallback => Ok(candidate.to_string()),
+            MissingVoicePolicy::Error => Err(format!(
+                "requested voice '{}' is unavailable because no voices are loaded",
+                candidate
+            )),
+        };
+    }
+
+    match policy {
+        MissingVoicePolicy::Error => Err(format!(
+            "voice '{}' is not available (available: {})",
+            candidate,
+            available_voices.join(", ")
+        )),
+        MissingVoicePolicy::Fallback => {
+            let fallback = if available_voices.iter().any(|v| v == model_default_voice) {
+                model_default_voice.to_string()
+            } else if available_voices.iter().any(|v| v == "default") {
+                "default".to_string()
+            } else {
+                available_voices[0].clone()
+            };
+            println!(
+                "[voicy_phonon_tts_adapter] Warning: voice '{}' not found; falling back to '{}'",
+                candidate, fallback
+            );
+            Ok(fallback)
+        }
+    }
 }
 
 fn send_audio_chunk(
@@ -646,8 +715,8 @@ fn process_request_text(
         if let Some(interrupt) = check_interrupt(ctx, req_id) {
             return interrupt.into();
         }
-        let synth = match build_synth(&model_cfg) {
-            Ok(synth) => synth,
+        let (synth, available_voices) = match build_synth(&model_cfg) {
+            Ok(built) => built,
             Err(e) => {
                 return TaskOutcome::Failed(format!(
                     "failed to load phonon model '{}': {}",
@@ -661,6 +730,7 @@ fn process_request_text(
         *loaded_guard = Some(LoadedModel {
             key: model_key.clone(),
             synth,
+            available_voices,
         });
     }
 
@@ -669,9 +739,16 @@ fn process_request_text(
         None => return TaskOutcome::Failed("phonon model was not loaded".to_string()),
     };
     let sample_rate = loaded.synth.sample_rate();
-    let voice = options
-        .voice
-        .unwrap_or_else(|| default_voice_for_model(&model_cfg));
+    let default_voice = default_voice_for_model(&model_cfg);
+    let voice = match resolve_voice(
+        options.voice.as_deref(),
+        &loaded.available_voices,
+        &default_voice,
+        config.settings.missing_voice_policy,
+    ) {
+        Ok(voice) => voice,
+        Err(e) => return TaskOutcome::Failed(e),
+    };
     let speech_options = SpeechOptions {
         voice: Some(voice),
         temperature: options.temperature,
@@ -761,8 +838,8 @@ fn preload_model(ctx: &WorkerContext) -> TaskOutcome {
             return TaskOutcome::Completed;
         }
     };
-    let synth = match build_synth(&model_cfg) {
-        Ok(synth) => synth,
+    let (synth, available_voices) = match build_synth(&model_cfg) {
+        Ok(built) => built,
         Err(e) => {
             eprintln!(
                 "[phonon_tts:{}] failed to preload model '{}': {}",
@@ -777,6 +854,7 @@ fn preload_model(ctx: &WorkerContext) -> TaskOutcome {
     *lock(&ctx.loaded) = Some(LoadedModel {
         key: model_key,
         synth,
+        available_voices,
     });
     TaskOutcome::Completed
 }
@@ -1298,5 +1376,55 @@ mod tests {
         assert!(empty.push(&[]).is_empty());
         assert!(empty.finish().is_empty());
         assert_eq!(samples_to_bytes(&[1.0]).len(), 4);
+    }
+
+    #[test]
+    fn missing_voice_policy_defaults_to_fallback_and_parses_error() {
+        assert_eq!(
+            PhononSettings::default().missing_voice_policy,
+            MissingVoicePolicy::Fallback
+        );
+        let cfg = PhononConfig::from_init_config(&json!({
+            "settings": { "missing_voice_policy": "error" }
+        }));
+        assert_eq!(cfg.settings.missing_voice_policy, MissingVoicePolicy::Error);
+    }
+
+    #[test]
+    fn resolve_voice_handles_present_fallback_and_error_policies() {
+        let voices = vec!["default".to_string(), "alice".to_string(), "bob".to_string()];
+
+        assert_eq!(
+            resolve_voice(Some("alice"), &voices, "default", MissingVoicePolicy::Error).unwrap(),
+            "alice"
+        );
+        assert_eq!(
+            resolve_voice(
+                Some("missing"),
+                &voices,
+                "default",
+                MissingVoicePolicy::Fallback
+            )
+            .unwrap(),
+            "default"
+        );
+        assert_eq!(
+            resolve_voice(
+                Some("missing"),
+                &["alice".to_string(), "bob".to_string()],
+                "default",
+                MissingVoicePolicy::Fallback
+            )
+            .unwrap(),
+            "alice"
+        );
+        let err = resolve_voice(
+            Some("missing"),
+            &voices,
+            "default",
+            MissingVoicePolicy::Error,
+        )
+        .expect_err("Error policy must reject missing voice");
+        assert!(err.contains("missing"));
     }
 }

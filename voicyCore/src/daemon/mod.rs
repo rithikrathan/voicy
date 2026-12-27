@@ -33,6 +33,7 @@ use worker::{start_stt_worker, SttWorkerTask, WorkerState};
 // Internal Types
 // =============================================================================
 
+#[derive(Clone)]
 pub(super) struct DaemonContext {
     pub(super) voicy_cfg: config::VoicyConfig,
     pub(super) active_model_name: String,
@@ -354,9 +355,17 @@ pub fn run_daemon(
             continue;
         }
 
-        if base_cmd.starts_with("SPEAK:")
-            || matches!(base_cmd, "STOP_TTS" | "TTS_CLEAR_AND_STOP" | "LIST_VOICES")
-        {
+        if base_cmd.starts_with("SPEAK:") {
+            let ctx_clone = ctx.clone();
+            let parsed_clone = parsed.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                handle_tts_command(&parsed_clone, &ctx_clone, &mut stream);
+            });
+            continue;
+        }
+
+        if matches!(base_cmd, "STOP_TTS" | "TTS_CLEAR_AND_STOP" | "LIST_VOICES") {
             handle_tts_command(&parsed, &ctx, &mut stream);
             continue;
         }

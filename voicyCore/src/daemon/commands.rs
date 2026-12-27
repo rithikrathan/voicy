@@ -20,6 +20,7 @@ use super::DaemonContext;
 // Command Parsing
 // =============================================================================
 
+#[derive(Clone)]
 pub(super) struct ParsedCommand {
     pub(super) base_cmd: String,
     pub(super) slot_opt: Option<u8>,
@@ -215,18 +216,18 @@ pub(super) fn handle_recording_command(
 
             recording_state.is_dictate = parsed.is_dictate;
             recording_state.is_btw = parsed.is_btw;
-            start_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+            start_recording(recorder, recording_state, worker, &ctx.playback, stream);
             let _ = stream.flush();
         }
 
         "STOP" => {
-            stop_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+            stop_recording(recorder, recording_state, worker, &ctx.playback, stream);
             let _ = stream.flush();
         }
 
         "TOGGLE" => {
             if recorder.is_recording() {
-                stop_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+                stop_recording(recorder, recording_state, worker, &ctx.playback, stream);
             } else {
                 if let Some(target) = resolve_recording_slot(parsed.slot_opt, stream) {
                     recording_state.target_override = target;
@@ -236,7 +237,7 @@ pub(super) fn handle_recording_command(
 
                 recording_state.is_dictate = parsed.is_dictate;
                 recording_state.is_btw = parsed.is_btw;
-                start_recording(recorder, recording_state, worker, &ctx.tts_manager, stream);
+                start_recording(recorder, recording_state, worker, &ctx.playback, stream);
             }
             let _ = stream.flush();
         }
@@ -246,7 +247,7 @@ pub(super) fn handle_recording_command(
                 recorder,
                 recording_state,
                 worker,
-                &ctx.tts_manager,
+                &ctx.playback,
                 &ctx.pipeline,
                 stream,
             );
@@ -415,7 +416,7 @@ pub(super) fn handle_test_command(
     if test_cmd == "PING" {
         println!("[voicy] Received TEST:PING command.");
         let reply = match adapter_manager.primary_id_for_stage(interface::AdapterStage::Test) {
-            Some(id) => match adapter_manager.ping_id(&id, Duration::from_secs(10)) {
+            Some(id) => match adapter_manager.ping_id(&id, Duration::from_secs(30)) {
                 Ok(name) => format!("pong: {}\n", name),
                 Err(e) => format!("error: {}\n", e),
             },
@@ -430,7 +431,7 @@ pub(super) fn handle_test_command(
             "error: missing adapter name\n".to_string()
         } else {
             match adapter_manager.ensure_running(name, interface::SpawnMode::Auxiliary) {
-                Ok(id) => match adapter_manager.ping_id(&id, Duration::from_secs(10)) {
+                Ok(id) => match adapter_manager.ping_id(&id, Duration::from_secs(30)) {
                     Ok(pong_name) => format!("pong: {}\n", pong_name),
                     Err(e) => format!("error: {}\n", e),
                 },
@@ -438,6 +439,10 @@ pub(super) fn handle_test_command(
             }
         };
         let _ = stream.write_all(reply.as_bytes());
+        let _ = stream.flush();
+    } else if test_cmd == "CLOSE" {
+        println!("[voicy] Received TEST:CLOSE command.");
+        let _ = stream.write_all(b"closing\n");
         let _ = stream.flush();
     } else {
         println!("[voicy] Unknown TEST command received: {}", test_cmd);

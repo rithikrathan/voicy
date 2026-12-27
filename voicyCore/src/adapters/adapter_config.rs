@@ -100,6 +100,7 @@ impl AdapterEntry {
 
         AdapterSpec {
             name: Some(self.name.clone()),
+            stage: Some(self.stage),
             bin_path: self.bin_path.clone(),
             config: serde_json::Value::Object(folded),
             is_primary: self.is_primary,

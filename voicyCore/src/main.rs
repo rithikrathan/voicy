@@ -52,6 +52,9 @@ enum TestCommand {
         /// Optional voice name
         #[arg(long)]
         voice: Option<String>,
+        /// Optional model name
+        #[arg(long)]
+        model: Option<String>,
     },
 }
 
@@ -59,6 +62,15 @@ enum TestCommand {
 enum AdapterAction {
     /// Restart the adapter subprocess (halt and respawn it)
     Reload,
+    /// List all registered and active adapters
+    List,
+    /// Start an adapter
+    Start {
+        #[arg(long)]
+        oneshot: bool,
+    },
+    /// Stop an adapter
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -241,8 +253,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 adapter,
                 oneshot,
                 voice,
+                model,
             } => {
-                send_speak_command(text, voice, None, adapter, oneshot);
+                send_speak_command(text, voice, None, adapter, oneshot, model);
             }
             other => {
                 let cmd = match other {
@@ -266,8 +279,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{}", resp.trim());
                 }
             }
+            Some(AdapterAction::List) => {
+                let cmd = "ADAPTER:LIST".to_string();
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("{}", resp.trim());
+                }
+            }
+            Some(AdapterAction::Start { oneshot }) => {
+                let mode = if oneshot { "ONESHOT" } else { "AUXILIARY" };
+                let cmd = format!("ADAPTER:{}:START:{}", name.trim(), mode);
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("{}", resp.trim());
+                }
+            }
+            Some(AdapterAction::Stop) => {
+                let cmd = format!("ADAPTER:{}:STOP", name.trim());
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("{}", resp.trim());
+                }
+            }
             None if name.trim().eq_ignore_ascii_case("reload-config") => {
                 if let Some(resp) = send_daemon_command("ADAPTER:RELOAD_CONFIG") {
+                    println!("{}", resp.trim());
+                }
+            }
+            None if name.trim().eq_ignore_ascii_case("list") => {
+                let cmd = "ADAPTER:LIST".to_string();
+                if let Some(resp) = send_daemon_command(&cmd) {
                     println!("{}", resp.trim());
                 }
             }
@@ -439,7 +477,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if stop {
                 send_daemon_ok("STOP_TTS");
             } else if let Some(t) = text {
-                send_speak_command(t, voice, volume, adapter, oneshot);
+                send_speak_command(t, voice, volume, adapter, oneshot, None);
             } else {
                 eprintln!("Error: Please provide text to speak, or use --stop or --queue-free");
             }
@@ -451,7 +489,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             adapter,
             oneshot,
         } => {
-            send_speak_command(text, voice, volume, adapter, oneshot);
+            send_speak_command(text, voice, volume, adapter, oneshot, None);
         }
         Commands::StopTts => {
             send_daemon_ok("STOP_TTS");
@@ -704,14 +742,18 @@ fn send_speak_command(
     volume: Option<f32>,
     adapter: Option<String>,
     oneshot: bool,
+    model: Option<String>,
 ) {
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "text": text,
         "voice": voice,
         "volume": volume,
         "adapter": adapter,
         "oneshot": oneshot,
     });
+    if let Some(m) = model {
+        payload["model"] = serde_json::Value::String(m);
+    }
     send_daemon_ok(&format!("SPEAK:{}", payload));
 }
 

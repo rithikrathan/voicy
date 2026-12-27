@@ -47,6 +47,7 @@ pub enum SpawnMode {
 #[derive(Debug, Clone)]
 pub struct AdapterSpec {
     pub name: Option<String>,
+    pub stage: Option<AdapterStage>,
     pub bin_path: PathBuf,
     pub config: Value,
     pub is_primary: bool,
@@ -62,6 +63,7 @@ impl AdapterSpec {
     pub fn new(bin_path: impl Into<PathBuf>) -> Self {
         Self {
             name: None,
+            stage: None,
             bin_path: bin_path.into(),
             config: Value::Null,
             is_primary: true,
@@ -72,6 +74,31 @@ impl AdapterSpec {
             args: Vec::new(),
             env: HashMap::new(),
         }
+    }
+}
+
+/// Validates that an adapter's reported Hello stage matches the configured stage,
+/// rejecting mismatches for primary adapters and allowing them with a warning for non-primary adapters.
+fn validate_hello_stage(
+    id: &str,
+    reported: AdapterStage,
+    configured: AdapterStage,
+    is_primary: bool,
+) -> Result<(), String> {
+    if reported == configured {
+        return Ok(());
+    }
+    if is_primary {
+        Err(format!(
+            "Primary adapter '{}' reported stage {:?}, expected {:?}",
+            id, reported, configured
+        ))
+    } else {
+        println!(
+            "[voicy] Warning: Adapter '{}' reported stage {:?}, expected {:?}; allowing non-primary adapter",
+            id, reported, configured
+        );
+        Ok(())
     }
 }
 
@@ -213,6 +240,14 @@ impl AdapterManager {
             }
             None => reported_id,
         };
+
+        if let Some(configured_stage) = spec.stage {
+            if let Err(err) = validate_hello_stage(&id, stage, configured_stage, spec.is_primary) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+            }
+        }
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -1720,5 +1755,23 @@ mod tests {
             plan_send_locked("test", handle, CoreMsg::Cancel { req_id: 7 }).unwrap()
         };
         assert_eq!(planned, Some(CoreMsg::Cancel { req_id: 7 }));
+    }
+
+    #[test]
+    fn validate_hello_stage_allows_matching_stage() {
+        assert!(validate_hello_stage("tts", AdapterStage::TTS, AdapterStage::TTS, true).is_ok());
+        assert!(validate_hello_stage("tts", AdapterStage::TTS, AdapterStage::TTS, false).is_ok());
+    }
+
+    #[test]
+    fn validate_hello_stage_allows_non_primary_mismatch() {
+        assert!(validate_hello_stage("aux", AdapterStage::TTS, AdapterStage::STT, false).is_ok());
+    }
+
+    #[test]
+    fn validate_hello_stage_rejects_primary_mismatch() {
+        let err = validate_hello_stage("tts", AdapterStage::STT, AdapterStage::TTS, true)
+            .expect_err("primary mismatch must be rejected");
+        assert!(err.contains("Primary adapter 'tts'"));
     }
 }

@@ -47,12 +47,21 @@ fn default_edge_bin() -> String {
     "edge-tts".to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum MissingVoicePolicy {
+    #[default]
+    Fallback,
+    Error,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct EdgeSettings {
     edge_bin: String,
     ffmpeg_bin: String,
     voice: String,
+    missing_voice_policy: MissingVoicePolicy,
     rate: String,
     max_retries: u32,
     retry_backoff_ms: u64,
@@ -67,6 +76,7 @@ impl Default for EdgeSettings {
             edge_bin: default_edge_bin(),
             ffmpeg_bin: "ffmpeg".to_string(),
             voice: "en-US-AvaNeural".to_string(),
+            missing_voice_policy: MissingVoicePolicy::default(),
             rate: "+5%".to_string(),
             max_retries: 3,
             retry_backoff_ms: 400,
@@ -89,6 +99,9 @@ impl EdgeSettings {
             }
             if let Some(value) = parse_setting(settings, "voice") {
                 parsed.voice = value;
+            }
+            if let Some(value) = parse_setting(settings, "missing_voice_policy") {
+                parsed.missing_voice_policy = value;
             }
             if let Some(value) = parse_setting(settings, "rate") {
                 parsed.rate = value;
@@ -736,6 +749,17 @@ fn run_ffmpeg_stream(
     }
 }
 
+fn is_missing_voice_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no audio was received")
+        || (lower.contains("voice")
+            && (lower.contains("not found")
+                || lower.contains("invalid")
+                || lower.contains("unknown")
+                || lower.contains("unsupported")
+                || lower.contains("does not exist")))
+}
+
 fn process_request_text(
     ctx: &WorkerContext,
     req_id: u64,
@@ -743,7 +767,7 @@ fn process_request_text(
     meta: Option<&Value>,
 ) -> TaskOutcome {
     let settings = lock(&ctx.settings).clone();
-    let options = resolve_request_options(&settings, meta);
+    let mut options = resolve_request_options(&settings, meta);
     let formatted = format_text_for_tts(text, options.append_flush);
     let guard = TempFileGuard::new(req_id);
 
@@ -756,7 +780,9 @@ fn process_request_text(
 
     let mut last_detail = String::new();
     let mut synthesized = false;
-    for attempt in 1..=settings.max_retries {
+    let mut fallback_used = false;
+    let mut attempt = 1;
+    while attempt <= settings.max_retries {
         if let Some(interrupt) = check_interrupt(ctx, req_id) {
             return interrupt.into();
         }
@@ -773,6 +799,19 @@ fn process_request_text(
                 success: false,
                 detail,
             } => {
+                if settings.missing_voice_policy == MissingVoicePolicy::Fallback
+                    && !fallback_used
+                    && options.voice != settings.voice
+                    && is_missing_voice_error(&detail)
+                {
+                    fallback_used = true;
+                    println!(
+                        "[voicy_edge_tts_adapter] Warning: voice '{}' failed ({}); falling back to default voice '{}'",
+                        options.voice, detail, settings.voice
+                    );
+                    options.voice = settings.voice.clone();
+                    continue;
+                }
                 last_detail = detail;
             }
             EdgeAttempt::Failed(detail) => {
@@ -786,6 +825,7 @@ fn process_request_text(
                 return interrupt.into();
             }
         }
+        attempt += 1;
     }
 
     if !synthesized {
@@ -1249,5 +1289,27 @@ mod tests {
         let mut empty = io::Cursor::new(Vec::<u8>::new());
         assert_eq!(drain_reader_capped(&mut empty, 64), "");
         assert_eq!(join_stderr_drain(None), "");
+    }
+
+    #[test]
+    fn missing_voice_policy_defaults_to_fallback_and_parses_error() {
+        assert_eq!(
+            EdgeSettings::default().missing_voice_policy,
+            MissingVoicePolicy::Fallback
+        );
+        let parsed = EdgeSettings::from_init_config(&json!({
+            "settings": { "missing_voice_policy": "error" }
+        }));
+        assert_eq!(parsed.missing_voice_policy, MissingVoicePolicy::Error);
+    }
+
+    #[test]
+    fn is_missing_voice_error_matches_known_patterns() {
+        assert!(is_missing_voice_error(
+            "edge_tts.exceptions.NoAudioReceived: No audio was received."
+        ));
+        assert!(is_missing_voice_error("Voice 'xx-YY-Foo' not found"));
+        assert!(is_missing_voice_error("Invalid voice parameter"));
+        assert!(!is_missing_voice_error("connection timed out"));
     }
 }

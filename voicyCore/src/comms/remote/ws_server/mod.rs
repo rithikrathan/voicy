@@ -37,6 +37,7 @@ pub struct SharedDaemonState {
     pub socket_path: PathBuf,
 }
 
+#[derive(Clone)]
 pub struct WsServer {
     clients: Arc<Mutex<HashMap<usize, WebSocket<TcpStream>>>>,
     state: Arc<SharedDaemonState>,

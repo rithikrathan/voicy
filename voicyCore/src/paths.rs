@@ -12,10 +12,11 @@ pub const DEFAULT_ADAPTERS_FILENAME: &str = "adapters.toml";
 // points to the tmp dir where we will place the additional runtime files like sock and targets.json
 pub fn get_runtime_dir() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime_dir)
-    } else {
-        PathBuf::from("/tmp")
+        if !runtime_dir.trim().is_empty() {
+            return PathBuf::from(runtime_dir);
+        }
     }
+    PathBuf::from("/tmp")
 }
 
 pub fn get_rain_path() -> PathBuf {

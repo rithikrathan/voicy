@@ -214,12 +214,6 @@ impl PlaybackService {
                         continue;
                     }
 
-                    if !media_is_paused {
-                        pause_media();
-                        media_is_paused = true;
-                        crate::utils::sound::play_tts_start_sound();
-                    }
-
                     isp_clone.store(true, Ordering::SeqCst);
                     active_clone.store(id, Ordering::SeqCst);
 
@@ -260,9 +254,17 @@ impl PlaybackService {
                                 *guard = Some(Arc::clone(&sink));
                             }
 
-                            let padded = prepend_silence(samples, sample_rate);
-                            let source = rodio::buffer::SamplesBuffer::new(1, sample_rate, padded);
-                            sink.append(source);
+                            if !samples.is_empty() {
+                                if !media_is_paused {
+                                    pause_media();
+                                    media_is_paused = true;
+                                    crate::utils::sound::play_tts_start_sound();
+                                }
+                                let padded = prepend_silence(samples, sample_rate);
+                                let source =
+                                    rodio::buffer::SamplesBuffer::new(1, sample_rate, padded);
+                                sink.append(source);
+                            }
 
                             while !sink.empty() {
                                 if is_job_cancelled(
@@ -351,6 +353,11 @@ impl PlaybackService {
                                     }) => {
                                         if samples.is_empty() {
                                             continue;
+                                        }
+                                        if !media_is_paused {
+                                            pause_media();
+                                            media_is_paused = true;
+                                            crate::utils::sound::play_tts_start_sound();
                                         }
                                         let samples = if padded {
                                             samples
