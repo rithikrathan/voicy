@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::adapters::pipeline::PipelineRouter;
 use crate::config;
 use crate::host::output;
-use crate::stt::{self, preprocess};
+use crate::stt::preprocess;
 use crate::utils::sound;
 use voicy_protocol::AdapterStage;
 
@@ -25,12 +25,6 @@ pub(super) enum SttWorkerTask {
         target_override: Option<String>,
         task_id: u64,
     },
-    ReloadModel {
-        model_name: String,
-        #[allow(dead_code)]
-        model_profile: config::ModelProfile,
-        resp_tx: Sender<Result<String, String>>,
-    },
 }
 
 pub(super) struct WorkerState {
@@ -45,7 +39,6 @@ fn transcribe_chunk(
     raw_samples: &[f32],
     audio_settings: &config::AudioSettings,
     task_id: u64,
-    stt_engine: &mut Box<dyn stt::SttEngine>,
     pipeline: &Arc<PipelineRouter>,
     is_transcribing: &Arc<AtomicBool>,
     canceled_task_id: &Arc<AtomicU64>,
@@ -88,7 +81,7 @@ fn transcribe_chunk(
     let transcribe_result: Result<String, String> =
         match pipeline.transcribe(&samples, task_id, canceled_task_id) {
             Some(res) => res,
-            None => stt_engine.transcribe(&samples).map_err(|e| e.to_string()),
+            None => Err("No active primary STT adapter available".to_string()),
         };
     is_transcribing.store(false, Ordering::SeqCst);
 
@@ -245,7 +238,6 @@ fn commit_session(
 }
 
 pub(super) fn start_stt_worker(
-    #[allow(dead_code)] model_profile: config::ModelProfile,
     audio_settings: config::AudioSettings,
     rx: Receiver<SttWorkerTask>,
     is_transcribing: Arc<AtomicBool>,
@@ -257,55 +249,11 @@ pub(super) fn start_stt_worker(
     pipeline: Arc<PipelineRouter>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        crate::log_info!(
-            "[voicy] [worker] Loading Whisper model from {}...",
-            model_profile.path.display()
-        );
-        let mut stt_engine = match stt::create_engine(&model_profile) {
-            Ok(engine) => {
-                crate::log_info!("[voicy] [worker] STT model loaded successfully!");
-                engine
-            }
-            Err(e) => {
-                crate::log_error!("[voicy] [worker] Failed to initialize STT model: {}", e);
-                return;
-            }
-        };
-
         let mut session_transcript: Vec<String> = Vec::new();
         let mut session_audio_samples: Vec<f32> = Vec::new();
 
         while let Ok(task) = rx.recv() {
             match task {
-                SttWorkerTask::ReloadModel {
-                    model_name,
-                    model_profile,
-                    resp_tx,
-                } => {
-                    crate::log_info!(
-                        "[voicy] [worker] Reloading Whisper model to '{}' from {}...",
-                        model_name,
-                        model_profile.path.display()
-                    );
-                    match stt::create_engine(&model_profile) {
-                        Ok(engine) => {
-                            stt_engine = engine;
-                            crate::log_info!(
-                                "[voicy] [worker] Whisper model '{}' reloaded successfully!",
-                                model_name
-                            );
-                            let _ = resp_tx.send(Ok(model_name));
-                        }
-                        Err(e) => {
-                            crate::log_error!(
-                                "[voicy] [worker] Failed to reload Whisper model '{}': {}",
-                                model_name, e
-                            );
-                            let _ = resp_tx.send(Err(e.to_string()));
-                        }
-                    }
-                }
-
                 SttWorkerTask::TranscribeChunk {
                     samples: raw_samples,
                     task_id,
@@ -314,7 +262,6 @@ pub(super) fn start_stt_worker(
                         &raw_samples,
                         &audio_settings,
                         task_id,
-                        &mut stt_engine,
                         &pipeline,
                         &is_transcribing,
                         &canceled_task_id,

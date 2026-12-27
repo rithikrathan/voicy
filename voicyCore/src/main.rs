@@ -188,7 +188,7 @@ enum Commands {
         #[arg(long)]
         oneshot: bool,
     },
-    /// Speak text using local on-device TTS (Phonon) - alias for voicy tts <text>
+    /// Speak text using the active TTS adapter - alias for voicy tts <text>
     Speak {
         /// Text to speak
         text: String,

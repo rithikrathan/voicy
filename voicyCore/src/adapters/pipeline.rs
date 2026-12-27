@@ -5,7 +5,6 @@ use crate::adapters::manager::{AdapterManager, HaltAfter, ResponseEvent, SpawnMo
 use crate::stt;
 use crate::tts;
 use crate::tts::playback::{PlaybackService, StreamPlaybackHandle};
-use crate::tts::TtsEngine;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -651,11 +650,7 @@ impl PipelineRouter {
         }
     }
 
-    pub fn speak(
-        &self,
-        req: SpeakRequest,
-        builtin_tts: &Option<Arc<dyn TtsEngine>>,
-    ) -> Result<(), String> {
+    pub fn speak(&self, req: SpeakRequest) -> Result<(), String> {
         let SpeakRequest {
             text,
             voice,
@@ -691,11 +686,10 @@ impl PipelineRouter {
                 (id, skip_stages)
             }
             StageRoute::Skip | StageRoute::Builtin => {
-                if let Some(tts) = builtin_tts {
-                    tts.enqueue_speech(text, voice, volume);
-                    return Ok(());
-                }
-                return Err("No TTS engine or active TTS adapter available".to_string());
+                return Err(
+                    "No active TTS adapter available. Configure a primary TTS adapter in adapters.toml or pass --adapter <name>."
+                        .to_string(),
+                );
             }
         };
 

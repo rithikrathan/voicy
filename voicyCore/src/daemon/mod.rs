@@ -10,8 +10,7 @@ use crate::comms::ipc;
 use crate::comms::remote::ws_server;
 use crate::config;
 use crate::host::{sink, TargetState};
-use crate::stt::{self, audio};
-use crate::tts;
+use crate::stt::audio;
 use crate::tts::playback::PlaybackService;
 
 mod commands;
@@ -36,14 +35,10 @@ use worker::{start_stt_worker, SttWorkerTask, WorkerState};
 #[derive(Clone)]
 pub(super) struct DaemonContext {
     pub(super) voicy_cfg: config::VoicyConfig,
-    pub(super) active_model_name: String,
-    #[allow(dead_code)]
-    pub(super) model_profile: config::ModelProfile,
     pub(super) dataset_settings: Arc<Mutex<config::DatasetSettings>>,
     pub(super) active_target: Arc<Mutex<Option<String>>>,
     pub(super) shared_state: Arc<ws_server::SharedDaemonState>,
     pub(super) ws_server: ws_server::WsServer,
-    pub(super) tts_manager: Option<Arc<dyn tts::TtsEngine>>,
     pub(super) playback: PlaybackService,
     #[allow(dead_code)]
     pub(super) adapter_manager: crate::adapters::manager::AdapterManager,
@@ -54,88 +49,15 @@ pub(super) struct DaemonContext {
 // Daemon Initialization
 // =============================================================================
 
-fn load_daemon_config(
-    custom_model_dir: Option<PathBuf>,
-) -> (config::VoicyConfig, String, config::ModelProfile) {
+fn load_daemon_config(custom_model_dir: Option<PathBuf>) -> config::VoicyConfig {
     let voicy_cfg = config::VoicyConfig::load();
-    if voicy_cfg.active_model.is_empty() || voicy_cfg.models.is_empty() {
-        crate::log_error!(
-            "[voicy] Fatal: No STT model configured. Please configure an active model and model profiles in config.toml"
-        );
-        std::process::exit(1);
-    }
-
-    let (model_name, mut model_profile) = match voicy_cfg.get_active_model_profile() {
-        Some((name, prof)) => (name, prof),
-        None => {
-            crate::log_error!(
-                "[voicy] Fatal: Active model '{}' is not defined in config.toml.",
-                voicy_cfg.active_model
-            );
-            std::process::exit(1);
-        }
-    };
-
     if let Some(dir) = custom_model_dir {
-        crate::log_info!(
-            "[voicy] Overriding model directory with CLI flag: {}",
+        crate::log_warn!(
+            "[voicy] Ignoring --model-dir ({}) in adapter-only mode; configure STT models per adapter in adapters.toml.",
             dir.display()
         );
-        model_profile.path = dir;
     }
-
-    if let Err(missing) = stt::validate_model_files(&model_profile) {
-        crate::log_error!(
-            "[voicy] Fatal: Active model '{}' validation failed. Missing files:",
-            model_name
-        );
-        for item in &missing {
-            crate::log_error!("  - {}", item);
-        }
-        std::process::exit(1);
-    }
-
-    crate::log_info!("[voicy] Active model selected: '{}'", model_name);
-    (voicy_cfg, model_name, model_profile)
-}
-
-fn initialize_tts(
-    voicy_cfg: &config::VoicyConfig,
-    playback: &PlaybackService,
-) -> Option<Arc<dyn tts::TtsEngine>> {
-    if voicy_cfg.tts.enabled && voicy_cfg.tts.model_dir.exists() {
-        crate::log_info!(
-            "[voicy] Initializing local {} TTS engine from {}...",
-            voicy_cfg.tts.engine,
-            voicy_cfg.tts.model_dir.display()
-        );
-        match tts::create_engine_with_playback(
-            &voicy_cfg.tts.engine,
-            &voicy_cfg.tts.model_dir,
-            playback.clone(),
-        ) {
-            Ok(mgr) => {
-                mgr.set_default_voice(&voicy_cfg.tts.default_voice);
-                crate::log_info!(
-                    "[voicy] TTS initialized successfully with default voice '{}'!",
-                    voicy_cfg.tts.default_voice
-                );
-                Some(mgr)
-            }
-            Err(e) => {
-                crate::log_warn!("[voicy] Warning: Failed to initialize Phonon TTS: {}", e);
-                None
-            }
-        }
-    } else {
-        if !voicy_cfg.tts.model_dir.exists() {
-            crate::log_info!(
-                "[voicy] Phonon TTS model not found at {}. TTS disabled.",
-                voicy_cfg.tts.model_dir.display()
-            );
-        }
-        None
-    }
+    voicy_cfg
 }
 
 // =============================================================================
@@ -151,7 +73,7 @@ pub fn run_daemon(
     crate::log_info!("[voicy] Starting daemon with chunked STT & live dictation router...");
 
     // 1. Load Configuration, config.toml
-    let (voicy_cfg, active_model_name, model_profile) = load_daemon_config(custom_model_dir);
+    let voicy_cfg = load_daemon_config(custom_model_dir);
     let dataset_settings = Arc::new(Mutex::new(voicy_cfg.dataset.clone()));
 
     // 2. Worker Channel & State
@@ -197,9 +119,8 @@ pub fn run_daemon(
     crate::log_info!("[voicy] Initializing audio recorder with arithmetic chunker...");
     let mut recorder = audio::AudioRecorder::new(voicy_cfg.audio.silence_threshold)?;
 
-    // 4. Initialize shared playback and TTS Engine
+    // 4. Initialize shared playback service
     let playback = PlaybackService::new();
-    let tts_manager = initialize_tts(&voicy_cfg, &playback);
 
     // start adapters and control sockets
     let voicy_socket_listener = ipc::connect_or_clean(&voicy_socket_path)?;
@@ -227,7 +148,6 @@ pub fn run_daemon(
 
     let log_file = voicy_cfg.dataset.log_file.clone();
     let _worker_handle = start_stt_worker(
-        model_profile.clone(),
         voicy_cfg.audio.clone(),
         rx,
         Arc::clone(&is_transcribing),
@@ -261,13 +181,10 @@ pub fn run_daemon(
     let mut recording_state = RecordingState::new();
     let mut ctx = DaemonContext {
         voicy_cfg,
-        active_model_name,
-        model_profile,
         dataset_settings,
         active_target,
         shared_state,
         ws_server: ws_server_instance,
-        tts_manager,
         playback,
         adapter_manager: adapter_manager.clone(),
         pipeline,
@@ -371,7 +288,7 @@ pub fn run_daemon(
         }
 
         if base_cmd == "MODEL" || base_cmd.starts_with("MODEL:") {
-            handle_model_command(&parsed, &mut ctx, &worker, &mut stream);
+            handle_model_command(&parsed, &mut ctx, &mut stream);
             continue;
         }
 

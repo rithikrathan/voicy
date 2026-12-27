@@ -126,9 +126,11 @@ else
     echo "Found $VOICE_COUNT voices already installed in $TARGET_TTS_DIR/voices/."
 fi
 
-# 6. Build Voicy Release Binary
-echo "Building Voicy in release mode..."
-cargo build --release -p voicy
+# 6. Build Voicy & Adapter Binaries
+BUILD_PROFILE="${VOICY_PROFILE:-release}"
+echo "Building Voicy and adapters (profile: $BUILD_PROFILE)..."
+cargo build --profile "$BUILD_PROFILE" -p voicy -p voicy_whisper_onnx_adapter -p voicy_phonon_tts_adapter -p voicy_edge_tts_adapter -p template
+OUT_DIR="target/$BUILD_PROFILE"
 
 # 7. Install agent rules & default configuration
 if [ -f "agent_rules.md" ]; then
@@ -151,20 +153,22 @@ if [ -n "$CACHE_LIB_DIR" ] && [ -d "$CACHE_LIB_DIR" ]; then
     cp -a "$CACHE_LIB_DIR"/* "$LIB_DIR/"
 fi
 
-# 10. Install binary and patch rpath
-echo "Installing binary to $BIN_DIR/voicy..."
+# 10. Install binaries and patch rpath for ONNX STT adapter
+echo "Installing binaries to $BIN_DIR..."
 systemctl --user stop voicyd.service 2>/dev/null || true
-install -m 755 target/release/voicy "$BIN_DIR/voicy"
+for bin in voicy voicy_whisper_onnx_adapter voicy_phonon_tts_adapter voicy_edge_tts_adapter template; do
+    install -m 755 "$OUT_DIR/$bin" "$BIN_DIR/$bin"
+done
 
 if command -v patchelf >/dev/null 2>&1; then
-    patchelf --set-rpath '$ORIGIN/../lib/voicy:$ORIGIN' "$BIN_DIR/voicy" 2>/dev/null || true
+    patchelf --set-rpath '$ORIGIN/../lib/voicy:$ORIGIN' "$BIN_DIR/voicy_whisper_onnx_adapter" 2>/dev/null || true
 fi
 
 # 11. Install and enable systemd user service
 echo "Configuring systemd user service..."
 cat << 'EOF' > "$SERVICE_DIR/voicyd.service"
 [Unit]
-Description=Voicy Rust Whisper STT & Phonon TTS Daemon
+Description=Voicy Pure Adapter-Only Speech Daemon
 After=pipewire.service sound.target graphical-session.target
 PartOf=graphical-session.target
 

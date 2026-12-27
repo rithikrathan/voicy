@@ -2,15 +2,12 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
-use std::time::Duration;
 
 use crate::comms::remote::ws_server;
 use crate::config;
-use crate::stt;
+use voicy_protocol::AdapterStage;
 
 use super::commands::ParsedCommand;
-use super::worker::{SttWorkerTask, WorkerState};
 use super::DaemonContext;
 
 pub(super) fn handle_client_command(
@@ -115,7 +112,7 @@ pub(super) fn handle_tts_command(
                 model: model_opt,
                 options: options_opt,
             };
-            match ctx.pipeline.speak(req, &ctx.tts_manager) {
+            match ctx.pipeline.speak(req) {
                 Ok(()) => {
                     let _ = stream.write_all(b"ok\n");
                 }
@@ -151,17 +148,30 @@ pub(super) fn handle_tts_command(
 pub(super) fn handle_model_command(
     parsed: &ParsedCommand,
     ctx: &mut DaemonContext,
-    worker: &WorkerState,
     stream: &mut std::os::unix::net::UnixStream,
 ) {
     let cmd = &parsed.base_cmd;
     if cmd == "MODEL" {
-        let mut available: Vec<_> = ctx.voicy_cfg.models.keys().cloned().collect();
+        let primary_stt = ctx
+            .adapter_manager
+            .primary_id_for_stage(AdapterStage::STT)
+            .unwrap_or_else(|| "none".to_string());
+        let mut available: Vec<String> = ctx
+            .adapter_manager
+            .list_registered()
+            .into_iter()
+            .filter(|entry| entry.stage == AdapterStage::STT)
+            .map(|entry| entry.name)
+            .collect();
         available.sort();
         let resp = format!(
-            "Active STT model: {}\nAvailable models: {}\n",
-            ctx.active_model_name,
-            available.join(", ")
+            "Active primary STT adapter: {}\nRegistered STT adapters: {}\n",
+            primary_stt,
+            if available.is_empty() {
+                "none".to_string()
+            } else {
+                available.join(", ")
+            }
         );
         let _ = stream.write_all(resp.as_bytes());
         let _ = stream.flush();
@@ -170,74 +180,11 @@ pub(super) fn handle_model_command(
 
     if cmd.starts_with("MODEL:") {
         let target_name = cmd.strip_prefix("MODEL:").unwrap_or("").trim();
-        if let Some(profile) = ctx.voicy_cfg.models.get(target_name).cloned() {
-            if let Err(missing) = stt::validate_model_files(&profile) {
-                let missing_list = missing.join(", ");
-                crate::log_warn!(
-                    "[voicy] Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.",
-                    target_name, missing_list, ctx.active_model_name
-                );
-                let msg = format!(
-                    "Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.\n",
-                    target_name, missing_list, ctx.active_model_name
-                );
-                let _ = stream.write_all(msg.as_bytes());
-                let _ = stream.flush();
-                return;
-            }
-
-            let (resp_tx, resp_rx) = mpsc::channel();
-            if let Err(e) = worker.tx.send(SttWorkerTask::ReloadModel {
-                model_name: target_name.to_string(),
-                model_profile: profile,
-                resp_tx,
-            }) {
-                let msg = format!("Error sending reload task to worker: {}\n", e);
-                let _ = stream.write_all(msg.as_bytes());
-                let _ = stream.flush();
-                return;
-            }
-
-            match resp_rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(Ok(reloaded_name)) => {
-                    ctx.active_model_name = reloaded_name.clone();
-                    ctx.voicy_cfg.active_model = reloaded_name.clone();
-                    if let Err(e) = ctx.voicy_cfg.save() {
-                        crate::log_warn!("[voicy] Warning: Failed to persist config: {}", e);
-                    }
-                    let msg = format!(
-                        "Successfully switched active STT model to '{}'.\n",
-                        reloaded_name
-                    );
-                    let _ = stream.write_all(msg.as_bytes());
-                }
-                Ok(Err(e)) => {
-                    let msg = format!(
-                        "Failed to reload model '{}': {}. Falling back to active model '{}'.\n",
-                        target_name, e, ctx.active_model_name
-                    );
-                    crate::log_warn!(
-                        "[voicy] Failed to reload model '{}': {}. Falling back to active model '{}'.",
-                        target_name, e, ctx.active_model_name
-                    );
-                    let _ = stream.write_all(msg.as_bytes());
-                }
-                Err(e) => {
-                    let msg = format!("Timeout waiting for model reload: {}\n", e);
-                    let _ = stream.write_all(msg.as_bytes());
-                }
-            }
-        } else {
-            let msg = format!(
-                "Error: Model '{}' not found in config.toml. Falling back to active model '{}'.\n",
-                target_name, ctx.active_model_name
-            );
-            crate::log_warn!(
-                "[voicy] Model '{}' not found in config.toml. Falling back to active model '{}'.",
-                target_name, ctx.active_model_name
-            );
-            let _ = stream.write_all(msg.as_bytes());
-        }
+        let msg = format!(
+            "Error: Built-in STT models were removed; cannot switch to '{}'. Configure STT models per adapter in adapters.toml and reload with ADAPTER:<name>:RELOAD.\n",
+            target_name
+        );
+        let _ = stream.write_all(msg.as_bytes());
         let _ = stream.flush();
     }
 }

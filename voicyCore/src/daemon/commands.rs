@@ -324,11 +324,12 @@ pub(super) fn handle_status_command(
         let target_lock = ctx.active_target.lock().ok();
         let target_val = target_lock.as_deref().and_then(|t| t.clone());
         let is_speaking = ctx.playback.is_speaking();
-        let current_voice = ctx
-            .tts_manager
-            .as_ref()
-            .map(|t| t.get_current_voice())
-            .unwrap_or_else(|| ctx.voicy_cfg.tts.default_voice.clone());
+        let primary_stt = ctx
+            .adapter_manager
+            .primary_id_for_stage(voicy_protocol::AdapterStage::STT);
+        let primary_tts = ctx
+            .adapter_manager
+            .primary_id_for_stage(voicy_protocol::AdapterStage::TTS);
 
         let target_state = TargetState::load();
 
@@ -339,11 +340,11 @@ pub(super) fn handle_status_command(
             "slots": target_state.slots,
             "is_dictate": recording_state.is_dictate,
             "is_btw": recording_state.is_btw,
-            "whisper_model": ctx.active_model_name,
-            "tts_model": ctx.voicy_cfg.tts.engine,
-            "tts_enabled": ctx.tts_manager.is_some(),
+            "whisper_model": primary_stt.as_deref().unwrap_or("none"),
+            "tts_model": primary_tts.as_deref().unwrap_or("none"),
+            "tts_enabled": primary_tts.is_some(),
             "tts_speaking": is_speaking,
-            "voice": current_voice,
+            "voice": ctx.voicy_cfg.tts.default_voice,
             "dataset": {
                 "audio_enabled": d.audio_enabled,
                 "audio_dir": d.audio_dir,
