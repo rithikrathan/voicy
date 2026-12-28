@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{self, BufReader};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use voicy_protocol::{
     recv_core_msg, send_adapter_msg, Adapter, AdapterMsg, AdapterStage, AdapterState, AudioFrame,
     CoreMsg, SampleFormat, FLAG_STREAM_END,
@@ -230,36 +228,7 @@ pub fn process_audio(samples: &[f32], sample_rate: u32, settings: &AudioPreSetti
 }
 
 pub fn decode_pcm(audio: &AudioFrame) -> Vec<f32> {
-    let channels = audio.channels.max(1) as usize;
-    let mut samples = match audio.format {
-        SampleFormat::F32LE => {
-            let mut s = Vec::with_capacity(audio.samples.len() / 4);
-            for chunk in audio.samples.chunks_exact(4) {
-                let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                s.push(val);
-            }
-            s
-        }
-        SampleFormat::I16LE => {
-            let mut s = Vec::with_capacity(audio.samples.len() / 2);
-            for chunk in audio.samples.chunks_exact(2) {
-                let val = i16::from_le_bytes([chunk[0], chunk[1]]);
-                s.push(val as f32 / 32768.0);
-            }
-            s
-        }
-    };
-    if channels > 1 {
-        samples = downmix_channels(&samples, channels);
-    }
-    samples
-}
-
-fn downmix_channels(samples: &[f32], channels: usize) -> Vec<f32> {
-    samples
-        .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-        .collect()
+    voicy_protocol::decode_pcm_mono_f32(audio).unwrap_or_default()
 }
 
 pub fn encode_pcm(samples: &[f32], sample_rate: u32) -> AudioFrame {
@@ -275,24 +244,11 @@ pub fn encode_pcm(samples: &[f32], sample_rate: u32) -> AudioFrame {
     }
 }
 
-fn get_runtime_dir() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !runtime_dir.trim().is_empty() {
-            return PathBuf::from(runtime_dir);
-        }
-    }
-    PathBuf::from("/tmp")
-}
-
 fn main() -> io::Result<()> {
-    let name = std::env::var("VOICY_ADAPTER_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "AudioPreprocess".to_string());
+    let name = voicy_protocol::adapter_id("AudioPreprocess");
 
     let mut adapter = Adapter::new(name.clone(), AdapterStage::AudioPreprocess, true);
-    let sock_path = get_runtime_dir().join("voicyAdapter.sock");
-    let mut write_stream = UnixStream::connect(sock_path)?;
+    let mut write_stream = voicy_protocol::connect_adapter_socket()?;
     let mut reader = BufReader::new(write_stream.try_clone()?);
 
     send_adapter_msg(
@@ -312,7 +268,7 @@ fn main() -> io::Result<()> {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("Invalid message: {}", e);
-                continue;
+                break;
             }
         };
 

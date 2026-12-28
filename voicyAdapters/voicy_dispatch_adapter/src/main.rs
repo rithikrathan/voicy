@@ -1,6 +1,5 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -52,15 +51,6 @@ impl DispatchSettings {
     }
 }
 
-fn get_runtime_dir() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !runtime_dir.trim().is_empty() {
-            return PathBuf::from(runtime_dir);
-        }
-    }
-    PathBuf::from("/tmp")
-}
-
 fn dispatch_event(text: &str, meta: Option<&Value>, settings: &DispatchSettings) -> io::Result<Value> {
     let timestamp_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -109,17 +99,13 @@ fn dispatch_event(text: &str, meta: Option<&Value>, settings: &DispatchSettings)
 }
 
 fn main() -> io::Result<()> {
-    let name = std::env::var("VOICY_ADAPTER_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Dispatch".to_string());
+    let name = voicy_protocol::adapter_id("Dispatch");
 
     let mut adapter = Adapter::new(name.clone(), AdapterStage::Dispatch, true);
-    let socket_path = get_runtime_dir().join("voicyAdapter.sock");
-    let mut write_stream = match UnixStream::connect(&socket_path) {
+    let mut write_stream = match voicy_protocol::connect_adapter_socket() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("[dispatch:{}] Failed to connect to socket at {:?}: {}", name, socket_path, e);
+            eprintln!("[dispatch:{}] Failed to connect to socket: {}", name, e);
             return Err(e);
         }
     };
@@ -141,7 +127,7 @@ fn main() -> io::Result<()> {
             Ok(msg) => msg,
             Err(e) => {
                 eprintln!("[dispatch:{}] Invalid message: {}", name, e);
-                continue;
+                break;
             }
         };
 

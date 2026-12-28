@@ -1,8 +1,7 @@
 use std::io::{self, BufReader};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use voicy_protocol::{
-    recv_core_msg, send_adapter_msg, Adapter, AdapterMsg, AdapterStage, AdapterState, CoreMsg,
+    adapter_id, connect_adapter_socket, recv_core_msg, send_adapter_msg, Adapter, AdapterMsg,
+    AdapterStage, AdapterState, CoreMsg,
 };
 
 fn ping(name: &str) {
@@ -16,22 +15,11 @@ fn delay(ms: u64) {
     std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
-fn get_runtime_dir() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(runtime_dir)
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
 fn main() -> io::Result<()> {
-    let name = std::env::var("VOICY_ADAPTER_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Template".to_string());
+    let name = adapter_id("Template");
     println!("[template:{}] starting", name);
     let mut template_adapter = Adapter::new(name.clone(), AdapterStage::Test, true);
-    let mut write_stream = UnixStream::connect(get_runtime_dir().join("voicyAdapter.sock"))?;
+    let mut write_stream = connect_adapter_socket()?;
     let mut reader = BufReader::new(write_stream.try_clone()?);
 
     send_adapter_msg(
@@ -48,7 +36,7 @@ fn main() -> io::Result<()> {
             Ok(msg) => msg,
             Err(e) => {
                 eprintln!("Invalid message: {}", e);
-                continue;
+                break;
             }
         };
 

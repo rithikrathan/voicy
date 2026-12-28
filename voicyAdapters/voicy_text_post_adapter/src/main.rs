@@ -1,7 +1,5 @@
 use serde::Deserialize;
 use std::io::{self, BufReader};
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use voicy_protocol::{
     recv_core_msg, send_adapter_msg, Adapter, AdapterMsg, AdapterStage, AdapterState, CoreMsg,
 };
@@ -101,24 +99,11 @@ pub fn postprocess_text(text: &str, settings: &TextPostSettings) -> String {
     text.to_string()
 }
 
-fn get_runtime_dir() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        if !runtime_dir.trim().is_empty() {
-            return PathBuf::from(runtime_dir);
-        }
-    }
-    PathBuf::from("/tmp")
-}
-
 fn main() -> io::Result<()> {
-    let name = std::env::var("VOICY_ADAPTER_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "TextPostprocess".to_string());
+    let name = voicy_protocol::adapter_id("TextPostprocess");
 
     let mut adapter = Adapter::new(name.clone(), AdapterStage::TextPostprocess, true);
-    let socket_path = get_runtime_dir().join("voicyAdapter.sock");
-    let mut write_stream = UnixStream::connect(socket_path)?;
+    let mut write_stream = voicy_protocol::connect_adapter_socket()?;
     let mut reader = BufReader::new(write_stream.try_clone()?);
 
     send_adapter_msg(
@@ -137,7 +122,7 @@ fn main() -> io::Result<()> {
             Ok(msg) => msg,
             Err(e) => {
                 eprintln!("Invalid message: {}", e);
-                continue;
+                break;
             }
         };
 
