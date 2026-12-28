@@ -29,13 +29,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn get_runtime_dir() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from("/tmp"),
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct WhisperSettings {
@@ -893,13 +886,10 @@ fn run_worker(ctx: WorkerContext, rx: Receiver<WorkerTask>) {
 }
 
 fn main() -> io::Result<()> {
-    let name = std::env::var("VOICY_ADAPTER_ID")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "whisper_onnx".to_string());
+    let name = voicy_protocol::adapter_id("whisper_onnx");
     println!("[whisper_onnx:{}] starting", name);
 
-    let mut write_stream = UnixStream::connect(get_runtime_dir().join("voicyAdapter.sock"))?;
+    let mut write_stream = voicy_protocol::connect_adapter_socket()?;
     let mut reader = BufReader::new(write_stream.try_clone()?);
 
     send_adapter_msg(
@@ -944,7 +934,7 @@ fn main() -> io::Result<()> {
             Ok(None) => break,
             Err(e) => {
                 eprintln!("[whisper_onnx:{}] invalid message: {}", name, e);
-                continue;
+                break;
             }
         };
 

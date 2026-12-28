@@ -30,13 +30,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn get_runtime_dir() -> PathBuf {
-    match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from("/tmp"),
-    }
-}
-
 fn default_edge_bin() -> String {
     if let Ok(home) = std::env::var("HOME") {
         let candidate = Path::new(&home).join(".local/bin/edge-tts");
@@ -941,13 +934,10 @@ fn run_worker(ctx: WorkerContext, rx: Receiver<WorkerTask>) {
 }
 
 fn main() -> io::Result<()> {
-    let name = std::env::var("VOICY_ADAPTER_ID")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "edge_tts".to_string());
+    let name = voicy_protocol::adapter_id("edge_tts");
     println!("[edge_tts:{}] starting", name);
 
-    let mut write_stream = UnixStream::connect(get_runtime_dir().join("voicyAdapter.sock"))?;
+    let mut write_stream = voicy_protocol::connect_adapter_socket()?;
     let mut reader = BufReader::new(write_stream.try_clone()?);
 
     send_adapter_msg(
@@ -994,7 +984,7 @@ fn main() -> io::Result<()> {
             Ok(None) => break,
             Err(e) => {
                 eprintln!("[edge_tts:{}] invalid message: {}", name, e);
-                continue;
+                break;
             }
         };
 
