@@ -1,125 +1,242 @@
 # Voicy Adapters Configuration Example
 # Location: ~/.config/voicy/adapters.toml
 #
-# NOTES:
-# - Use absolute paths for all model files and directories (no ~/ tilde expansion).
-# - NEVER hardcode API keys. Use `api_key_env` to reference environment variables.
-# - Multi-stage adapters can be registered multiple times across different stages.
+# Schema matches voicyCore/src/adapters/adapter_config.rs:
+# - name: unique adapter identifier (passed to adapter via VOICY_ADAPTER_ID)
+# - bin_path: absolute path to adapter executable (no ~/ tilde expansion)
+# - stage: Test | AudioPreprocess | STT | TextPreprocess | TextPostprocess | Dispatch | TTS | AudioPostprocess
+# - is_primary: true/false
+# - enabled: true/false
+# - args: optional CLI args (e.g. ["--stage", "STT"])
+# - env: optional extra environment variables
+# - [adapters.settings]: adapter-specific settings
+# - [adapters.models.<alias>]: optional per-model overrides
+#
+# NEVER hardcode API keys. Use `api_key_env` to reference environment variables.
+
+# --- Cloud / OpenAI-compatible API adapters (multi-stage) ---
 
 [[adapters]]
-id = "openai-stt"
-binary = "voicy_openai_compat_adapter"
+name = "openai-stt"
+bin_path = "/home/user/.local/bin/voicy_openai_compat_adapter"
 stage = "STT"
+is_primary = false
+enabled = false
+args = ["--stage", "STT"]
 [adapters.settings]
 base_url = "https://api.openai.com/v1"
 model = "whisper-1"
 api_key_env = "OPENAI_API_KEY"
+timeout_secs = 60
 
 [[adapters]]
-id = "openai-postprocess"
-binary = "voicy_openai_compat_adapter"
-stage = "TextPostprocess"
+name = "openai-tts"
+bin_path = "/home/user/.local/bin/voicy_openai_compat_adapter"
+stage = "TTS"
+is_primary = false
+enabled = false
+args = ["--stage", "TTS"]
 [adapters.settings]
 base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
+model = "gpt-4o-mini-tts"
+voice = "alloy"
+response_format = "pcm"
+sample_rate = 24000
 api_key_env = "OPENAI_API_KEY"
 
 [[adapters]]
-id = "local-ollama-preprocess"
-binary = "voicy_openai_compat_adapter"
+name = "local-ollama-preprocess"
+bin_path = "/home/user/.local/bin/voicy_openai_compat_adapter"
 stage = "TextPreprocess"
+is_primary = false
+enabled = false
+args = ["--stage", "TextPreprocess"]
 [adapters.settings]
 base_url = "http://localhost:11434/v1"
 model = "llama3"
+# Leave api_key_env unset for keyless local OpenAI-compatible servers.
 
 [[adapters]]
-id = "deepgram-stt"
-binary = "voicy_deepgram_adapter"
+name = "deepgram-stt"
+bin_path = "/home/user/.local/bin/voicy_deepgram_adapter"
 stage = "STT"
+is_primary = false
+enabled = false
+args = ["--stage", "STT"]
 [adapters.settings]
-model = "nova-2"
+base_url = "https://api.deepgram.com/v1"
+stt_model = "nova-2"
+api_key_env = "DEEPGRAM_API_KEY"
+smart_format = true
+punctuate = true
+
+[[adapters]]
+name = "deepgram-tts"
+bin_path = "/home/user/.local/bin/voicy_deepgram_adapter"
+stage = "TTS"
+is_primary = false
+enabled = false
+args = ["--stage", "TTS"]
+[adapters.settings]
+base_url = "https://api.deepgram.com/v1"
+tts_model = "aura-asteria-en"
+sample_rate = 24000
 api_key_env = "DEEPGRAM_API_KEY"
 
 [[adapters]]
-id = "elevenlabs-tts"
-binary = "voicy_elevenlabs_adapter"
+name = "elevenlabs-tts"
+bin_path = "/home/user/.local/bin/voicy_elevenlabs_adapter"
 stage = "TTS"
+is_primary = false
+enabled = false
+args = ["--stage", "TTS"]
 [adapters.settings]
-model = "eleven_flash_v2_5"
+base_url = "https://api.elevenlabs.io/v1"
+tts_model = "eleven_flash_v2_5"
 voice_id = "21m00Tcm4TlvDq8ikWAM"
+output_format = "pcm_24000"
 api_key_env = "ELEVENLABS_API_KEY"
 
+# --- Local STT adapters ---
+
 [[adapters]]
-id = "whisper-onnx-local"
-binary = "voicy_whisper_onnx_adapter"
+name = "whisper-onnx-local"
+bin_path = "/home/user/.local/bin/voicy_whisper_onnx_adapter"
 stage = "STT"
+is_primary = true
+enabled = true
 [adapters.settings]
-model_dir = "/home/user/.local/share/voicy/models/whisper-tiny.en"
+default_model = "distil-small.en"
 num_threads = 4
+default_language = "en"
+[adapters.models."distil-small.en"]
+path = "/home/user/.local/share/voicy/models/sherpa-onnx-whisper-distil-small.en"
 
 [[adapters]]
-id = "transcribe-cpp-local"
-binary = "voicy_transcribe_cpp_adapter"
+name = "transcribe-cpp-local"
+bin_path = "/home/user/.local/bin/voicy_transcribe_cpp_adapter"
 stage = "STT"
+is_primary = false
+enabled = false
 [adapters.settings]
-model_path = "/home/user/.local/share/voicy/models/whisper-large-v3-turbo.gguf"
+model_path = "/home/user/.local/share/voicy/models/ggml-model.bin"
 language = "en"
-beam_size = 5
+backend = "auto"
+preload = false
 
 [[adapters]]
-id = "vosk-local"
-binary = "voicy_vosk_stt_adapter"
+name = "vosk-local"
+bin_path = "/home/user/.local/lib/voicy/adapters/voicy_vosk_stt_adapter/voicy_vosk_stt_adapter"
 stage = "STT"
+is_primary = false
+enabled = false
 [adapters.settings]
-model_path = "/home/user/.local/share/voicy/models/vosk-model-small-en-us-0.15"
+python_bin = "python3"
+model_dir = "/home/user/.local/share/voicy/models/vosk-model-small-en-us-0.15"
+sample_rate = 16000
+words = false
+preload = false
+
+# --- Local TTS adapters ---
 
 [[adapters]]
-id = "kokoro-tts-local"
-binary = "voicy_kokoro_tts_adapter"
+name = "phonon-tts-local"
+bin_path = "/home/user/.local/bin/voicy_phonon_tts_adapter"
 stage = "TTS"
+is_primary = true
+enabled = true
 [adapters.settings]
-onnx_path = "/home/user/.local/share/voicy/models/kokoro/kokoro-v1.0.onnx"
+default_model = "phonon-31m-en"
+default_voice = "Alba"
+[adapters.models."phonon-31m-en"]
+model_dir = "/home/user/.local/share/voicy/models/phonon-31m-en"
+
+[[adapters]]
+name = "edge-tts"
+bin_path = "/home/user/.local/bin/voicy_edge_tts_adapter"
+stage = "TTS"
+is_primary = false
+enabled = false
+[adapters.settings]
+voice = "en-US-AvaNeural"
+rate = "+5%"
+output_sample_rate = 24000
+
+[[adapters]]
+name = "kokoro-tts-local"
+bin_path = "/home/user/.local/lib/voicy/adapters/voicy_kokoro_tts_adapter/voicy_kokoro_tts_adapter"
+stage = "TTS"
+is_primary = false
+enabled = false
+[adapters.settings]
+python_bin = "python3"
+model_path = "/home/user/.local/share/voicy/models/kokoro/kokoro-v1.0.onnx"
 voices_path = "/home/user/.local/share/voicy/models/kokoro/voices-v1.0.bin"
-voice = "af_heart"
+backend = "onnx"
+default_voice = "af_heart"
+language = "en-us"
+speed = 1.0
+sample_rate = 24000
+preload = false
 
 [[adapters]]
-id = "nano-edge-tts-local"
-binary = "voicy_nano_edge_tts_adapter"
+name = "nano-edge-tts-local"
+bin_path = "/home/user/.local/lib/voicy/adapters/voicy_nano_edge_tts_adapter/voicy_nano_edge_tts_adapter"
 stage = "TTS"
+is_primary = false
+enabled = false
 [adapters.settings]
+python_bin = "python3"
 model_dir = "/home/user/.local/share/voicy/models/nano-edge-tts"
-voice = "en_us_001"
+backend = "onnx"
+default_voice = "af_heart"
+sample_rate = 24000
+speed = 1.0
+preload = false
 
 [[adapters]]
-id = "phonon-tts-local"
-binary = "voicy_phonon_tts_adapter"
+name = "sano-tts-local"
+bin_path = "/home/user/.local/lib/voicy/adapters/voicy_sanotts_adapter/voicy_sanotts_adapter"
 stage = "TTS"
+is_primary = false
+enabled = false
 [adapters.settings]
-model_path = "/home/user/.local/share/voicy/models/phonon/phonon-31m-en.safetensors"
-voice = "default"
+python_bin = "python3"
+default_voice = "heart-nano"
+sample_rate = 24000
+preload = false
 
 [[adapters]]
-id = "sano-tts-local"
-binary = "voicy_sanotts_adapter"
+name = "supertonic-tts-local"
+bin_path = "/home/user/.local/lib/voicy/adapters/voicy_supertonic_tts_adapter/voicy_supertonic_tts_adapter"
 stage = "TTS"
+is_primary = false
+enabled = false
 [adapters.settings]
-voice = "sano_default"
-language = "en"
-
-[[adapters]]
-id = "supertonic-tts-local"
-binary = "voicy_supertonic_tts_adapter"
-stage = "TTS"
-[adapters.settings]
+python_bin = "python3"
 model_dir = "/home/user/.local/share/voicy/models/supertonic"
-voice = "M1"
+default_voice = "M1"
+lang = "en"
+speed = 1.05
+steps = 5
+sample_rate = 24000
+preload = false
 
 [[adapters]]
-id = "zonos3-tts-local"
-binary = "voicy_zonos3_tts_adapter"
+name = "zonos3-tts-local"
+bin_path = "/home/user/.local/bin/voicy_zonos3_tts_adapter"
 stage = "TTS"
+is_primary = false
+enabled = false
 [adapters.settings]
 mode = "server"
-executable_path = "/usr/local/bin/zonos3-server"
+server_bin = "zonos3-server"
+cli_bin = "zonos3-cli"
 model_dir = "/home/user/.local/share/voicy/models/zonos3"
-voice = "default"
+zac = "zac-keep2.gguf"
+device = "auto"
+port = 0
+sample_rate = 44100
+timeout_secs = 120
+startup_timeout_secs = 60
+preload = false
