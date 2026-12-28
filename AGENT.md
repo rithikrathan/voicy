@@ -69,7 +69,7 @@
 
 ## 6. Remote Directory Scope Exclusion
 
-- Files within `src/comms/remote/` (including `ws_server.rs`) are strictly out of scope for general cleanups and refactoring. They are tightly coupled with external mobile/remote client implementations and must remain untouched unless explicitly instructed.
+- Files within `voicyCore/src/comms/remote/` (including `ws_server/`) are strictly out of scope for general cleanups and refactoring. They are tightly coupled with external mobile/remote client implementations and must remain untouched unless explicitly instructed.
 
 ## 7. Inline Review Tags
 
@@ -77,5 +77,5 @@
 
 ## 8. Cargo Workspace & Adapter Rules
 
-- **Workspace-Only Dependencies**: All dependencies (`[dependencies]` and `[build-dependencies]`) for `voicyCore`, `proto`, `voicyAdapters/*`, and `voicyRemote/src-tauri` MUST be declared in the root `Cargo.toml` under `[workspace.dependencies]` and referenced using `{ workspace = true }` in member crates. Do not specify direct crate versions inside member `Cargo.toml` files.
-- **Adapter Crate Type**: Adapters under `voicyAdapters/*` are standalone gRPC subprocess binaries (`src/main.rs`) sharing contracts via `voicy_protocol`.
+- **Workspace-Only Dependencies**: All dependencies (`[dependencies]` and `[build-dependencies]`) for `voicyCore`, `voicyProtocol`, `voicyAdapters/*`, and `voicyRemote/src-tauri` MUST be declared in the root `Cargo.toml` under `[workspace.dependencies]` and referenced using `{ workspace = true }` in member crates. Do not specify direct crate versions inside member `Cargo.toml` files.
+- **Adapter Crate Type**: Adapters under `voicyAdapters/*` are standalone subprocess binaries (`src/main.rs`) communicating with `voicyCore` via `voicy_protocol` binary v1 framing (18-byte little-endian header) over the Core-owned Unix socket `$XDG_RUNTIME_DIR/voicyAdapter.sock` (adapters connect as clients via `voicy_protocol::connect_adapter_socket()`).

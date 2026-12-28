@@ -4,7 +4,7 @@ trash.txt
 Cargo.lock
 /assets/trash/
 /examples/
-/docs/
+# Tracked documentation lives under docs/ (adapter guides, audit reports, plans).
 
 # Local project agent & assistant caches
 .gemini/
