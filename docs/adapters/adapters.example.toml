@@ -1,0 +1,125 @@
+# Voicy Adapters Configuration Example
+# Location: ~/.config/voicy/adapters.toml
+#
+# NOTES:
+# - Use absolute paths for all model files and directories (no ~/ tilde expansion).
+# - NEVER hardcode API keys. Use `api_key_env` to reference environment variables.
+# - Multi-stage adapters can be registered multiple times across different stages.
+
+[[adapters]]
+id = "openai-stt"
+binary = "voicy_openai_compat_adapter"
+stage = "STT"
+[adapters.settings]
+base_url = "https://api.openai.com/v1"
+model = "whisper-1"
+api_key_env = "OPENAI_API_KEY"
+
+[[adapters]]
+id = "openai-postprocess"
+binary = "voicy_openai_compat_adapter"
+stage = "TextPostprocess"
+[adapters.settings]
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+
+[[adapters]]
+id = "local-ollama-preprocess"
+binary = "voicy_openai_compat_adapter"
+stage = "TextPreprocess"
+[adapters.settings]
+base_url = "http://localhost:11434/v1"
+model = "llama3"
+
+[[adapters]]
+id = "deepgram-stt"
+binary = "voicy_deepgram_adapter"
+stage = "STT"
+[adapters.settings]
+model = "nova-2"
+api_key_env = "DEEPGRAM_API_KEY"
+
+[[adapters]]
+id = "elevenlabs-tts"
+binary = "voicy_elevenlabs_adapter"
+stage = "TTS"
+[adapters.settings]
+model = "eleven_flash_v2_5"
+voice_id = "21m00Tcm4TlvDq8ikWAM"
+api_key_env = "ELEVENLABS_API_KEY"
+
+[[adapters]]
+id = "whisper-onnx-local"
+binary = "voicy_whisper_onnx_adapter"
+stage = "STT"
+[adapters.settings]
+model_dir = "/home/user/.local/share/voicy/models/whisper-tiny.en"
+num_threads = 4
+
+[[adapters]]
+id = "transcribe-cpp-local"
+binary = "voicy_transcribe_cpp_adapter"
+stage = "STT"
+[adapters.settings]
+model_path = "/home/user/.local/share/voicy/models/whisper-large-v3-turbo.gguf"
+language = "en"
+beam_size = 5
+
+[[adapters]]
+id = "vosk-local"
+binary = "voicy_vosk_stt_adapter"
+stage = "STT"
+[adapters.settings]
+model_path = "/home/user/.local/share/voicy/models/vosk-model-small-en-us-0.15"
+
+[[adapters]]
+id = "kokoro-tts-local"
+binary = "voicy_kokoro_tts_adapter"
+stage = "TTS"
+[adapters.settings]
+onnx_path = "/home/user/.local/share/voicy/models/kokoro/kokoro-v1.0.onnx"
+voices_path = "/home/user/.local/share/voicy/models/kokoro/voices-v1.0.bin"
+voice = "af_heart"
+
+[[adapters]]
+id = "nano-edge-tts-local"
+binary = "voicy_nano_edge_tts_adapter"
+stage = "TTS"
+[adapters.settings]
+model_dir = "/home/user/.local/share/voicy/models/nano-edge-tts"
+voice = "en_us_001"
+
+[[adapters]]
+id = "phonon-tts-local"
+binary = "voicy_phonon_tts_adapter"
+stage = "TTS"
+[adapters.settings]
+model_path = "/home/user/.local/share/voicy/models/phonon/phonon-31m-en.safetensors"
+voice = "default"
+
+[[adapters]]
+id = "sano-tts-local"
+binary = "voicy_sanotts_adapter"
+stage = "TTS"
+[adapters.settings]
+voice = "sano_default"
+language = "en"
+
+[[adapters]]
+id = "supertonic-tts-local"
+binary = "voicy_supertonic_tts_adapter"
+stage = "TTS"
+[adapters.settings]
+model_dir = "/home/user/.local/share/voicy/models/supertonic"
+voice = "M1"
+
+[[adapters]]
+id = "zonos3-tts-local"
+binary = "voicy_zonos3_tts_adapter"
+stage = "TTS"
+[adapters.settings]
+mode = "server"
+executable_path = "/usr/local/bin/zonos3-server"
+model_dir = "/home/user/.local/share/voicy/models/zonos3"
+voice = "default"
