@@ -1,16 +1,18 @@
 use std::env;
-use std::fs;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use voicy_protocol::{
-    recv_core_msg, send_adapter_msg, AdapterMsg, AdapterStage, AdapterState, AudioFrame, CoreMsg,
-    SampleFormat, FLAG_STREAM_CHUNK, FLAG_STREAM_END,
+    adapter_id, connect_adapter_socket, read_tagged_frame_le, recv_core_msg, send_adapter_msg,
+    AdapterMsg, AdapterStage, AdapterState, AudioFrame, CoreMsg, SampleFormat, FLAG_STREAM_CHUNK,
+    FLAG_STREAM_END,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -24,110 +26,8 @@ struct WorkerResponse {
     voices: Option<Vec<String>>,
 }
 
-struct WorkerProcess {
-    child: Child,
-    stdin: fs::File,
-    stdout: fs::File,
-    stderr_thread: Option<thread::JoinHandle<()>>,
-}
-
-impl WorkerProcess {
-    fn new(python_bin: &str, script_path: &Path) -> io::Result<Self> {
-        let mut child = Command::new(python_bin)
-            .arg(script_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let stdin_handle = child.stdin.take().unwrap();
-        let stdout_handle = child.stdout.take().unwrap();
-        let stderr_handle = child.stderr.take().unwrap();
-
-        // Convert to std::fs::File using raw descriptors on unix without libc dependency
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::{AsRawFd, FromRawFd};
-            let stdin_fd = stdin_handle.as_raw_fd();
-            let stdout_fd = stdout_handle.as_raw_fd();
-            let stderr_fd = stderr_handle.as_raw_fd();
-
-            // SAFETY: duplicating fds for fs::File ownership
-            let stdin_dup = unsafe { libc_dup(stdin_fd) };
-            let stdout_dup = unsafe { libc_dup(stdout_fd) };
-            let stderr_dup = unsafe { libc_dup(stderr_fd) };
-
-            let stdin_file = unsafe { fs::File::from_raw_fd(stdin_dup) };
-            let stdout_file = unsafe { fs::File::from_raw_fd(stdout_dup) };
-            let stderr_file = unsafe { fs::File::from_raw_fd(stderr_dup) };
-
-            let stderr_thread = thread::spawn(move || {
-                let reader = io::BufReader::new(stderr_file);
-                use std::io::BufRead;
-                for line in reader.lines() {
-                    if let Ok(l) = line {
-                        eprintln!("[kokoro-worker stderr] {}", l);
-                    } else {
-                        break;
-                    }
-                }
-            });
-
-            Ok(Self {
-                child,
-                stdin: stdin_file,
-                stdout: stdout_file,
-                stderr_thread: Some(stderr_thread),
-            })
-        }
-
-        #[cfg(not(unix))]
-        {
-            Err(io::Error::new(io::ErrorKind::Other, "Unix required for this adapter"))
-        }
-    }
-
-    fn send_command(&mut self, cmd: &serde_json::Value) -> io::Result<()> {
-        let mut s = serde_json::to_string(cmd)?;
-        s.push('\n');
-        self.stdin.write_all(s.as_bytes())?;
-        self.stdin.flush()?;
-        Ok(())
-    }
-
-    fn read_frame(&mut self) -> io::Result<(u8, Vec<u8>)> {
-        let mut tag_buf = [0u8; 1];
-        self.stdout.read_exact(&mut tag_buf)?;
-        let tag = tag_buf[0];
-
-        let mut len_buf = [0u8; 4];
-        self.stdout.read_exact(&mut len_buf)?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-
-        let mut payload = vec![0u8; len];
-        self.stdout.read_exact(&mut payload)?;
-        Ok((tag, payload))
-    }
-
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[cfg(unix)]
-unsafe fn libc_dup(fd: std::os::unix::io::RawFd) -> std::os::unix::io::RawFd {
-    // extern "C" { fn dup(oldfd: std::os::raw::c_int) -> std::os::raw::c_int; }
-    // dup via libc FFI without external crate dependency
-    #[link(name = "c")]
-    extern "C" {
-        fn dup(oldfd: std::os::raw::c_int) -> std::os::raw::c_int;
-    }
-    dup(fd)
-}
-
-struct AdapterContext {
-    worker: Option<WorkerProcess>,
+#[derive(Clone, Debug)]
+struct Settings {
     python_bin: String,
     worker_script: PathBuf,
     model_path: String,
@@ -137,32 +37,14 @@ struct AdapterContext {
     language: String,
     speed: f32,
     sample_rate: u32,
-    loaded: bool,
+    preload: bool,
 }
 
-impl AdapterContext {
-    fn new() -> Self {
-        let python_bin = env::var("VOICY_PYTHON_BIN").unwrap_or_else(|_| "python3".into());
-        let worker_script = match env::var("VOICY_KOKORO_WORKER") {
-            Ok(p) => PathBuf::from(p),
-            Err(_) => {
-                let current_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-                let mut path = current_exe;
-                path.pop();
-                path.push("python");
-                path.push("worker.py");
-                if path.exists() {
-                    path
-                } else {
-                    PathBuf::from("python/worker.py")
-                }
-            }
-        };
-
+impl Default for Settings {
+    fn default() -> Self {
         Self {
-            worker: None,
-            python_bin,
-            worker_script,
+            python_bin: env::var("VOICY_PYTHON_BIN").unwrap_or_else(|_| "python3".into()),
+            worker_script: resolve_worker_script(),
             model_path: "kokoro-v1.0.onnx".into(),
             voices_path: "voices-v1.0.bin".into(),
             backend: "onnx".into(),
@@ -170,17 +52,23 @@ impl AdapterContext {
             language: "en-us".into(),
             speed: 1.0,
             sample_rate: 24000,
-            loaded: false,
+            preload: false,
         }
     }
+}
 
+impl Settings {
     fn apply_config(&mut self, config: &serde_json::Value) {
         if let Some(settings) = config.get("settings") {
             if let Some(v) = settings.get("python_bin").and_then(|x| x.as_str()) {
-                self.python_bin = v.to_string();
+                if !v.trim().is_empty() {
+                    self.python_bin = v.to_string();
+                }
             }
             if let Some(v) = settings.get("worker_script").and_then(|x| x.as_str()) {
-                self.worker_script = PathBuf::from(v);
+                if !v.trim().is_empty() {
+                    self.worker_script = PathBuf::from(v);
+                }
             }
             if let Some(v) = settings.get("model_path").and_then(|x| x.as_str()) {
                 self.model_path = v.to_string();
@@ -201,289 +89,551 @@ impl AdapterContext {
                 self.speed = v as f32;
             }
             if let Some(v) = settings.get("sample_rate").and_then(|x| x.as_u64()) {
-                self.sample_rate = v as u32;
-            }
-        }
-    }
-
-    fn ensure_worker(&mut self) -> io::Result<()> {
-        if self.worker.is_none() {
-            let worker = WorkerProcess::new(&self.python_bin, &self.worker_script)?;
-            self.worker = Some(worker);
-            self.loaded = false;
-        }
-        Ok(())
-    }
-
-    fn load_model(&mut self) -> Result<(), String> {
-        self.ensure_worker().map_err(|e| e.to_string())?;
-        let worker = self.worker.as_mut().unwrap();
-
-        let cmd = serde_json::json!({
-            "cmd": "load",
-            "backend": self.backend,
-            "model_path": self.model_path,
-            "voices_path": self.voices_path,
-            "voice": self.default_voice,
-            "lang": self.language,
-            "sample_rate": self.sample_rate
-        });
-
-        worker.send_command(&cmd).map_err(|e| e.to_string())?;
-        let (tag, payload) = worker.read_frame().map_err(|e| e.to_string())?;
-        if tag == b'J' {
-            let resp: WorkerResponse = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
-            if resp.ok {
-                if let Some(sr) = resp.sample_rate {
-                    self.sample_rate = sr;
+                if v > 0 {
+                    self.sample_rate = v as u32;
                 }
-                self.loaded = true;
-                Ok(())
-            } else {
-                Err(resp.error.unwrap_or_else(|| "Unknown load error".into()))
             }
-        } else {
-            Err(format!("Unexpected tag {:?} during load", tag))
+            if let Some(v) = settings.get("preload").and_then(|x| x.as_bool()) {
+                self.preload = v;
+            }
         }
     }
 
-    fn unload(&mut self) {
-        if let Some(ref mut worker) = self.worker {
-            let _ = worker.send_command(&serde_json::json!({"cmd": "unload"}));
-            let _ = worker.read_frame();
-            // Immediate kill and reap
-            let mut w_to_kill = self.worker.take().unwrap();
-            w_to_kill.kill();
-        }
-        self.worker = None;
-        self.loaded = false;
+    fn load_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.python_bin,
+            self.worker_script.display(),
+            self.backend,
+            self.model_path,
+            self.voices_path,
+            self.language
+        )
     }
 }
 
-fn main() -> io::Result<()> {
-    let adapter_id = env::var("VOICY_ADAPTER_ID")
-        .unwrap_or_else(|_| "voicy_kokoro_tts_adapter".into());
-
-    let socket_path_env = env::var("XDG_RUNTIME_DIR")
-        .unwrap_or_else(|_| "".into());
-    let socket_path = if socket_path_env.trim().is_empty() {
-        "/tmp/voicyAdapter.sock".into()
-    } else {
-        format!("{}/voicyAdapter.sock", socket_path_env)
-    };
-
-    let _stage_arg = env::args().position(|arg| arg == "--stage");
-    let stage = AdapterStage::TTS;
-
-    let mut stream = match std::os::unix::net::UnixStream::connect(&socket_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to connect to socket {}: {}", socket_path, e);
-            return Err(e);
+fn resolve_worker_script() -> PathBuf {
+    if let Ok(p) = env::var("VOICY_KOKORO_WORKER") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
         }
-    };
-    let stream_clone = stream.try_clone()?;
-    let mut writer = stream_clone;
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let candidate = parent.join("python/worker.py");
+            if candidate.exists() {
+                return candidate;
+            }
+            let dev_candidate =
+                parent.join("../../voicyAdapters/voicy_kokoro_tts_adapter/python/worker.py");
+            if dev_candidate.exists() {
+                return dev_candidate;
+            }
+        }
+    }
+    PathBuf::from("python/worker.py")
+}
 
-    // Send Hello first
-    let hello = AdapterMsg::Hello {
-        id: adapter_id.clone(),
-        stage,
-    };
-    send_adapter_msg(&mut writer, &hello)?;
+struct WorkerSlot {
+    gen: u64,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<BufReader<ChildStdout>>,
+    loaded_key: Option<String>,
+    sample_rate: u32,
+}
 
-    // Transition to IDLE via try_transition
-    let mut state_enum = AdapterState::LAZY;
-    state_enum.try_transition(AdapterState::IDLE)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("State transition failed: {:?}", e)))?;
-    send_adapter_msg(&mut writer, &AdapterMsg::StateChanged { state: AdapterState::IDLE })?;
+impl WorkerSlot {
+    fn new() -> Self {
+        Self {
+            gen: 0,
+            child: None,
+            stdin: None,
+            stdout: None,
+            loaded_key: None,
+            sample_rate: 24000,
+        }
+    }
 
-    let state = Arc::new(Mutex::new((AdapterState::IDLE, stream)));
-    let context = Arc::new(Mutex::new(AdapterContext::new()));
-    let cancel_flag = Arc::new(AtomicBool::new(false));
+    fn kill_and_reap(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        self.stdin = None;
+        self.stdout = None;
+        self.loaded_key = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+struct SharedState {
+    state: AdapterState,
+    writer: UnixStream,
+    active_req: Option<(u64, Arc<AtomicBool>)>,
+}
+
+impl SharedState {
+    fn send(&mut self, msg: &AdapterMsg) {
+        let _ = send_adapter_msg(&mut self.writer, msg);
+    }
+
+    fn transition(&mut self, next: AdapterState) -> bool {
+        if self.state.try_transition(next).is_ok() {
+            self.send(&AdapterMsg::StateChanged { state: next });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_active(&self, req_id: u64, cancel: &Arc<AtomicBool>) -> bool {
+        match &self.active_req {
+            Some((id, active_cancel)) => {
+                *id == req_id && Arc::ptr_eq(active_cancel, cancel) && !cancel.load(Ordering::SeqCst)
+            }
+            None => false,
+        }
+    }
+
+    fn finish_active(&mut self, req_id: u64, cancel: &Arc<AtomicBool>, msg: Option<AdapterMsg>) {
+        if let Some((id, active_cancel)) = &self.active_req {
+            if *id == req_id && Arc::ptr_eq(active_cancel, cancel) {
+                self.active_req = None;
+                if let Some(m) = msg {
+                    self.send(&m);
+                }
+                self.transition(AdapterState::IDLE);
+            }
+        }
+    }
+
+    fn cancel_active(&mut self, req_id: Option<u64>, message: &str) -> bool {
+        let matches = match (&self.active_req, req_id) {
+            (Some((active_id, _)), Some(target)) => *active_id == target,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !matches {
+            return false;
+        }
+        if let Some((active_id, cancel)) = self.active_req.take() {
+            cancel.store(true, Ordering::SeqCst);
+            self.send(&AdapterMsg::Error {
+                req_id: Some(active_id),
+                code: 499,
+                message: message.to_string(),
+            });
+            self.transition(AdapterState::IDLE);
+            return true;
+        }
+        false
+    }
+}
+
+fn send_cmd(stdin: &mut ChildStdin, cmd: &serde_json::Value) -> io::Result<()> {
+    let mut s = serde_json::to_string(cmd)?;
+    s.push('\n');
+    stdin.write_all(s.as_bytes())?;
+    stdin.flush()
+}
+
+fn checkout_worker(
+    slot: &Arc<Mutex<WorkerSlot>>,
+    settings: &Settings,
+    load_key: &str,
+) -> Result<(u64, ChildStdin, BufReader<ChildStdout>, bool, u32), String> {
+    let mut guard = slot.lock().unwrap();
+    let needs_spawn = guard.child.is_none()
+        || guard.stdin.is_none()
+        || guard.stdout.is_none()
+        || guard.loaded_key.as_deref() != Some(load_key);
+
+    if needs_spawn {
+        guard.kill_and_reap();
+        let mut child = Command::new(&settings.python_bin)
+            .arg(&settings.worker_script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn kokoro worker: {}", e))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Failed to open worker stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Failed to open worker stdout".to_string())?;
+        if let Some(stderr) = child.stderr.take() {
+            thread::spawn(move || {
+                for line in BufReader::new(stderr).lines() {
+                    match line {
+                        Ok(l) => eprintln!("[kokoro-worker stderr] {}", l),
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        guard.child = Some(child);
+        guard.loaded_key = None;
+        Ok((guard.gen, stdin, BufReader::new(stdout), true, settings.sample_rate))
+    } else {
+        let stdin = guard.stdin.take().unwrap();
+        let stdout = guard.stdout.take().unwrap();
+        Ok((guard.gen, stdin, stdout, false, guard.sample_rate))
+    }
+}
+
+fn load_model(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    settings: &Settings,
+) -> Result<u32, String> {
+    let cmd = json!({
+        "cmd": "load",
+        "backend": settings.backend,
+        "model_path": settings.model_path,
+        "voices_path": settings.voices_path,
+        "voice": settings.default_voice,
+        "lang": settings.language,
+        "sample_rate": settings.sample_rate,
+    });
+    send_cmd(stdin, &cmd).map_err(|e| e.to_string())?;
+    let (tag, payload) = read_tagged_frame_le(stdout).map_err(|e| e.to_string())?;
+    if tag != b'J' {
+        return Err(format!("Unexpected tag {} during load", tag));
+    }
+    let resp: WorkerResponse = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
+    if !resp.ok {
+        return Err(resp.error.unwrap_or_else(|| "Unknown load error".into()));
+    }
+    Ok(resp
+        .sample_rate
+        .filter(|&sr| sr > 0)
+        .unwrap_or(settings.sample_rate))
+}
+
+fn main() -> io::Result<()> {
+    let name = adapter_id("voicy_kokoro_tts_adapter");
+    let stream = connect_adapter_socket()?;
+    run_client(stream, name)
+}
+
+fn run_client(stream: UnixStream, adapter_name: String) -> io::Result<()> {
+    let writer_stream = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+
+    let shared = Arc::new(Mutex::new(SharedState {
+        state: AdapterState::LAZY,
+        writer: writer_stream,
+        active_req: None,
+    }));
+
+    {
+        let mut s = shared.lock().unwrap();
+        send_adapter_msg(
+            &mut s.writer,
+            &AdapterMsg::Hello {
+                id: adapter_name.clone(),
+                stage: AdapterStage::TTS,
+            },
+        )?;
+        s.transition(AdapterState::IDLE);
+    }
+
+    let settings = Arc::new(Mutex::new(Settings::default()));
+    let worker_slot = Arc::new(Mutex::new(WorkerSlot::new()));
 
     loop {
-        let mut guard = state.lock().unwrap();
-        let stream_ref = &mut guard.1;
-        let core_msg = match recv_core_msg(stream_ref) {
+        let core_msg = match recv_core_msg(&mut reader) {
             Ok(Some(msg)) => msg,
             Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                eprintln!("Error receiving core msg: {}", e);
+                eprintln!("[voicy_kokoro_tts_adapter] error receiving core msg: {}", e);
                 break;
             }
         };
-        drop(guard);
 
         match core_msg {
             CoreMsg::Ping => {
-                let mut guard = state.lock().unwrap();
-                let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::Pong { name: adapter_id.clone() });
+                let mut s = shared.lock().unwrap();
+                s.send(&AdapterMsg::Pong {
+                    name: adapter_name.clone(),
+                });
             }
             CoreMsg::Init { config } => {
-                let mut ctx = context.lock().unwrap();
-                ctx.apply_config(&config);
-
-                let preload = config.get("settings")
-                    .and_then(|s| s.get("preload"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                if preload {
-                    if let Err(e) = ctx.load_model() {
-                        let mut guard = state.lock().unwrap();
-                        let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::Error {
-                            req_id: None,
-                            code: 500,
-                            message: format!("Preload failed: {}", e),
-                        });
-                    }
+                let cfg = {
+                    let mut cfg = settings.lock().unwrap();
+                    cfg.apply_config(&config);
+                    cfg.clone()
+                };
+                if cfg.preload {
+                    let slot = Arc::clone(&worker_slot);
+                    let shared_w = Arc::clone(&shared);
+                    thread::spawn(move || {
+                        let key = cfg.load_key();
+                        match checkout_worker(&slot, &cfg, &key) {
+                            Ok((gen, mut stdin, mut stdout, needs_load, mut sr)) => {
+                                let res = if needs_load {
+                                    load_model(&mut stdin, &mut stdout, &cfg)
+                                } else {
+                                    Ok(sr)
+                                };
+                                match res {
+                                    Ok(loaded_sr) => {
+                                        sr = loaded_sr;
+                                        let mut guard = slot.lock().unwrap();
+                                        if guard.gen == gen {
+                                            guard.stdin = Some(stdin);
+                                            guard.stdout = Some(stdout);
+                                            guard.loaded_key = Some(key);
+                                            guard.sample_rate = sr;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let mut guard = slot.lock().unwrap();
+                                        if guard.gen == gen {
+                                            guard.kill_and_reap();
+                                        }
+                                        let mut s = shared_w.lock().unwrap();
+                                        s.send(&AdapterMsg::Error {
+                                            req_id: None,
+                                            code: 500,
+                                            message: format!("Preload failed: {}", e),
+                                        });
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let mut s = shared_w.lock().unwrap();
+                                s.send(&AdapterMsg::Error {
+                                    req_id: None,
+                                    code: 500,
+                                    message: format!("Preload failed: {}", e),
+                                });
+                            }
+                        }
+                    });
                 }
             }
             CoreMsg::Suspend => {
-                let mut ctx = context.lock().unwrap();
-                ctx.unload();
-
-                let mut guard = state.lock().unwrap();
-                guard.0.try_transition(AdapterState::SUSPEND).ok();
-                let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::StateChanged { state: AdapterState::SUSPEND });
+                {
+                    let mut s = shared.lock().unwrap();
+                    s.cancel_active(None, "Suspended");
+                    if s.state == AdapterState::IDLE {
+                        s.transition(AdapterState::SUSPEND);
+                    }
+                }
+                worker_slot.lock().unwrap().kill_and_reap();
             }
             CoreMsg::Resume => {
-                let mut guard = state.lock().unwrap();
-                guard.0.try_transition(AdapterState::IDLE).ok();
-                let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::StateChanged { state: AdapterState::IDLE });
+                let mut s = shared.lock().unwrap();
+                if s.state == AdapterState::SUSPEND {
+                    s.transition(AdapterState::IDLE);
+                }
             }
             CoreMsg::Halt => {
-                let mut ctx = context.lock().unwrap();
-                ctx.unload();
-
-                let mut guard = state.lock().unwrap();
-                guard.0.try_transition(AdapterState::HALT).ok();
-                let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::StateChanged { state: AdapterState::HALT });
+                {
+                    let mut s = shared.lock().unwrap();
+                    if let Some((_, cancel)) = s.active_req.take() {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    s.transition(AdapterState::HALT);
+                }
+                worker_slot.lock().unwrap().kill_and_reap();
                 break;
             }
             CoreMsg::Cancel { req_id } => {
-                cancel_flag.store(true, Ordering::SeqCst);
-                let mut ctx = context.lock().unwrap();
-                ctx.unload();
-
-                let mut guard = state.lock().unwrap();
-                let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::Error {
-                    req_id: Some(req_id),
-                    code: 499,
-                    message: "Cancelled".into(),
-                });
-                guard.0.try_transition(AdapterState::IDLE).ok();
-                let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::StateChanged { state: AdapterState::IDLE });
+                let cancelled = {
+                    let mut s = shared.lock().unwrap();
+                    s.cancel_active(Some(req_id), "Cancelled")
+                };
+                if cancelled {
+                    worker_slot.lock().unwrap().kill_and_reap();
+                }
             }
             CoreMsg::RequestText { req_id, text, meta } => {
-                cancel_flag.store(false, Ordering::SeqCst);
-
+                let cancel = Arc::new(AtomicBool::new(false));
                 {
-                    let mut guard = state.lock().unwrap();
-                    guard.0.try_transition(AdapterState::BUSY).ok();
-                    let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::StateChanged { state: AdapterState::BUSY });
+                    let mut s = shared.lock().unwrap();
+                    if s.state != AdapterState::IDLE {
+                        let cur = s.state;
+                        s.send(&AdapterMsg::Error {
+                            req_id: Some(req_id),
+                            code: 409,
+                            message: format!("Adapter not IDLE (state: {:?})", cur),
+                        });
+                        continue;
+                    }
+                    s.active_req = Some((req_id, Arc::clone(&cancel)));
+                    s.transition(AdapterState::BUSY);
                 }
 
-                let context_clone = Arc::clone(&context);
-                let state_clone = Arc::clone(&state);
-                let cancel_clone = Arc::clone(&cancel_flag);
-
-                let (voice_val, speed_val, lang_val) = {
-                    let ctx = context.lock().unwrap();
-                    let v = meta.as_ref().and_then(|m| m.get("voice")).and_then(|x| x.as_str()).unwrap_or(&ctx.default_voice).to_string();
-                    let s = meta.as_ref().and_then(|m| m.get("speed")).and_then(|x| x.as_f64()).map(|x| x as f32).unwrap_or(ctx.speed);
-                    let l = meta.as_ref().and_then(|m| m.get("lang")).and_then(|x| x.as_str()).unwrap_or(&ctx.language).to_string();
-                    (v, s, l)
-                };
+                let cfg = settings.lock().unwrap().clone();
+                let slot = Arc::clone(&worker_slot);
+                let shared_w = Arc::clone(&shared);
 
                 thread::spawn(move || {
-                    let res = (|| -> Result<(), String> {
-                        let mut ctx = context_clone.lock().unwrap();
-                        if !ctx.loaded {
-                            ctx.load_model()?;
-                        }
-                        let default_sr = ctx.sample_rate;
-                        let worker = ctx.worker.as_mut().ok_or("Worker not running")?;
+                    let voice_val = meta
+                        .as_ref()
+                        .and_then(|m| m.get("voice"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&cfg.default_voice)
+                        .to_string();
+                    let speed_val = meta
+                        .as_ref()
+                        .and_then(|m| m.get("speed"))
+                        .and_then(|x| x.as_f64())
+                        .map(|x| x as f32)
+                        .unwrap_or(cfg.speed);
+                    let lang_val = meta
+                        .as_ref()
+                        .and_then(|m| m.get("lang"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&cfg.language)
+                        .to_string();
+                    let load_key = cfg.load_key();
 
-                        let cmd = serde_json::json!({
+                    let checked = checkout_worker(&slot, &cfg, &load_key);
+                    let (gen, mut stdin, mut stdout, needs_load, mut sr) = match checked {
+                        Ok(tuple) => tuple,
+                        Err(e) => {
+                            let mut s = shared_w.lock().unwrap();
+                            s.finish_active(
+                                req_id,
+                                &cancel,
+                                Some(AdapterMsg::Error {
+                                    req_id: Some(req_id),
+                                    code: 500,
+                                    message: e,
+                                }),
+                            );
+                            return;
+                        }
+                    };
+
+                    let res = (|| -> Result<(), String> {
+                        if needs_load {
+                            sr = load_model(&mut stdin, &mut stdout, &cfg)?;
+                        }
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err("Cancelled".into());
+                        }
+                        let cmd = json!({
                             "cmd": "synth",
                             "req_id": req_id,
                             "text": text,
                             "voice": voice_val,
                             "speed": speed_val,
-                            "lang": lang_val
+                            "lang": lang_val,
                         });
-
-                        worker.send_command(&cmd).map_err(|e| e.to_string())?;
+                        send_cmd(&mut stdin, &cmd).map_err(|e| e.to_string())?;
 
                         loop {
-                            if cancel_clone.load(Ordering::SeqCst) {
+                            if cancel.load(Ordering::SeqCst) {
                                 return Err("Cancelled".into());
                             }
-                            let (tag, payload) = worker.read_frame().map_err(|e| e.to_string())?;
+                            let (tag, payload) =
+                                read_tagged_frame_le(&mut stdout).map_err(|e| e.to_string())?;
                             if tag == b'A' {
-                                if cancel_clone.load(Ordering::SeqCst) {
+                                let mut s = shared_w.lock().unwrap();
+                                if !s.is_active(req_id, &cancel) {
                                     return Err("Cancelled".into());
                                 }
-                                let audio = AudioFrame {
-                                    sample_rate: default_sr,
-                                    channels: 1,
-                                    format: SampleFormat::F32LE,
-                                    samples: payload,
-                                };
-                                let mut guard = state_clone.lock().unwrap();
-                                let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::ResponseAudio {
+                                s.send(&AdapterMsg::ResponseAudio {
                                     req_id,
-                                    audio,
+                                    audio: AudioFrame {
+                                        sample_rate: sr,
+                                        channels: 1,
+                                        format: SampleFormat::F32LE,
+                                        samples: payload,
+                                    },
                                     meta: None,
                                     flags: FLAG_STREAM_CHUNK,
                                 });
                             } else if tag == b'E' {
-                                let resp: WorkerResponse = serde_json::from_slice(&payload).unwrap_or(WorkerResponse {
-                                    ok: true,
-                                    error: None,
-                                    sample_rate: None,
-                                    voices: None,
-                                });
+                                let resp: WorkerResponse =
+                                    serde_json::from_slice(&payload).unwrap_or(WorkerResponse {
+                                        ok: true,
+                                        error: None,
+                                        sample_rate: None,
+                                        voices: None,
+                                    });
                                 if !resp.ok {
-                                    return Err(resp.error.unwrap_or_else(|| "Synthesis error".into()));
+                                    return Err(resp
+                                        .error
+                                        .unwrap_or_else(|| "Synthesis error".into()));
                                 }
-                                let sr = resp.sample_rate.unwrap_or(default_sr);
-                                let audio = AudioFrame {
-                                    sample_rate: sr,
-                                    channels: 1,
-                                    format: SampleFormat::F32LE,
-                                    samples: vec![],
-                                };
-                                let mut guard = state_clone.lock().unwrap();
-                                let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::ResponseAudio {
+                                if let Some(end_sr) = resp.sample_rate {
+                                    if end_sr > 0 {
+                                        sr = end_sr;
+                                    }
+                                }
+                                let mut s = shared_w.lock().unwrap();
+                                if !s.is_active(req_id, &cancel) {
+                                    return Err("Cancelled".into());
+                                }
+                                s.send(&AdapterMsg::ResponseAudio {
                                     req_id,
-                                    audio,
+                                    audio: AudioFrame {
+                                        sample_rate: sr,
+                                        channels: 1,
+                                        format: SampleFormat::F32LE,
+                                        samples: Vec::new(),
+                                    },
                                     meta: None,
                                     flags: FLAG_STREAM_END,
                                 });
-                                break;
+                                return Ok(());
+                            } else {
+                                return Err(format!("Unexpected worker frame tag: {}", tag));
                             }
                         }
-                        Ok(())
                     })();
 
-                    if let Err(e) = res {
-                        let mut guard = state_clone.lock().unwrap();
-                        let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::Error {
-                            req_id: Some(req_id),
-                            code: if e == "Cancelled" { 499 } else { 500 },
-                            message: e,
-                        });
+                    {
+                        let mut guard = slot.lock().unwrap();
+                        if guard.gen == gen {
+                            if res.is_ok() && !cancel.load(Ordering::SeqCst) {
+                                guard.stdin = Some(stdin);
+                                guard.stdout = Some(stdout);
+                                guard.loaded_key = Some(load_key);
+                                guard.sample_rate = sr;
+                            } else {
+                                guard.kill_and_reap();
+                            }
+                        }
                     }
 
-                    let mut guard = state_clone.lock().unwrap();
-                    guard.0.try_transition(AdapterState::IDLE).ok();
-                    let _ = send_adapter_msg(&mut guard.1, &AdapterMsg::StateChanged { state: AdapterState::IDLE });
+                    let mut s = shared_w.lock().unwrap();
+                    let msg = res.err().map(|message| AdapterMsg::Error {
+                        req_id: Some(req_id),
+                        code: if message == "Cancelled" { 499 } else { 500 },
+                        message,
+                    });
+                    s.finish_active(req_id, &cancel, msg);
                 });
             }
-            _ => {}
+            CoreMsg::RequestAudio { req_id, .. } | CoreMsg::RequestJson { req_id, .. } => {
+                let mut s = shared.lock().unwrap();
+                s.send(&AdapterMsg::Error {
+                    req_id: Some(req_id),
+                    code: 400,
+                    message: "Invalid request type for TTS adapter".into(),
+                });
+            }
         }
     }
 
@@ -493,28 +643,174 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicU64;
+    use voicy_protocol::{connect_adapter_socket_at, recv_adapter_msg, send_core_msg};
 
-    #[test]
-    fn test_context_defaults() {
-        let ctx = AdapterContext::new();
-        assert_eq!(ctx.backend, "onnx");
-        assert_eq!(ctx.default_voice, "af_heart");
-        assert_eq!(ctx.sample_rate, 24000);
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_path(name: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("voicy_kokoro_{}_{}_{}", std::process::id(), seq, name))
     }
 
     #[test]
-    fn test_apply_config() {
-        let mut ctx = AdapterContext::new();
-        let config = serde_json::json!({
+    fn settings_defaults_and_apply_config() {
+        let mut s = Settings::default();
+        assert_eq!(s.backend, "onnx");
+        assert_eq!(s.default_voice, "af_heart");
+        assert_eq!(s.sample_rate, 24000);
+        s.apply_config(&json!({
             "settings": {
                 "backend": "pytorch",
                 "default_voice": "bf_emma",
                 "speed": 1.2
             }
+        }));
+        assert_eq!(s.backend, "pytorch");
+        assert_eq!(s.default_voice, "bf_emma");
+        assert_eq!(s.speed, 1.2);
+    }
+
+    #[test]
+    fn no_deadlock_streaming_and_immediate_cancel() {
+        let script_path = temp_path("worker.py");
+        fs::write(
+            &script_path,
+            r#"
+import sys, json, struct, time
+def send(tag, payload):
+    sys.stdout.buffer.write(tag + struct.pack("<I", len(payload)) + payload)
+    sys.stdout.buffer.flush()
+while True:
+    line = sys.stdin.readline()
+    if not line: break
+    req = json.loads(line)
+    if req["cmd"] == "load":
+        send(b"J", json.dumps({"ok": True, "sample_rate": 24000}).encode())
+    elif req["cmd"] == "synth":
+        if "slow" in req["text"]:
+            time.sleep(5)
+        send(b"A", b"\x00\x00\x80\x3f")
+        send(b"E", json.dumps({"ok": True, "sample_rate": 24000}).encode())
+"#,
+        )
+        .unwrap();
+
+        let sock = temp_path("sock");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let sock_client = sock.clone();
+        let client = thread::spawn(move || {
+            let stream = connect_adapter_socket_at(&sock_client).unwrap();
+            run_client(stream, "kokoro-test".to_string()).unwrap();
         });
-        ctx.apply_config(&config);
-        assert_eq!(ctx.backend, "pytorch");
-        assert_eq!(ctx.default_voice, "bf_emma");
-        assert_eq!(ctx.speed, 1.2);
+
+        let (mut server, _) = listener.accept().unwrap();
+        let _ = recv_adapter_msg(&mut server).unwrap().unwrap(); // Hello
+        let _ = recv_adapter_msg(&mut server).unwrap().unwrap(); // IDLE
+        send_core_msg(
+            &mut server,
+            &CoreMsg::Init {
+                config: json!({
+                    "settings": { "worker_script": script_path }
+                }),
+            },
+        )
+        .unwrap();
+
+        // Fast synthesis succeeds without socket deadlock (proves reader/writer split & <I framing).
+        send_core_msg(
+            &mut server,
+            &CoreMsg::RequestText {
+                req_id: 1,
+                text: "fast".to_string(),
+                meta: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::BUSY,
+            }
+        );
+        assert!(matches!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::ResponseAudio {
+                req_id: 1,
+                flags: FLAG_STREAM_CHUNK,
+                ..
+            }
+        ));
+        assert!(matches!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::ResponseAudio {
+                req_id: 1,
+                flags: FLAG_STREAM_END,
+                ..
+            }
+        ));
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::IDLE,
+            }
+        );
+
+        // Slow synthesis cancels immediately with a single Error(499) + IDLE.
+        send_core_msg(
+            &mut server,
+            &CoreMsg::RequestText {
+                req_id: 2,
+                text: "slow".to_string(),
+                meta: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::BUSY,
+            }
+        );
+        let t0 = std::time::Instant::now();
+        send_core_msg(&mut server, &CoreMsg::Cancel { req_id: 2 }).unwrap();
+        assert!(matches!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::Error {
+                req_id: Some(2),
+                code: 499,
+                ..
+            }
+        ));
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::IDLE,
+            }
+        );
+        assert!(t0.elapsed().as_secs() < 2);
+
+        // Ping/Pong confirms no stray duplicate Error/IDLE was queued.
+        send_core_msg(&mut server, &CoreMsg::Ping).unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::Pong {
+                name: "kokoro-test".to_string(),
+            }
+        );
+        send_core_msg(&mut server, &CoreMsg::Halt).unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::HALT,
+            }
+        );
+
+        client.join().unwrap();
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_file(&script_path);
     }
 }

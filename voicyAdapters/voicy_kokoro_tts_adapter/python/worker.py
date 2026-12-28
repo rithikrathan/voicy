@@ -6,7 +6,7 @@ import gc
 import traceback
 
 def send_frame(tag: bytes, payload: bytes):
-    sys.stdout.buffer.write(tag + struct.pack(">I", len(payload)) + payload)
+    sys.stdout.buffer.write(tag + struct.pack("<I", len(payload)) + payload)
     sys.stdout.buffer.flush()
 
 def send_json(tag: bytes, obj: dict):
