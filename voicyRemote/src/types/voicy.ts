@@ -2,7 +2,7 @@
  * Shared protocol and UI types for the Voicy client <-> daemon WebSocket bridge.
  *
  * Mirrors `ClientInMessage` / `DaemonOutMessage` in
- * `voicy/src/client/remote/ws_server.rs` (serde tag = "type").
+ * `voicyCore/src/comms/remote/ws_server/` (serde tag = "type").
  */
 
 // ---------------------------------------------------------------------------
