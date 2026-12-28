@@ -64,8 +64,11 @@ class SanoTTSWorker:
         text = msg.get("text", "")
         voice = msg.get("voice", self.current_voice or "heart-nano")
 
-        if not SANOTTS_AVAILABLE or self.model is None:
+        if not SANOTTS_AVAILABLE:
             self.send_json_frame(b"E", {"ok": False, "error": "sanotts package not installed (run: pip install sanotts)"})
+            return
+        if self.model is None:
+            self.send_json_frame(b"E", {"ok": False, "error": "sanotts model not loaded"})
             return
 
         try:

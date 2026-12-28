@@ -12,12 +12,14 @@ def log_err(msg):
     sys.stderr.write(f"[supertonic_worker] {msg}\n")
     sys.stderr.flush()
 
-def send_json(obj):
-    data = json.dumps(obj).encode('utf-8')
-    sys.stdout.buffer.write(b'J')
-    sys.stdout.buffer.write(struct.pack('<I', len(data)))
-    sys.stdout.buffer.write(data)
+def send_frame(tag, payload):
+    sys.stdout.buffer.write(tag)
+    sys.stdout.buffer.write(struct.pack('<I', len(payload)))
+    sys.stdout.buffer.write(payload)
     sys.stdout.buffer.flush()
+
+def send_json(obj, tag=b'J'):
+    send_frame(tag, json.dumps(obj).encode('utf-8'))
 
 def send_audio(pcm_bytes):
     # chunk <= 16384 bytes
@@ -129,18 +131,10 @@ def main():
                     pcm_bytes = audio_arr.tobytes()
                     send_audio(pcm_bytes)
                     
-                sys.stdout.buffer.write(b'E')
-                end_resp = json.dumps({"ok": True, "sample_rate": sample_rate}).encode('utf-8')
-                sys.stdout.buffer.write(struct.pack('<I', len(end_resp)))
-                sys.stdout.buffer.write(end_resp)
-                sys.stdout.buffer.flush()
+                send_json({"ok": True, "sample_rate": sample_rate}, tag=b'E')
             except Exception as e:
                 log_err(f"Synth error: {e}\n{traceback.format_exc()}")
-                sys.stdout.buffer.write(b'E')
-                err_resp = json.dumps({"ok": False, "error": str(e)}).encode('utf-8')
-                sys.stdout.buffer.write(struct.pack('<I', len(err_resp)))
-                sys.stdout.buffer.write(err_resp)
-                sys.stdout.buffer.flush()
+                send_json({"ok": False, "error": str(e)}, tag=b'E')
         else:
             send_json({"ok": False, "error": f"Unknown command: {cmd}"})
 

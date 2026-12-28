@@ -1,443 +1,595 @@
 use std::env;
-use std::fs;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::io::{self, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use voicy_protocol::{
-    recv_core_msg, recv_adapter_msg, send_core_msg, send_adapter_msg,
-    AdapterMsg, AdapterStage, AdapterState, AudioFrame, CoreMsg, SampleFormat,
-    FLAG_STREAM_CHUNK, FLAG_STREAM_END,
+    adapter_id, connect_adapter_socket, read_tagged_frame_le, recv_core_msg, send_adapter_msg,
+    AdapterMsg, AdapterStage, AdapterState, AudioFrame, CoreMsg, SampleFormat, FLAG_STREAM_CHUNK,
+    FLAG_STREAM_END,
 };
 
-struct PythonWorker {
-    child: Child,
+#[derive(Clone, Debug)]
+struct Settings {
+    python_bin: String,
+    worker_script: PathBuf,
+    model_dir: String,
+    backend: String,
+    default_voice: String,
+    sample_rate: u32,
+    speed: f32,
+    preload: bool,
 }
 
-impl PythonWorker {
-    fn new(python_bin: &str, script_path: &Path) -> Result<Self, String> {
-        let child = Command::new(python_bin)
-            .arg(script_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("Failed to spawn python worker: {}", e))?;
-        Ok(Self { child })
-    }
-
-    fn send_cmd(&mut self, cmd: &Value) -> Result<(), String> {
-        let stdin = self.child.stdin.as_mut().ok_or("Worker stdin not available")?;
-        let mut json_str = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
-        json_str.push('\n');
-        stdin
-            .write_all(json_str.as_bytes())
-            .map_err(|e| e.to_string())?;
-        stdin.flush().map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    fn read_frame(&mut self) -> Result<(u8, Vec<u8>), String> {
-        let stdout = self.child.stdout.as_mut().ok_or("Worker stdout not available")?;
-        let mut tag_buf = [0u8; 1];
-        stdout.read_exact(&mut tag_buf).map_err(|e| format!("Failed to read frame tag: {}", e))?;
-        let tag = tag_buf[0];
-
-        let mut len_buf = [0u8; 4];
-        stdout.read_exact(&mut len_buf).map_err(|e| format!("Failed to read frame length: {}", e))?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-
-        let mut payload = vec![0u8; len];
-        stdout.read_exact(&mut payload).map_err(|e| format!("Failed to read frame payload: {}", e))?;
-
-        Ok((tag, payload))
-    }
-
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            python_bin: "python3".to_string(),
+            worker_script: resolve_worker_script(),
+            model_dir: String::new(),
+            backend: "onnx".to_string(),
+            default_voice: "af_heart".to_string(),
+            sample_rate: 24000,
+            speed: 1.0,
+            preload: false,
+        }
     }
 }
 
-struct AdapterStateContext {
+struct WorkerSlot {
+    gen: u64,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<BufReader<ChildStdout>>,
+    loaded_key: Option<String>,
+    sample_rate: u32,
+}
+
+impl WorkerSlot {
+    fn new() -> Self {
+        Self {
+            gen: 0,
+            child: None,
+            stdin: None,
+            stdout: None,
+            loaded_key: None,
+            sample_rate: 24000,
+        }
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        self.stdin = None;
+        self.stdout = None;
+        self.loaded_key = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+struct SharedState {
     state: AdapterState,
-    worker: Option<PythonWorker>,
-    model_loaded: bool,
+    writer: UnixStream,
+    active_req: Option<(u64, Arc<AtomicBool>)>,
 }
 
-impl AdapterStateContext {
-    fn transition(
-        &mut self,
-        new_state: AdapterState,
-        writer: &mut impl Write,
-    ) -> Result<(), String> {
-        let valid = match (self.state, new_state) {
-            (AdapterState::LAZY, AdapterState::IDLE) | (AdapterState::LAZY, AdapterState::HALT) => true,
-            (AdapterState::IDLE, AdapterState::BUSY)
-            | (AdapterState::IDLE, AdapterState::SUSPEND)
-            | (AdapterState::IDLE, AdapterState::HALT) => true,
-            (AdapterState::BUSY, AdapterState::IDLE) | (AdapterState::BUSY, AdapterState::HALT) => true,
-            (AdapterState::SUSPEND, AdapterState::IDLE) | (AdapterState::SUSPEND, AdapterState::HALT) => true,
-            _ => false,
-        };
-
-        if !valid {
-            return Err(format!("Invalid state transition from {:?} to {:?}", self.state, new_state));
-        }
-
-        self.state = new_state;
-        send_adapter_msg(writer, &AdapterMsg::StateChanged { state: new_state })
-            .map_err(|e| e.to_string())?;
-
-        if matches!(new_state, AdapterState::SUSPEND | AdapterState::HALT) {
-            if let Some(mut w) = self.worker.take() {
-                w.kill();
-            }
-            self.model_loaded = false;
-        }
-
-        Ok(())
+impl SharedState {
+    fn send(&mut self, msg: &AdapterMsg) {
+        let _ = send_adapter_msg(&mut self.writer, msg);
     }
+
+    fn transition(&mut self, next: AdapterState) -> bool {
+        if self.state.try_transition(next).is_ok() {
+            self.send(&AdapterMsg::StateChanged { state: next });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_active(&self, req_id: u64, cancel: &Arc<AtomicBool>) -> bool {
+        match &self.active_req {
+            Some((id, active_cancel)) => {
+                *id == req_id && Arc::ptr_eq(active_cancel, cancel) && !cancel.load(Ordering::SeqCst)
+            }
+            None => false,
+        }
+    }
+
+    fn finish_active(&mut self, req_id: u64, cancel: &Arc<AtomicBool>, msg: Option<AdapterMsg>) {
+        if let Some((id, active_cancel)) = &self.active_req {
+            if *id == req_id && Arc::ptr_eq(active_cancel, cancel) {
+                self.active_req = None;
+                if let Some(m) = msg {
+                    self.send(&m);
+                }
+                self.transition(AdapterState::IDLE);
+            }
+        }
+    }
+
+    fn cancel_active(&mut self, req_id: Option<u64>, message: &str) -> bool {
+        let matches = match (&self.active_req, req_id) {
+            (Some((active_id, _)), Some(target)) => *active_id == target,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !matches {
+            return false;
+        }
+        if let Some((active_id, cancel)) = self.active_req.take() {
+            cancel.store(true, Ordering::SeqCst);
+            self.send(&AdapterMsg::Error {
+                req_id: Some(active_id),
+                code: 499,
+                message: message.to_string(),
+            });
+            self.transition(AdapterState::IDLE);
+            return true;
+        }
+        false
+    }
+}
+
+fn send_cmd(stdin: &mut ChildStdin, cmd: &Value) -> Result<(), String> {
+    let mut json_str = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
+    json_str.push('\n');
+    stdin
+        .write_all(json_str.as_bytes())
+        .and_then(|_| stdin.flush())
+        .map_err(|e| e.to_string())
 }
 
 fn resolve_worker_script() -> PathBuf {
     if let Ok(env_path) = env::var("VOICY_NANO_EDGE_WORKER") {
-        return PathBuf::from(env_path);
+        if !env_path.trim().is_empty() {
+            return PathBuf::from(env_path);
+        }
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(parent) = exe.parent() {
-            let candidate = parent.join("../../voicyAdapters/voicy_nano_edge_tts_adapter/python/worker.py");
+            let candidate = parent.join("python/worker.py");
             if candidate.exists() {
                 return candidate;
             }
-            let candidate2 = parent.join("python/worker.py");
-            if candidate2.exists() {
-                return candidate2;
+            let dev_candidate =
+                parent.join("../../voicyAdapters/voicy_nano_edge_tts_adapter/python/worker.py");
+            if dev_candidate.exists() {
+                return dev_candidate;
             }
         }
     }
     PathBuf::from("python/worker.py")
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let adapter_id = env::var("VOICY_ADAPTER_ID")
-        .unwrap_or_else(|_| "nano_edge_tts_adapter".to_string());
+fn checkout_worker(
+    slot: &Arc<Mutex<WorkerSlot>>,
+    settings: &Settings,
+    load_key: &str,
+) -> Result<(u64, ChildStdin, BufReader<ChildStdout>, bool, u32), String> {
+    let mut guard = slot.lock().unwrap();
+    let needs_spawn = guard.child.is_none()
+        || guard.stdin.is_none()
+        || guard.stdout.is_none()
+        || guard.loaded_key.as_deref() != Some(load_key);
 
-    let socket_path = match env::var("XDG_RUNTIME_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => format!("{}/voicyAdapter.sock", dir),
-        _ => "/tmp/voicyAdapter.sock".to_string(),
-    };
+    if needs_spawn {
+        guard.kill_and_reap();
+        let mut child = Command::new(&settings.python_bin)
+            .arg(&settings.worker_script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn python worker: {}", e))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Worker stdin not available".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Worker stdout not available".to_string())?;
+        guard.child = Some(child);
+        guard.loaded_key = None;
+        Ok((guard.gen, stdin, BufReader::new(stdout), true, settings.sample_rate))
+    } else {
+        let stdin = guard.stdin.take().unwrap();
+        let stdout = guard.stdout.take().unwrap();
+        Ok((guard.gen, stdin, stdout, false, guard.sample_rate))
+    }
+}
 
-    let stream = std::os::unix::net::UnixStream::connect(&socket_path)
-        .map_err(|e| format!("Failed to connect to socket {}: {}", socket_path, e))?;
-    let writer_stream = stream
-        .try_clone()
-        .map_err(|e| format!("Failed to clone stream: {}", e))?;
-    let mut reader = stream;
-    let mut writer = writer_stream;
+fn load_worker(
+    stdin: &mut ChildStdin,
+    stdout: &mut BufReader<ChildStdout>,
+    settings: &Settings,
+) -> Result<u32, String> {
+    let load_cmd = json!({
+        "cmd": "load",
+        "model_dir": settings.model_dir,
+        "backend": settings.backend,
+        "voice": settings.default_voice,
+    });
+    send_cmd(stdin, &load_cmd)?;
+    let (tag, payload) = read_tagged_frame_le(stdout)
+        .map_err(|e| format!("Failed to read load response: {}", e))?;
+    if tag != b'J' {
+        return Err(format!("Unexpected load response tag: {}", tag));
+    }
+    let val: Value = serde_json::from_slice(&payload)
+        .map_err(|e| format!("Invalid load JSON response: {}", e))?;
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Unknown worker load error");
+        return Err(err.to_string());
+    }
+    Ok(val
+        .get("sample_rate")
+        .and_then(|v| v.as_u64())
+        .map(|sr| sr as u32)
+        .filter(|&sr| sr > 0)
+        .unwrap_or(settings.sample_rate))
+}
 
-    send_adapter_msg(
-        &mut writer,
-        &AdapterMsg::Hello {
-            id: adapter_id,
-            stage: AdapterStage::TTS,
-        },
-    )?;
+fn main() -> io::Result<()> {
+    let name = adapter_id("nano_edge_tts_adapter");
+    let stream = connect_adapter_socket()?;
+    run_client(stream, name)
+}
 
-    let mut state_ctx = AdapterStateContext {
+fn run_client(stream: UnixStream, adapter_name: String) -> io::Result<()> {
+    let writer_stream = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+
+    let shared = Arc::new(Mutex::new(SharedState {
         state: AdapterState::LAZY,
-        worker: None,
-        model_loaded: false,
-    };
+        writer: writer_stream,
+        active_req: None,
+    }));
 
-    state_ctx.transition(AdapterState::IDLE, &mut writer)?;
+    {
+        let mut s = shared.lock().unwrap();
+        send_adapter_msg(
+            &mut s.writer,
+            &AdapterMsg::Hello {
+                id: adapter_name.clone(),
+                stage: AdapterStage::TTS,
+            },
+        )?;
+        s.transition(AdapterState::IDLE);
+    }
 
-    let state_arc = Arc::new(Mutex::new(state_ctx));
-    let writer_arc = Arc::new(Mutex::new(writer));
-
-    let python_bin = "python3".to_string();
-    let worker_script = resolve_worker_script();
-    let mut model_dir = "".to_string();
-    let mut backend = "onnx".to_string();
-    let mut default_voice = "af_heart".to_string();
-    let mut sample_rate: u32 = 24000;
-    let mut preload = false;
-
-    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let settings = Arc::new(Mutex::new(Settings::default()));
+    let worker_slot = Arc::new(Mutex::new(WorkerSlot::new()));
 
     loop {
         let core_msg = match recv_core_msg(&mut reader) {
             Ok(Some(msg)) => msg,
-            _ => break,
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("[voicy_nano_edge_tts_adapter] socket read error: {}", e);
+                break;
+            }
         };
 
         match core_msg {
             CoreMsg::Ping => {
-                let w_arc = writer_arc.clone();
-                let mut w = w_arc.lock().unwrap();
-                let _ = send_adapter_msg(&mut *w, &AdapterMsg::Pong { name: "nano_edge_tts".into() });
+                let mut s = shared.lock().unwrap();
+                s.send(&AdapterMsg::Pong {
+                    name: adapter_name.clone(),
+                });
             }
             CoreMsg::Suspend => {
-                let s_arc = state_arc.clone();
-                let w_arc = writer_arc.clone();
-                let mut s = s_arc.lock().unwrap();
-                let mut w = w_arc.lock().unwrap();
-                let _ = s.transition(AdapterState::SUSPEND, &mut *w);
+                {
+                    let mut s = shared.lock().unwrap();
+                    s.cancel_active(None, "Suspended");
+                    if s.state == AdapterState::IDLE {
+                        s.transition(AdapterState::SUSPEND);
+                    }
+                }
+                worker_slot.lock().unwrap().kill_and_reap();
             }
             CoreMsg::Resume => {
-                let s_arc = state_arc.clone();
-                let w_arc = writer_arc.clone();
-                let mut s = s_arc.lock().unwrap();
-                let mut w = w_arc.lock().unwrap();
-                let _ = s.transition(AdapterState::IDLE, &mut *w);
+                let mut s = shared.lock().unwrap();
+                if s.state == AdapterState::SUSPEND {
+                    s.transition(AdapterState::IDLE);
+                }
             }
             CoreMsg::Halt => {
-                let s_arc = state_arc.clone();
-                let w_arc = writer_arc.clone();
-                let mut s = s_arc.lock().unwrap();
-                let mut w = w_arc.lock().unwrap();
-                let _ = s.transition(AdapterState::HALT, &mut *w);
+                {
+                    let mut s = shared.lock().unwrap();
+                    if let Some((_, cancel)) = s.active_req.take() {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    s.transition(AdapterState::HALT);
+                }
+                worker_slot.lock().unwrap().kill_and_reap();
                 break;
             }
             CoreMsg::Cancel { req_id } => {
-                cancel_flag.store(true, Ordering::SeqCst);
-                let s_arc = state_arc.clone();
-                let w_arc = writer_arc.clone();
-                let mut s = s_arc.lock().unwrap();
-                let mut w = w_arc.lock().unwrap();
-
-                if let Some(mut worker) = s.worker.take() {
-                    worker.kill();
+                let cancelled = {
+                    let mut s = shared.lock().unwrap();
+                    s.cancel_active(Some(req_id), "Cancelled")
+                };
+                if cancelled {
+                    worker_slot.lock().unwrap().kill_and_reap();
                 }
-                s.model_loaded = false;
-
-                let _ = send_adapter_msg(
-                    &mut *w,
-                    &AdapterMsg::Error {
-                        req_id: Some(req_id),
-                        code: 499,
-                        message: "Cancelled".into(),
-                    },
-                );
-                let _ = s.transition(AdapterState::IDLE, &mut *w);
             }
             CoreMsg::Init { config } => {
-                if let Some(settings) = config.get("settings") {
-                    if let Some(v) = settings.get("python_bin").and_then(|x| x.as_str()) {
-                        let _ = v;
+                let cfg = {
+                    let mut cfg = settings.lock().unwrap();
+                    if let Some(s) = config.get("settings") {
+                        if let Some(v) = s.get("python_bin").and_then(|x| x.as_str()) {
+                            if !v.trim().is_empty() {
+                                cfg.python_bin = v.to_string();
+                            }
+                        }
+                        if let Some(v) = s.get("worker_script").and_then(|x| x.as_str()) {
+                            if !v.trim().is_empty() {
+                                cfg.worker_script = PathBuf::from(v);
+                            }
+                        }
+                        if let Some(v) = s.get("model_dir").and_then(|x| x.as_str()) {
+                            cfg.model_dir = v.to_string();
+                        }
+                        if let Some(v) = s.get("backend").and_then(|x| x.as_str()) {
+                            cfg.backend = v.to_string();
+                        }
+                        if let Some(v) = s.get("default_voice").and_then(|x| x.as_str()) {
+                            cfg.default_voice = v.to_string();
+                        }
+                        if let Some(v) = s.get("sample_rate").and_then(|x| x.as_u64()) {
+                            if v > 0 {
+                                cfg.sample_rate = v as u32;
+                            }
+                        }
+                        if let Some(v) = s.get("speed").and_then(|x| x.as_f64()) {
+                            cfg.speed = v as f32;
+                        }
+                        if let Some(v) = s.get("preload").and_then(|x| x.as_bool()) {
+                            cfg.preload = v;
+                        }
                     }
-                    if let Some(v) = settings.get("model_dir").and_then(|x| x.as_str()) {
-                        model_dir = v.to_string();
-                    }
-                    if let Some(v) = settings.get("backend").and_then(|x| x.as_str()) {
-                        backend = v.to_string();
-                    }
-                    if let Some(v) = settings.get("default_voice").and_then(|x| x.as_str()) {
-                        default_voice = v.to_string();
-                    }
-                    if let Some(v) = settings.get("sample_rate").and_then(|x| x.as_u64()) {
-                        sample_rate = v as u32;
-                    }
-                    if let Some(v) = settings.get("preload").and_then(|x| x.as_bool()) {
-                        preload = v;
-                    }
-                }
-
-                if let Some(models) = config.get("models") {
-                    if let Some(active) = models.get("active").and_then(|x| x.as_str()) {
-                        if let Some(m) = models.get(active) {
-                            if let Some(path) = m.get("path").or_else(|| m.get("model_dir")).and_then(|x| x.as_str()) {
-                                model_dir = path.to_string();
+                    if let Some(models) = config.get("models") {
+                        if let Some(active) = models.get("active").and_then(|x| x.as_str()) {
+                            if let Some(path) = models
+                                .get(active)
+                                .and_then(|m| m.get("path").or_else(|| m.get("model_dir")))
+                                .and_then(|x| x.as_str())
+                            {
+                                cfg.model_dir = path.to_string();
                             }
                         }
                     }
-                }
+                    cfg.clone()
+                };
 
-                if preload {
-                    let s_arc = state_arc.clone();
-                    let mut s = s_arc.lock().unwrap();
-                    if s.worker.is_none() {
-                        match PythonWorker::new(&python_bin, &worker_script) {
-                            Ok(mut w) => {
-                                let load_cmd = serde_json::json!({
-                                    "cmd": "load",
-                                    "model_dir": model_dir,
-                                    "backend": backend,
-                                    "voice": default_voice
-                                });
-                                let _ = w.send_cmd(&load_cmd);
-                                let _ = w.read_frame();
-                                s.worker = Some(w);
-                                s.model_loaded = true;
-                            }
-                            Err(e) => {
-                                eprintln!("Failed to preload worker: {}", e);
+                if cfg.preload {
+                    let slot = Arc::clone(&worker_slot);
+                    thread::spawn(move || {
+                        let key = format!(
+                            "{}|{}|{}|{}|{}",
+                            cfg.python_bin,
+                            cfg.worker_script.display(),
+                            cfg.model_dir,
+                            cfg.backend,
+                            cfg.default_voice
+                        );
+                        if let Ok((gen, mut stdin, mut stdout, needs_load, mut sr)) =
+                            checkout_worker(&slot, &cfg, &key)
+                        {
+                            let ok = if needs_load {
+                                match load_worker(&mut stdin, &mut stdout, &cfg) {
+                                    Ok(loaded_sr) => {
+                                        sr = loaded_sr;
+                                        true
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[voicy_nano_edge_tts_adapter] preload failed: {}", e);
+                                        false
+                                    }
+                                }
+                            } else {
+                                true
+                            };
+                            let mut guard = slot.lock().unwrap();
+                            if guard.gen == gen {
+                                if ok {
+                                    guard.stdin = Some(stdin);
+                                    guard.stdout = Some(stdout);
+                                    guard.loaded_key = Some(key);
+                                    guard.sample_rate = sr;
+                                } else {
+                                    guard.kill_and_reap();
+                                }
                             }
                         }
-                    }
+                    });
                 }
             }
             CoreMsg::RequestText { req_id, text, meta } => {
-                cancel_flag.store(false, Ordering::SeqCst);
-                let s_arc = state_arc.clone();
-                let w_arc = writer_arc.clone();
-
+                let cancel = Arc::new(AtomicBool::new(false));
                 {
-                    let mut s = s_arc.lock().unwrap();
-                    let mut w = w_arc.lock().unwrap();
-                    if let Err(e) = s.transition(AdapterState::BUSY, &mut *w) {
-                        let _ = send_adapter_msg(
-                            &mut *w,
-                            &AdapterMsg::Error {
-                                req_id: Some(req_id),
-                                code: 500,
-                                message: e,
-                            },
-                        );
+                    let mut s = shared.lock().unwrap();
+                    if s.state != AdapterState::IDLE {
+                        let cur = s.state;
+                        s.send(&AdapterMsg::Error {
+                            req_id: Some(req_id),
+                            code: 409,
+                            message: format!("Adapter not IDLE (state: {:?})", cur),
+                        });
                         continue;
                     }
+                    s.active_req = Some((req_id, Arc::clone(&cancel)));
+                    s.transition(AdapterState::BUSY);
                 }
 
-                let pb = python_bin.clone();
-                let ws = worker_script.clone();
-                let md = model_dir.clone();
-                let bk = backend.clone();
-                let dv = default_voice.clone();
-                let cf = cancel_flag.clone();
-
-                let s_arc_clone = s_arc.clone();
-                let w_arc_clone = w_arc.clone();
+                let cfg = settings.lock().unwrap().clone();
+                let slot = Arc::clone(&worker_slot);
+                let shared_w = Arc::clone(&shared);
 
                 thread::spawn(move || {
-                    let mut s = s_arc_clone.lock().unwrap();
-                    if s.worker.is_none() {
-                        match PythonWorker::new(&pb, &ws) {
-                            Ok(mut w) => {
-                                let load_cmd = serde_json::json!({
-                                    "cmd": "load",
-                                    "model_dir": md,
-                                    "backend": bk,
-                                    "voice": dv
-                                });
-                                if let Ok(()) = w.send_cmd(&load_cmd) {
-                                    let _ = w.read_frame();
+                    let voice = meta
+                        .as_ref()
+                        .and_then(|m| m.get("voice"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&cfg.default_voice)
+                        .to_string();
+                    let speed = meta
+                        .as_ref()
+                        .and_then(|m| m.get("speed"))
+                        .and_then(|x| x.as_f64())
+                        .map(|x| x as f32)
+                        .unwrap_or(cfg.speed);
+                    let load_key = format!(
+                        "{}|{}|{}|{}|{}",
+                        cfg.python_bin,
+                        cfg.worker_script.display(),
+                        cfg.model_dir,
+                        cfg.backend,
+                        cfg.default_voice
+                    );
+
+                    let checked = checkout_worker(&slot, &cfg, &load_key);
+                    let (gen, mut stdin, mut stdout, needs_load, mut sr) = match checked {
+                        Ok(tuple) => tuple,
+                        Err(e) => {
+                            let mut s = shared_w.lock().unwrap();
+                            s.finish_active(
+                                req_id,
+                                &cancel,
+                                Some(AdapterMsg::Error {
+                                    req_id: Some(req_id),
+                                    code: 500,
+                                    message: e,
+                                }),
+                            );
+                            return;
+                        }
+                    };
+
+                    let res = (|| -> Result<(), String> {
+                        if needs_load {
+                            sr = load_worker(&mut stdin, &mut stdout, &cfg)?;
+                        }
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err("Cancelled".to_string());
+                        }
+                        let synth_cmd = json!({
+                            "cmd": "synth",
+                            "req_id": req_id,
+                            "text": text,
+                            "voice": voice,
+                            "speed": speed,
+                        });
+                        send_cmd(&mut stdin, &synth_cmd)?;
+
+                        loop {
+                            if cancel.load(Ordering::SeqCst) {
+                                return Err("Cancelled".to_string());
+                            }
+                            let (tag, payload) = read_tagged_frame_le(&mut stdout)
+                                .map_err(|e| format!("Worker read error: {}", e))?;
+                            if tag == b'A' {
+                                let mut s = shared_w.lock().unwrap();
+                                if !s.is_active(req_id, &cancel) {
+                                    return Err("Cancelled".to_string());
                                 }
-                                s.worker = Some(w);
-                                s.model_loaded = true;
-                            }
-                            Err(e) => {
-                                let mut writer = w_arc_clone.lock().unwrap();
-                                let _ = send_adapter_msg(
-                                    &mut *writer,
-                                    &AdapterMsg::Error {
-                                        req_id: Some(req_id),
-                                        code: 500,
-                                        message: format!("Worker spawn failed: {}", e),
-                                    },
-                                );
-                                let _ = s.transition(AdapterState::IDLE, &mut *writer);
-                                return;
-                            }
-                        }
-                    }
-
-                    let worker = s.worker.as_mut().unwrap();
-                    let synth_cmd = serde_json::json!({
-                        "cmd": "synth",
-                        "req_id": req_id,
-                        "text": text,
-                        "voice": dv,
-                        "speed": 1.0
-                    });
-
-                    if let Err(e) = worker.send_cmd(&synth_cmd) {
-                        let mut writer = w_arc_clone.lock().unwrap();
-                        let _ = send_adapter_msg(
-                            &mut *writer,
-                            &AdapterMsg::Error {
-                                req_id: Some(req_id),
-                                code: 500,
-                                message: e,
-                            },
-                        );
-                        let _ = s.transition(AdapterState::IDLE, &mut *writer);
-                        return;
-                    }
-
-                    loop {
-                        if cf.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        match worker.read_frame() {
-                            Ok((tag, payload)) => {
-                                if tag == b'A' {
-                                    let mut writer = w_arc_clone.lock().unwrap();
-                                    let audio_frame = AudioFrame {
-                                        sample_rate,
+                                s.send(&AdapterMsg::ResponseAudio {
+                                    req_id,
+                                    audio: AudioFrame {
+                                        sample_rate: sr,
                                         channels: 1,
                                         format: SampleFormat::F32LE,
                                         samples: payload,
-                                    };
-                                    let _ = send_adapter_msg(
-                                        &mut *writer,
-                                        &AdapterMsg::ResponseAudio {
-                                            req_id,
-                                            audio: audio_frame,
-                                            meta: meta.clone(),
-                                            flags: FLAG_STREAM_CHUNK,
-                                        },
-                                    );
-                                } else if tag == b'E' {
-                                    let mut writer = w_arc_clone.lock().unwrap();
-                                    let audio_frame = AudioFrame {
-                                        sample_rate,
+                                    },
+                                    meta: meta.clone(),
+                                    flags: FLAG_STREAM_CHUNK,
+                                });
+                            } else if tag == b'E' {
+                                let val: Value = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+                                if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                                    let err = val
+                                        .get("error")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("Synthesis failed");
+                                    return Err(err.to_string());
+                                }
+                                if let Some(end_sr) = val.get("sample_rate").and_then(|v| v.as_u64()) {
+                                    if end_sr > 0 {
+                                        sr = end_sr as u32;
+                                    }
+                                }
+                                let mut s = shared_w.lock().unwrap();
+                                if !s.is_active(req_id, &cancel) {
+                                    return Err("Cancelled".to_string());
+                                }
+                                s.send(&AdapterMsg::ResponseAudio {
+                                    req_id,
+                                    audio: AudioFrame {
+                                        sample_rate: sr,
                                         channels: 1,
                                         format: SampleFormat::F32LE,
-                                        samples: vec![],
-                                    };
-                                    let _ = send_adapter_msg(
-                                        &mut *writer,
-                                        &AdapterMsg::ResponseAudio {
-                                            req_id,
-                                            audio: audio_frame,
-                                            meta: meta.clone(),
-                                            flags: FLAG_STREAM_END,
-                                        },
-                                    );
-                                    break;
-                                }
+                                        samples: Vec::new(),
+                                    },
+                                    meta: meta.clone(),
+                                    flags: FLAG_STREAM_END,
+                                });
+                                return Ok(());
+                            } else {
+                                return Err(format!("Unexpected worker frame tag: {}", tag));
                             }
-                            Err(_) => {
-                                break;
+                        }
+                    })();
+
+                    {
+                        let mut guard = slot.lock().unwrap();
+                        if guard.gen == gen {
+                            if res.is_ok() && !cancel.load(Ordering::SeqCst) {
+                                guard.stdin = Some(stdin);
+                                guard.stdout = Some(stdout);
+                                guard.loaded_key = Some(load_key);
+                                guard.sample_rate = sr;
+                            } else {
+                                guard.kill_and_reap();
                             }
                         }
                     }
 
-                    let mut writer = w_arc_clone.lock().unwrap();
-                    let _ = s.transition(AdapterState::IDLE, &mut *writer);
+                    let mut s = shared_w.lock().unwrap();
+                    let err_msg = res.err().map(|message| AdapterMsg::Error {
+                        req_id: Some(req_id),
+                        code: if message == "Cancelled" { 499 } else { 500 },
+                        message,
+                    });
+                    s.finish_active(req_id, &cancel, err_msg);
                 });
             }
-            _ => {
-                let req_id = match core_msg {
-                    CoreMsg::Cancel { req_id } => req_id,
-                    CoreMsg::RequestAudio { req_id, .. } => req_id,
-                    CoreMsg::RequestJson { req_id, .. } => req_id,
-                    _ => 0,
-                };
-                let w_arc = writer_arc.clone();
-                let mut w = w_arc.lock().unwrap();
-                let _ = send_adapter_msg(
-                    &mut *w,
-                    &AdapterMsg::Error {
-                        req_id: Some(req_id),
-                        code: 400,
-                        message: "Invalid request type for TTS adapter".into(),
-                    },
-                );
+            CoreMsg::RequestAudio { req_id, .. } | CoreMsg::RequestJson { req_id, .. } => {
+                let mut s = shared.lock().unwrap();
+                s.send(&AdapterMsg::Error {
+                    req_id: Some(req_id),
+                    code: 400,
+                    message: "Invalid request type for TTS adapter".into(),
+                });
             }
         }
     }
@@ -448,18 +600,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicU64;
+    use voicy_protocol::{connect_adapter_socket_at, recv_adapter_msg, send_core_msg};
 
-    #[test]
-    fn test_worker_script_resolution() {
-        let script = resolve_worker_script();
-        assert!(script.ends_with("worker.py") || script.to_str().unwrap().contains("worker.py"));
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_path(name: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("voicy_nano_edge_{}_{}_{}", std::process::id(), seq, name))
     }
 
     #[test]
-    fn test_mock_python_worker() {
-        let base_dir = std::env::temp_dir();
-        let script_path = base_dir.join("voicy_worker_test.py");
+    fn worker_script_resolution_mentions_worker_py() {
+        let script = resolve_worker_script();
+        assert!(script.to_string_lossy().contains("worker.py"));
+    }
+
+    #[test]
+    fn python_worker_synthesis_uses_configured_python_bin_and_sample_rate() {
+        let script_path = temp_path("worker.py");
         fs::write(
             &script_path,
             r#"
@@ -469,70 +630,108 @@ def send(tag, payload):
     sys.stdout.buffer.write(len(payload).to_bytes(4, 'little'))
     sys.stdout.buffer.write(payload)
     sys.stdout.buffer.flush()
-
 while True:
     line = sys.stdin.readline()
     if not line: break
-    req = json.loads(line.strip())
-    if req.get("cmd") == "ping":
-        send(b"J", b'{"ok":true}')
-    elif req.get("cmd") == "load":
-        send(b"J", b'{"ok":true,"sample_rate":24000}')
-    elif req.get("cmd") == "synth":
-        send(b"A", b'\x00\x00\x80\x3f')
-        send(b"E", b'{"ok":true}')
+    req = json.loads(line)
+    if req["cmd"] == "load":
+        send(b"J", json.dumps({"ok": True, "sample_rate": 22050}).encode())
+    elif req["cmd"] == "synth":
+        assert req["speed"] == 1.25
+        send(b"A", b"\x00\x00\x80\x3f")
+        send(b"E", json.dumps({"ok": True, "sample_rate": 22050}).encode())
 "#,
         )
         .unwrap();
 
-        let mut worker = PythonWorker::new("python3", &script_path).unwrap();
-        worker.send_cmd(&serde_json::json!({"cmd": "ping"})).unwrap();
-        let (tag, payload) = worker.read_frame().unwrap();
-        assert_eq!(tag, b'J');
-        assert!(String::from_utf8(payload).unwrap().contains("ok"));
-
-        worker.send_cmd(&serde_json::json!({"cmd": "synth", "req_id": 1, "text": "hello"})).unwrap();
-        let (tag1, _) = worker.read_frame().unwrap();
-        assert_eq!(tag1, b'A');
-        let (tag2, _) = worker.read_frame().unwrap();
-        assert_eq!(tag2, b'E');
-
-        worker.kill();
-        let _ = fs::remove_file(script_path);
-    }
-
-    #[test]
-    fn test_unix_listener_handshake() {
-        let base_dir = std::env::temp_dir();
-        let sock_path = base_dir.join("test_voicy.sock");
-        let _ = fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).unwrap();
-
-        let sock_path_clone = sock_path.clone();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let msg = recv_core_msg(&mut stream).unwrap();
-            match msg {
-                Some(CoreMsg::Ping) => {
-                    send_adapter_msg(
-                        &mut stream,
-                        &AdapterMsg::Pong { name: "test".into() },
-                    )
-                    .unwrap();
-                }
-                _ => panic!("Expected Ping"),
-            }
+        let sock = temp_path("sock");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let sock_client = sock.clone();
+        let client = thread::spawn(move || {
+            let stream = connect_adapter_socket_at(&sock_client).unwrap();
+            run_client(stream, "my-nano-edge".to_string()).unwrap();
         });
 
-        let mut client = std::os::unix::net::UnixStream::connect(&sock_path_clone).unwrap();
-        send_core_msg(&mut client, &CoreMsg::Ping).unwrap();
-        let resp = recv_adapter_msg(&mut client).unwrap();
-        match resp {
-            Some(AdapterMsg::Pong { name }) => assert_eq!(name, "test"),
-            _ => panic!("Expected Pong"),
+        let (mut server, _) = listener.accept().unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::Hello {
+                id: "my-nano-edge".to_string(),
+                stage: AdapterStage::TTS,
+            }
+        );
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::IDLE,
+            }
+        );
+        send_core_msg(&mut server, &CoreMsg::Ping).unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::Pong {
+                name: "my-nano-edge".to_string(),
+            }
+        );
+        send_core_msg(
+            &mut server,
+            &CoreMsg::Init {
+                config: json!({
+                    "settings": {
+                        "python_bin": "python3",
+                        "worker_script": script_path,
+                        "speed": 1.25
+                    }
+                }),
+            },
+        )
+        .unwrap();
+        send_core_msg(
+            &mut server,
+            &CoreMsg::RequestText {
+                req_id: 1,
+                text: "hello".to_string(),
+                meta: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::BUSY,
+            }
+        );
+        match recv_adapter_msg(&mut server).unwrap().unwrap() {
+            AdapterMsg::ResponseAudio { audio, flags, .. } => {
+                assert_eq!(audio.sample_rate, 22050);
+                assert_eq!(flags, FLAG_STREAM_CHUNK);
+            }
+            other => panic!("expected chunk, got {:?}", other),
         }
+        match recv_adapter_msg(&mut server).unwrap().unwrap() {
+            AdapterMsg::ResponseAudio { audio, flags, .. } => {
+                assert_eq!(audio.sample_rate, 22050);
+                assert_eq!(flags, FLAG_STREAM_END);
+            }
+            other => panic!("expected end, got {:?}", other),
+        }
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::IDLE,
+            }
+        );
+        send_core_msg(&mut server, &CoreMsg::Halt).unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::HALT,
+            }
+        );
 
-        handle.join().unwrap();
-        let _ = fs::remove_file(&sock_path);
+        client.join().unwrap();
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_file(&script_path);
     }
 }
