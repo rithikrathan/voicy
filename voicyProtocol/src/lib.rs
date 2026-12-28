@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read, Write};
 
+pub mod helpers;
+pub use helpers::*;
+
 pub const FRAME_MAGIC: [u8; 2] = *b"VP";
 pub const PROTO_VERSION: u8 = 1;
 pub const HEADER_LEN: usize = 18;
