@@ -34,6 +34,7 @@ jni = "0.21"
 ureq = { version = "2.12", features = ["json"] }
 base64 = "0.22"
 transcribe-cpp = { version = "0.6.0", default-features = false }
+sha2 = "0.10.9"
 
 [profile.release]
 opt-level = 3
