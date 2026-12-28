@@ -1,63 +1,134 @@
-# Voicy Adapter Architecture & Lifecycle
+# Adapter Guide
 
-Voicy isolates speech-to-text (STT), text-to-speech (TTS), audio pre/post-processing, text pre/post-processing, and dispatch into standalone subprocess binaries managed by `voicyCore`.
+This guide explains how Voicy adapters work, how to configure them, and how to add models. Per-adapter settings are documented in the README.md inside each adapter directory under `voicyAdapters/`.
 
-## Architecture Overview
+## 1. Architecture
 
-- **Protocol**: `voicyProtocol` binary v1 framing (18-byte little-endian header beginning with `VP`, `MAX_PAYLOAD_LEN = 16 MiB`).
-- **Socket Ownership**: `voicyCore` creates and listens on `$XDG_RUNTIME_DIR/voicyAdapter.sock` (falling back to `/tmp/voicyAdapter.sock` when unset or blank). Every adapter MUST connect as a client via `voicy_protocol::connect_adapter_socket()` — never remove or bind the socket.
-- **Shared Adapter Helpers (`voicyProtocol/src/helpers.rs`)**: Zero-dependency helpers re-exported from `voicy_protocol` provide `get_runtime_dir()`, `adapter_socket_path()`, `adapter_id()`, `parse_adapter_stage()`, `connect_adapter_socket()`, PCM/WAV conversion & parsing (`decode_pcm_mono_f32()`, `decode_pcm_mono_i16()`, `encode_mono_i16_le_bytes()`, `encode_mono_i16_wav()`, `parse_wav_header()`, `align_i16_chunk()`, `flush_i16_carry()`), multipart encoding (`make_multipart_boundary()`, `build_multipart_wav()`), and Python worker framing (`read_tagged_frame_le()`).
-- **Lifecycle States**:
-  - `LAZY` → `IDLE` | `HALT`
-  - `IDLE` → `BUSY` | `SUSPEND` | `HALT`
-  - `BUSY` → `IDLE` | `HALT`
-  - `SUSPEND` → `IDLE` | `HALT`
-  - `DEAD` (assigned by `voicyCore` on unexpected EOF or process exit)
-  - When `Suspend` arrives while `BUSY`, adapters cancel active work, emit `Error(499)` + `IDLE`, then transition `IDLE` → `SUSPEND` (never `BUSY` → `SUSPEND`).
-- **Memory Release Guarantee**: Every local model adapter **frees 100% of model weights** and VRAM/RAM on `SUSPEND` and `HALT` (killing and reaping worker/server subprocesses, or dropping native `Model`/`Session` handles for `voicy_transcribe_cpp_adapter`).
-- **Python Worker Framing**:
-  - TTS workers (`kokoro`, `nano_edge`, `sanotts`, `supertonic`): newline-delimited JSON commands on stdin; responses on stdout framed as `tag(1B) + len_le(4B, little-endian <I) + payload`, where tags are `J` (JSON control response), `A` (raw `F32LE` mono PCM chunk), and `E` (end-of-stream JSON with `ok`, optional `error`, and `sample_rate`).
-  - Vosk STT worker (`voicy_vosk_stt_adapter/python/worker.py`): newline-delimited JSON commands on stdin followed by `byte_len` raw `I16LE` mono PCM bytes for `transcribe`; newline-delimited JSON responses on stdout.
+### 1.1 Roles
 
----
+The core owns the adapter socket at `$XDG_RUNTIME_DIR/voicyAdapter.sock` and listens on it. Adapters connect to it as clients. An adapter must never delete or bind that socket; doing so breaks every other adapter.
 
-## Multi-Stage Adapter Reuse
+Communication uses the binary v1 protocol from `voicyProtocol`: an 18-byte little-endian header (magic, version, type, request id, flags, payload length) followed by the payload. Payloads are capped at 16 MiB.
 
-Multi-stage API binaries (`voicy_openai_compat_adapter`, `voicy_deepgram_adapter`, `voicy_elevenlabs_adapter`) can be registered multiple times across different stages in `~/.config/voicy/adapters.toml`.
+### 1.2 Stages
 
-Stage resolution priority (handled by `voicy_protocol::parse_adapter_stage()`):
-1. CLI flag `--stage <Stage>` or `--stage=<Stage>` (highest priority)
-2. Environment variable `VOICY_ADAPTER_STAGE`
-3. Adapter binary default
+| Stage | Direction | Cardinality | Purpose |
+| --- | --- | --- | --- |
+| `AudioPreprocess` | Listen | Zero or more, chained | Clean and trim captured audio before STT. |
+| `STT` | Listen | Exactly one primary | Convert audio to text. |
+| `TextPostprocess` | Listen | Zero or more, chained | Normalize transcribed text. |
+| `Dispatch` | Listen | Zero or more, chained | Final delivery hooks such as logging. Core delivery to panes and windows always happens. |
+| `TextPreprocess` | Speak | Zero or more, chained | Prepare text for synthesis. |
+| `TTS` | Speak | Exactly one primary | Convert text to audio. |
+| `AudioPostprocess` | Speak | Zero or more, chained | Adjust synthesized audio before playback. |
+| `Test` | Either | Not primary | Probing and template development. |
 
-Common environment variables:
-- `VOICY_ADAPTER_ID`: Overrides the adapter's reported `Hello.id` / `Pong.name`.
-- `VOICY_ADAPTER_STAGE`: Stage override for multi-stage adapters.
-- `XDG_RUNTIME_DIR`: Directory containing `voicyAdapter.sock` (defaults to `/tmp` if unset or blank).
-- Worker script overrides: `VOICY_KOKORO_WORKER`, `VOICY_NANO_EDGE_WORKER`, `VOICY_SANOTTS_WORKER`, `VOICY_SUPERTONIC_WORKER`, `VOICY_VOSK_WORKER`.
-- `VOICY_PYTHON_BIN`: Default Python executable fallback in `voicy_kokoro_tts_adapter` when `settings.python_bin` is not set.
+### 1.3 Lifecycle
 
----
+Each adapter process moves through `LAZY`, `IDLE`, `BUSY`, and `SUSPEND`. The core assigns `DEAD` after an unexpected exit and restarts primary adapters within its restart limits.
 
-## Security & Secrets
+- `Init` carries the registration settings. Heavy adapters load models on `Preload` or on first request, per their `preload` setting.
+- `Ping` is answered with `Pong` only when the adapter is idle; this is how readiness is probed.
+- `Suspend` unloads models. Local model adapters must release all weights and worker processes on `Suspend` and `Halt`.
+- `Cancel` carries a request id and aborts that request with error 499.
+- `Halt` shuts the adapter down; primary adapters are respawned by the core, one-shot adapters are reaped.
 
-API keys are **never** hardcoded in `adapters.toml`. Adapters read keys from the environment variable named by `settings.api_key_env`. Leave `api_key_env` unset or empty (or `null` in JSON) for keyless local OpenAI-compatible servers (Ollama, LM Studio, llama.cpp, vLLM).
+While `BUSY`, further requests queue at the core and are dispatched when the adapter returns to `IDLE`.
 
----
+### 1.4 Request metadata
 
-## Management & Testing Commands
+Requests carry optional metadata that overrides settings per request. The common keys are `voice`, `model`, `language`, and `options` (free-form adapter-specific values). Each adapter README lists the keys it honours.
 
-- **List adapters**: `voicy adapter list`
-- **Reload an adapter**: `voicy adapter <name> reload`
-- **Test speech output**: `voicy test speak "Hello from Voicy"`
-- **Check daemon status**: `voicy status`
-- **View live logs**: `voicy log --tail 50`
+## 2. Configuration
 
----
+Registration lives in `~/.config/voicy/adapters.toml`. See the root README section 4.3 for the entry fields and `adapters.example.toml` for a complete example covering every adapter.
 
-## Documentation Index
+### 2.1 Entry fields
 
-- [Local TTS Adapters](local_tts.md)
-- [Local STT Adapters](local_stt.md)
-- [Cloud & API Adapters](api_adapters.md)
-- [Configuration Template (`adapters.example.toml`)](adapters.example.toml)
+| Field | Description |
+| --- | --- |
+| `name` | Unique registration name. Passed to the adapter as `VOICY_ADAPTER_ID`. |
+| `bin_path` | Absolute path to the binary. Tilde expansion is not performed. |
+| `stage` | Stage this registration serves. |
+| `is_primary` | Whether this registration is the primary for its stage. |
+| `enabled` | Disabled entries are never spawned. |
+| `args` | Extra arguments. Multi-stage adapters take `--stage <Stage>`. |
+| `env` | Extra environment variables for the process. |
+| `settings` | Adapter-specific settings table. |
+| `models.<alias>` | Named model entries, where supported. |
+
+### 2.2 Multi-stage adapters
+
+The OpenAI-compatible, Deepgram, and ElevenLabs binaries serve several stages. Register one entry per stage and select the stage with `args = ["--stage", "STT"]` or the `VOICY_ADAPTER_STAGE` environment variable. Priority is: `--stage` flag, then `VOICY_ADAPTER_STAGE`, then the binary default.
+
+### 2.3 Secrets
+
+Keys are read from the environment variable named by the `api_key_env` setting. Never write keys into `adapters.toml`. For keyless local servers (Ollama, LM Studio, llama.cpp, vLLM), point `base_url` at the local server and omit `api_key_env`.
+
+## 3. Adding Models
+
+### 3.1 Speech-to-text
+
+- Whisper ONNX: one `adapters.models` entry per model directory, with `path` pointing at the extracted sherpa-onnx model. Select with `default_model` or per request.
+- Transcribe.cpp: one GGUF file per entry (`path`), built with `--features native`.
+- Vosk: one extracted model directory per entry (`path` or `model_dir`).
+- Cloud STT: model names are strings; there is nothing to download.
+
+### 3.2 Text-to-speech
+
+- Phonon: one model directory per entry (`model_dir`), plus a shared `voices` directory with per-voice files.
+- Kokoro, Nano Edge, Sano, Supertonic, Zonos-3: local model files or directories per their READMEs; voices are selected by name.
+- Edge TTS and cloud TTS: no local files; voices are selected by name or id.
+
+## 4. Adapter Catalog
+
+Local speech-to-text:
+
+- [Whisper ONNX](../../voicyAdapters/voicy_whisper_onnx_adapter/README.md) - sherpa-onnx Whisper.
+- [Transcribe.cpp](../../voicyAdapters/voicy_transcribe_cpp_adapter/README.md) - ggml runtime.
+- [Vosk](../../voicyAdapters/voicy_vosk_stt_adapter/README.md) - Vosk via Python worker.
+
+Local text-to-speech:
+
+- [Phonon](../../voicyAdapters/voicy_phonon_tts_adapter/README.md) - streaming ptts synthesis.
+- [Edge TTS](../../voicyAdapters/voicy_edge_tts_adapter/README.md) - Microsoft Edge voices.
+- [Kokoro](../../voicyAdapters/voicy_kokoro_tts_adapter/README.md), [Nano Edge](../../voicyAdapters/voicy_nano_edge_tts_adapter/README.md), [Sano](../../voicyAdapters/voicy_sanotts_adapter/README.md), [Supertonic](../../voicyAdapters/voicy_supertonic_tts_adapter/README.md) - Python-worker engines.
+- [Zonos-3](../../voicyAdapters/voicy_zonos3_tts_adapter/README.md) - external server or CLI.
+
+Cloud and API:
+
+- [OpenAI-compatible](../../voicyAdapters/voicy_openai_compat_adapter/README.md) - STT, TTS, and chat stages.
+- [Deepgram](../../voicyAdapters/voicy_deepgram_adapter/README.md) - STT and TTS.
+- [ElevenLabs](../../voicyAdapters/voicy_elevenlabs_adapter/README.md) - TTS and STT.
+
+Pipeline stages:
+
+- [Audio preprocess](../../voicyAdapters/voicy_audio_pre_adapter/README.md), [Audio postprocess](../../voicyAdapters/voicy_audio_post_adapter/README.md), [Text preprocess](../../voicyAdapters/voicy_text_pre_adapter/README.md), [Text postprocess](../../voicyAdapters/voicy_text_post_adapter/README.md), [Dispatch](../../voicyAdapters/voicy_dispatch_adapter/README.md).
+
+Reference:
+
+- [Template](../../voicyAdapters/template/README.md) - starting point for new adapters.
+
+Detailed group references: [Local TTS](local_tts.md), [Local STT](local_stt.md), [Cloud and API](api_adapters.md), [Configuration template](adapters.example.toml).
+
+## 5. Writing an Adapter
+
+1. Copy `voicyAdapters/template`.
+2. Connect with `voicy_protocol::connect_adapter_socket()`, send `Hello` with id and stage, transition to `IDLE`.
+3. Handle `Init`, `Ping`, requests, `Cancel`, `Suspend`, `Resume`, and `Halt`. Run work on a worker thread so control messages stay responsive.
+4. Never hold a mutex across blocking socket or subprocess I/O. Clone the writer side for the worker.
+5. Release all resources on `Suspend` and `Halt`; kill and reap child processes.
+6. Reuse `voicyProtocol/src/helpers.rs` for runtime paths, PCM and WAV conversion, and Python worker framing (`tag(1B) + little-endian length(4B) + payload`).
+7. Register the binary in `adapters.toml` and document it with a README in the same format as the existing adapter READMEs.
+
+## 6. Management Commands
+
+```bash
+voicy adapter list
+voicy adapter <name> reload
+voicy adapter reload-config
+voicy test ping
+voicy test speak "Hello" --adapter <name> --oneshot
+voicy status
+voicy log --tail 50
+```

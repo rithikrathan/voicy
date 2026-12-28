@@ -79,3 +79,22 @@
 
 - **Workspace-Only Dependencies**: All dependencies (`[dependencies]` and `[build-dependencies]`) for `voicyCore`, `voicyProtocol`, `voicyAdapters/*`, and `voicyRemote/src-tauri` MUST be declared in the root `Cargo.toml` under `[workspace.dependencies]` and referenced using `{ workspace = true }` in member crates. Do not specify direct crate versions inside member `Cargo.toml` files.
 - **Adapter Crate Type**: Adapters under `voicyAdapters/*` are standalone subprocess binaries (`src/main.rs`) communicating with `voicyCore` via `voicy_protocol` binary v1 framing (18-byte little-endian header) over the Core-owned Unix socket `$XDG_RUNTIME_DIR/voicyAdapter.sock` (adapters connect as clients via `voicy_protocol::connect_adapter_socket()`).
+
+## 9. Agent Setup Prompt (Deferred for Release)
+
+Status: placeholder. The full agent setup prompt is deferred for release and will be completed then.
+
+When completed, this section will contain a copy-paste prompt that instructs an agent to set up Voicy end to end on a new machine. Until then, agents setting up Voicy should follow `README.md` section 3 (Installation), section 4 (Configuration), and section 5 (Models and Voices), and must not run `install.sh` autonomously (see section 0).
+
+Placeholder prompt outline, to be expanded at release:
+
+```text
+Set up Voicy on this machine:
+1. Check the system packages and Rust toolchain (README section 2).
+2. Build the core and the adapters needed for this setup (README section 3.2).
+3. Install the binaries, Python workers, and shared libraries.
+4. Download and register the chosen STT and TTS models (README section 5).
+5. Write ~/.config/voicy/config.toml and ~/.config/voicy/adapters.toml.
+6. Register and start the voicyd user service (README section 3.3), unless told otherwise.
+7. Verify with: voicy status, voicy adapter list, voicy test ping.
+```

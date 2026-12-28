@@ -1,31 +1,29 @@
-# Build & Installation Notes
+# Installation Notes
 
-## Dynamic Linker RUNPATH Requirement
+Full installation instructions are in the root README, section 3. This note keeps the one detail that is easy to miss: the shared library RUNPATH for the Whisper ONNX adapter.
 
-The `voicy` binary dynamically links against `libsherpa-onnx-c-api.so`, which resides in `~/.local/lib/`.
+## Shared Library RUNPATH
 
-When installed to `~/.local/bin/voicy`, the binary requires an embedded ELF `RUNPATH` of `$ORIGIN/../lib` so keybindings and desktop environments can execute it directly without an explicit `LD_LIBRARY_PATH` environment variable.
+`voicy_whisper_onnx_adapter` dynamically links against `libsherpa-onnx-c-api.so`, which the installer places in `~/.local/lib/voicy/`. When the binary is installed to `~/.local/bin/`, it needs an embedded RUNPATH of `$ORIGIN/../lib/voicy` so desktop environments and keybindings can execute it directly without `LD_LIBRARY_PATH`.
 
-### Option 1: Compile with Linker Flag (Recommended)
+Set it after installing the binary:
+
 ```bash
-RUSTFLAGS="-C link-args=-Wl,-rpath,\$ORIGIN/../lib" cargo build --release
+patchelf --set-rpath '$ORIGIN/../lib/voicy:$ORIGIN' ~/.local/bin/voicy_whisper_onnx_adapter
 ```
 
-Or configure in `.cargo/config.toml`:
-```toml
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "link-args=-Wl,-rpath,$ORIGIN/../lib"]
-```
+Or bake it in at build time:
 
-### Option 2: Patch Existing Binary
 ```bash
-patchelf --set-rpath '$ORIGIN/../lib' ~/.local/bin/voicy
+RUSTFLAGS="-C link-args=-Wl,-rpath,\$ORIGIN/../lib/voicy" cargo build --release -p voicy_whisper_onnx_adapter
 ```
 
-### Installation Workflow
+## Updating an Existing Installation
+
 ```bash
-systemctl --user stop voicyd
-install -m 755 ./target/release/voicy ~/.local/bin/voicy
-patchelf --set-rpath '$ORIGIN/../lib' ~/.local/bin/voicy
-systemctl --user start voicyd
+systemctl --user stop voicyd.service
+install -m 755 target/release/voicy ~/.local/bin/voicy
+systemctl --user start voicyd.service
 ```
+
+Never run `install.sh` autonomously; it restarts the running daemon. See `AGENT.md` section 0.

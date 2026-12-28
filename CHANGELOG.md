@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Documentation Overhaul**:
+  - Rewrote the root `README.md` with numbered sections covering overview, requirements, installation, configuration, models and voices, the adapter catalog, usage, the remote client and MCP server, development, and troubleshooting.
+  - Rewrote `docs/adapters/README.md` as the adapter guide (architecture, lifecycle, configuration, adding models, writing adapters) and added a `README.md` to every crate under `voicyAdapters/`, each documenting its stage, requirements, settings keys with defaults, model setup, example configuration, runtime behaviour, and build command.
+  - Replaced the placeholder body of `install.sh` with the deferred one-command installer notice (`curl -fsSL https://raw.githubusercontent.com/rithikrathan/voicy/master/install.sh | bash`); the full installer implementation is deferred to the first release.
+  - Added the agent setup prompt placeholder as `AGENT.md` section 9, also deferred for release.
+  - Updated `docs/Installation_note.md` to point at the README installation section with the corrected Whisper adapter RUNPATH.
+- **Branch Cleanup (`refactor/cleanup`)**: removed merged and superseded branches (`TTS_rework`, `STT_rework`, `pluginArchitecture`, `feat/client-dataset-contract`, `feat/multi-adapters`, `agent-audit`, `rust-rewrite`) locally and on the remote; retained `development`, `master`, `experimental`, `legacy`, and `v1.0.0_prototype`.
 - **Shared Adapter Protocol & Helpers (`voicyProtocol`)**:
   - Workspace `voicy_protocol` crate defining `Adapter`, `AdapterStage`, `AdapterState`, `AdapterMode`, `SampleFormat`, `AudioFrame`, `CoreMsg`, and `AdapterMsg` over binary v1 framing (18-byte little-endian header starting with `VP`, `MAX_PAYLOAD_LEN` 16 MiB).
   - Added `voicyProtocol/src/helpers.rs` (re-exported from `lib.rs`, zero new dependencies): `get_runtime_dir()`, `adapter_socket_path()`, `adapter_id()`, `parse_stage_str()`, `parse_adapter_stage()`, `connect_adapter_socket()`, `decode_pcm_mono_f32()`, `decode_pcm_mono_i16()`, `encode_mono_i16_le_bytes()`, `encode_mono_i16_wav()`, `parse_wav_header()`, `align_i16_chunk()`, `flush_i16_carry()`, `make_multipart_boundary()`, `build_multipart_wav()`, and `read_tagged_frame_le()`.
