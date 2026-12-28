@@ -1,5 +1,5 @@
 use std::env;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,9 +10,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use voicy_protocol::{
-    recv_core_msg, send_adapter_msg, AdapterMsg, AdapterStage, AdapterState, AudioFrame,
-    CoreMsg, SampleFormat, FLAG_STREAM_CHUNK, FLAG_STREAM_END,
+    adapter_id, align_i16_chunk, connect_adapter_socket, encode_mono_i16_wav, flush_i16_carry,
+    parse_adapter_stage, recv_core_msg, send_adapter_msg, AdapterMsg, AdapterStage, AdapterState,
+    AudioFrame, CoreMsg, SampleFormat, FLAG_STREAM_CHUNK, FLAG_STREAM_END,
 };
+
+const ALLOWED_STAGES: [AdapterStage; 2] = [AdapterStage::STT, AdapterStage::TTS];
 
 #[derive(Debug, Deserialize, Clone)]
 struct DeepgramSettings {
@@ -74,805 +77,649 @@ impl Default for DeepgramSettings {
 }
 
 fn url_encode(s: &str) -> String {
-    let mut encoded = String::new();
+    let mut encoded = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 encoded.push(b as char);
             }
-            _ => {
-                encoded.push_str(&format!("%{:02X}", b));
-            }
+            _ => encoded.push_str(&format!("%{:02X}", b)),
         }
     }
     encoded
 }
 
-fn convert_audio_to_wav(frame: &AudioFrame) -> io::Result<Vec<u8>> {
-    let sample_rate = if frame.sample_rate == 0 { 16000 } else { frame.sample_rate };
-    let channels = if frame.channels == 0 { 1 } else { frame.channels };
-
-    let mut mono_i16_samples = Vec::new();
-
-    match frame.format {
-        SampleFormat::F32LE => {
-            for chunk in frame.samples.chunks_exact(4 * channels as usize) {
-                let mut sum = 0.0f32;
-                for i in 0..channels as usize {
-                    let bytes: [u8; 4] = [
-                        chunk[i * 4],
-                        chunk[i * 4 + 1],
-                        chunk[i * 4 + 2],
-                        chunk[i * 4 + 3],
-                    ];
-                    sum += f32::from_le_bytes(bytes);
-                }
-                let avg = sum / (channels as f32);
-                let clamped = avg.clamp(-1.0, 1.0);
-                mono_i16_samples.push((clamped * 32767.0) as i16);
-            }
+fn map_ureq_err(err: ureq::Error) -> (u16, String) {
+    match err {
+        ureq::Error::Status(code, r) => {
+            (code, r.into_string().unwrap_or_else(|_| "HTTP error".into()))
         }
-        SampleFormat::I16LE => {
-            for chunk in frame.samples.chunks_exact(2 * channels as usize) {
-                let mut sum = 0i32;
-                for i in 0..channels as usize {
-                    let bytes: [u8; 2] = [chunk[i * 2], chunk[i * 2 + 1]];
-                    sum += i16::from_le_bytes(bytes) as i32;
-                }
-                let avg = sum / (channels as i32);
-                mono_i16_samples.push(avg.clamp(-32768, 32767) as i16);
-            }
-        }
+        other => (500, other.to_string()),
     }
-
-    let data_len = (mono_i16_samples.len() * 2) as u32;
-    let byte_rate = sample_rate * 1 * 2;
-    let block_align: u16 = 2;
-    let bits_per_sample: u16 = 16;
-    let chunk_size = 36 + data_len;
-
-    let mut wav = Vec::with_capacity(44 + data_len as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&chunk_size.to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&sample_rate.to_le_bytes());
-    wav.extend_from_slice(&byte_rate.to_le_bytes());
-    wav.extend_from_slice(&block_align.to_le_bytes());
-    wav.extend_from_slice(&bits_per_sample.to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_len.to_le_bytes());
-
-    for sample in mono_i16_samples {
-        wav.extend_from_slice(&sample.to_le_bytes());
-    }
-
-    Ok(wav)
 }
 
-fn parse_stage() -> AdapterStage {
-    let mut args = env::args().peekable();
-    while let Some(arg) = args.next() {
-        if arg == "--stage" {
-            if let Some(val) = args.next() {
-                match val.to_uppercase().as_str() {
-                    "STT" => return AdapterStage::STT,
-                    "TTS" => return AdapterStage::TTS,
-                    _ => {}
+struct SharedState {
+    state: AdapterState,
+    writer: UnixStream,
+    active_req: Option<(u64, Arc<AtomicBool>)>,
+}
+
+impl SharedState {
+    fn send(&mut self, msg: &AdapterMsg) {
+        let _ = send_adapter_msg(&mut self.writer, msg);
+    }
+
+    fn transition(&mut self, next: AdapterState) -> bool {
+        if self.state.try_transition(next).is_ok() {
+            self.send(&AdapterMsg::StateChanged { state: next });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_active(&self, req_id: u64, cancel: &Arc<AtomicBool>) -> bool {
+        match &self.active_req {
+            Some((id, active_cancel)) => {
+                *id == req_id && Arc::ptr_eq(active_cancel, cancel) && !cancel.load(Ordering::SeqCst)
+            }
+            None => false,
+        }
+    }
+
+    fn finish_active(&mut self, req_id: u64, cancel: &Arc<AtomicBool>, msg: Option<AdapterMsg>) {
+        if let Some((id, active_cancel)) = &self.active_req {
+            if *id == req_id && Arc::ptr_eq(active_cancel, cancel) {
+                self.active_req = None;
+                if let Some(m) = msg {
+                    self.send(&m);
                 }
+                self.transition(AdapterState::IDLE);
             }
         }
     }
 
-    if let Ok(env_val) = env::var("VOICY_ADAPTER_STAGE") {
-        match env_val.to_uppercase().as_str() {
-            "STT" => return AdapterStage::STT,
-            "TTS" => return AdapterStage::TTS,
-            _ => {}
+    fn cancel_active(&mut self, req_id: Option<u64>, message: &str) -> bool {
+        let matches = match (&self.active_req, req_id) {
+            (Some((active_id, _)), Some(target)) => *active_id == target,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if !matches {
+            return false;
         }
+        if let Some((active_id, cancel)) = self.active_req.take() {
+            cancel.store(true, Ordering::SeqCst);
+            self.send(&AdapterMsg::Error {
+                req_id: Some(active_id),
+                code: 499,
+                message: message.to_string(),
+            });
+            self.transition(AdapterState::IDLE);
+            return true;
+        }
+        false
     }
-
-    AdapterStage::STT
 }
 
-fn transition_state(
-    new_state: AdapterState,
-    state: &mut AdapterState,
-    writer: &mut UnixStream,
-) -> io::Result<()> {
-    let valid = match (*state, new_state) {
-        (AdapterState::LAZY, AdapterState::IDLE) | (AdapterState::LAZY, AdapterState::HALT) => true,
-        (AdapterState::IDLE, AdapterState::BUSY)
-        | (AdapterState::IDLE, AdapterState::SUSPEND)
-        | (AdapterState::IDLE, AdapterState::HALT) => true,
-        (AdapterState::BUSY, AdapterState::IDLE) | (AdapterState::BUSY, AdapterState::HALT) => true,
-        (AdapterState::SUSPEND, AdapterState::IDLE) | (AdapterState::SUSPEND, AdapterState::HALT) => true,
-        _ => false,
+fn main() -> io::Result<()> {
+    let stage = parse_adapter_stage(AdapterStage::STT, &ALLOWED_STAGES);
+    let default_name = match stage {
+        AdapterStage::STT => "voicy_deepgram_stt",
+        AdapterStage::TTS => "voicy_deepgram_tts",
+        _ => "voicy_deepgram_adapter",
     };
-
-    if !valid {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Invalid state transition from {:?} to {:?}", state, new_state),
-        ));
-    }
-
-    *state = new_state;
-    send_adapter_msg(writer, &AdapterMsg::StateChanged { state: new_state })
+    let name = adapter_id(default_name);
+    let stream = connect_adapter_socket()?;
+    run_client(stream, name, stage)
 }
 
-fn main() {
-    let stage = parse_stage();
-    let adapter_id = env::var("VOICY_ADAPTER_ID").unwrap_or_else(|_| {
-        format!(
-            "voicy_deepgram_{}",
-            match stage {
-                AdapterStage::STT => "stt",
-                AdapterStage::TTS => "tts",
-                _ => "adapter",
-            }
-        )
-    });
+fn run_client(stream: UnixStream, adapter_name: String, stage: AdapterStage) -> io::Result<()> {
+    let writer_stream = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
 
-    let socket_path = match env::var("XDG_RUNTIME_DIR") {
-        Ok(dir) if !dir.trim().is_empty() => format!("{}/voicyAdapter.sock", dir),
-        _ => "/tmp/voicyAdapter.sock".to_string(),
-    };
+    let shared = Arc::new(Mutex::new(SharedState {
+        state: AdapterState::LAZY,
+        writer: writer_stream,
+        active_req: None,
+    }));
 
-    let _ = std::fs::remove_file(&socket_path);
-    let listener = match std::os::unix::net::UnixListener::bind(&socket_path) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("Failed to bind unix socket at {}: {}", socket_path, e);
-            std::process::exit(1);
-        }
-    };
+    {
+        let mut s = shared.lock().unwrap();
+        send_adapter_msg(
+            &mut s.writer,
+            &AdapterMsg::Hello {
+                id: adapter_name.clone(),
+                stage,
+            },
+        )?;
+        s.transition(AdapterState::IDLE);
+    }
 
     let settings = Arc::new(Mutex::new(DeepgramSettings::default()));
-    let cancel_flag = Arc::new(AtomicBool::new(false));
 
-    for stream_res in listener.incoming() {
-        let stream = match stream_res {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-
-        let reader_stream = match stream.try_clone() {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-
-        let shared_state = Arc::new(Mutex::new((AdapterState::LAZY, stream)));
-        let settings_clone = settings.clone();
-        let cancel_flag_clone = cancel_flag.clone();
-        let stage_val = stage;
-        let adapter_id_val = adapter_id.clone();
-
-        thread::spawn(move || {
-            let mut writer = match shared_state.lock() {
-                Ok(guard) => match guard.1.try_clone() {
-                    Ok(s) => s,
-                    Err(_) => return,
-                },
-                Err(_) => return,
-            };
-
-            let hello = AdapterMsg::Hello {
-                id: adapter_id_val.clone(),
-                stage: stage_val,
-            };
-            if send_adapter_msg(&mut writer, &hello).is_err() {
-                return;
+    loop {
+        let core_msg = match recv_core_msg(&mut reader) {
+            Ok(Some(msg)) => msg,
+            Ok(None) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                eprintln!("[voicy_deepgram_adapter] socket read error: {}", e);
+                break;
             }
+        };
 
-            {
-                let mut guard = shared_state.lock().unwrap();
-                let g = &mut *guard;
-                if transition_state(AdapterState::IDLE, &mut g.0, &mut g.1).is_err() {
-                    return;
+        match core_msg {
+            CoreMsg::Ping => {
+                let mut s = shared.lock().unwrap();
+                s.send(&AdapterMsg::Pong {
+                    name: adapter_name.clone(),
+                });
+            }
+            CoreMsg::Suspend => {
+                let mut s = shared.lock().unwrap();
+                s.cancel_active(None, "Suspended");
+                if s.state == AdapterState::IDLE {
+                    s.transition(AdapterState::SUSPEND);
                 }
             }
-
-            let mut reader = reader_stream;
-
-            loop {
-                let core_msg = match recv_core_msg(&mut reader) {
-                    Ok(Some(msg)) => msg,
-                    Ok(None) => break,
-                    Err(_) => break,
-                };
-
-                match core_msg {
-                    CoreMsg::Ping => {
-                        let pong = AdapterMsg::Pong {
-                            name: adapter_id_val.clone(),
-                        };
-                        let mut guard = shared_state.lock().unwrap();
-                        let g = &mut *guard;
-                        let _ = send_adapter_msg(&mut g.1, &pong);
+            CoreMsg::Resume => {
+                let mut s = shared.lock().unwrap();
+                if s.state == AdapterState::SUSPEND {
+                    s.transition(AdapterState::IDLE);
+                }
+            }
+            CoreMsg::Halt => {
+                let mut s = shared.lock().unwrap();
+                if let Some((_, cancel)) = s.active_req.take() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                s.transition(AdapterState::HALT);
+                break;
+            }
+            CoreMsg::Cancel { req_id } => {
+                let mut s = shared.lock().unwrap();
+                s.cancel_active(Some(req_id), "Cancelled");
+            }
+            CoreMsg::Init { config } => {
+                if let Some(sett_val) = config.get("settings") {
+                    match serde_json::from_value::<DeepgramSettings>(sett_val.clone()) {
+                        Ok(parsed) => *settings.lock().unwrap() = parsed,
+                        Err(e) => eprintln!("[voicy_deepgram_adapter] invalid settings: {}", e),
                     }
-                    CoreMsg::Suspend => {
-                        cancel_flag_clone.store(true, Ordering::SeqCst);
-                        let mut guard = shared_state.lock().unwrap();
-                        let g = &mut *guard;
-                        let _ = transition_state(AdapterState::SUSPEND, &mut g.0, &mut g.1);
-                    }
-                    CoreMsg::Resume => {
-                        cancel_flag_clone.store(false, Ordering::SeqCst);
-                        let mut guard = shared_state.lock().unwrap();
-                        let g = &mut *guard;
-                        let _ = transition_state(AdapterState::IDLE, &mut g.0, &mut g.1);
-                    }
-                    CoreMsg::Halt => {
-                        cancel_flag_clone.store(true, Ordering::SeqCst);
-                        let mut guard = shared_state.lock().unwrap();
-                        let g = &mut *guard;
-                        let _ = transition_state(AdapterState::HALT, &mut g.0, &mut g.1);
-                        break;
-                    }
-                    CoreMsg::Cancel { req_id } => {
-                        cancel_flag_clone.store(true, Ordering::SeqCst);
-                        let err_msg = AdapterMsg::Error {
+                }
+            }
+            CoreMsg::RequestAudio { req_id, audio, meta } => {
+                if stage != AdapterStage::STT {
+                    let mut s = shared.lock().unwrap();
+                    s.send(&AdapterMsg::Error {
+                        req_id: Some(req_id),
+                        code: 400,
+                        message: "Wrong stage for RequestAudio".to_string(),
+                    });
+                    continue;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                {
+                    let mut s = shared.lock().unwrap();
+                    if s.state != AdapterState::IDLE {
+                        let cur = s.state;
+                        s.send(&AdapterMsg::Error {
                             req_id: Some(req_id),
-                            code: 499,
-                            message: "Cancelled".to_string(),
-                        };
-                        let mut guard = shared_state.lock().unwrap();
-                        let g = &mut *guard;
-                        let _ = send_adapter_msg(&mut g.1, &err_msg);
-                        let _ = transition_state(AdapterState::IDLE, &mut g.0, &mut g.1);
-                        cancel_flag_clone.store(false, Ordering::SeqCst);
+                            code: 409,
+                            message: format!("Adapter not IDLE (state: {:?})", cur),
+                        });
+                        continue;
                     }
-                    CoreMsg::Init { config } => {
-                        if let Some(sett_val) = config.get("settings") {
-                            if let Ok(parsed) = serde_json::from_value::<DeepgramSettings>(sett_val.clone()) {
-                                let mut s = settings_clone.lock().unwrap();
-                                *s = parsed;
-                            }
-                        }
-                    }
-                    CoreMsg::RequestAudio { req_id, audio, meta } => {
-                        if stage_val != AdapterStage::STT {
-                            let err_msg = AdapterMsg::Error {
-                                req_id: Some(req_id),
-                                code: 400,
-                                message: "Wrong stage for RequestAudio".to_string(),
-                            };
-                            let mut guard = shared_state.lock().unwrap();
-                            let g = &mut *guard;
-                            let _ = send_adapter_msg(&mut g.1, &err_msg);
-                            continue;
-                        }
-
-                        {
-                            let mut guard = shared_state.lock().unwrap();
-                            let g = &mut *guard;
-                            let _ = transition_state(AdapterState::BUSY, &mut g.0, &mut g.1);
-                        }
-
-                        cancel_flag_clone.store(false, Ordering::SeqCst);
-
-                        let settings_snapshot = settings_clone.lock().unwrap().clone();
-                        let mut model = settings_snapshot.stt_model.clone();
-                        if let Some(m) = meta.and_then(|v| v.get("model").and_then(|x| x.as_str().map(String::from))) {
-                            model = m;
-                        }
-
-                        let api_key = match env::var(&settings_snapshot.api_key_env) {
-                            Ok(k) if !k.trim().is_empty() => k,
-                            _ => {
-                                let err_msg = AdapterMsg::Error {
-                                    req_id: Some(req_id),
-                                    code: 401,
-                                    message: format!("Missing API key in env var {}", settings_snapshot.api_key_env),
-                                };
-                                let mut guard = shared_state.lock().unwrap();
-                                let g = &mut *guard;
-                                let _ = send_adapter_msg(&mut g.1, &err_msg);
-                                let _ = transition_state(AdapterState::IDLE, &mut g.0, &mut g.1);
-                                continue;
-                            }
-                        };
-
-                        let wav_res = convert_audio_to_wav(&audio);
-                        let wav_bytes = match wav_res {
-                            Ok(b) => b,
-                            Err(e) => {
-                                let err_msg = AdapterMsg::Error {
-                                    req_id: Some(req_id),
-                                    code: 400,
-                                    message: e.to_string(),
-                                };
-                                let mut guard = shared_state.lock().unwrap();
-                                let g = &mut *guard;
-                                let _ = send_adapter_msg(&mut g.1, &err_msg);
-                                let _ = transition_state(AdapterState::IDLE, &mut g.0, &mut g.1);
-                                continue;
-                            }
-                        };
-
-                        let base_url = settings_snapshot.base_url.trim_end_matches('/');
-                        let mut url = format!(
-                            "{}/listen?model={}&smart_format={}&punctuate={}",
-                            base_url,
-                            url_encode(&model),
-                            settings_snapshot.smart_format,
-                            settings_snapshot.punctuate
-                        );
-                        if let Some(ref lang) = settings_snapshot.language {
-                            url.push_str(&format!("&language={}", url_encode(lang)));
-                        }
-
-                        let agent = ureq::agent();
-                        let resp_result = agent
-                            .post(&url)
-                            .set("Authorization", &format!("Token {}", api_key))
-                            .set("Content-Type", "audio/wav")
-                            .timeout(Duration::from_secs(settings_snapshot.timeout_secs))
-                            .send_bytes(&wav_bytes);
-
-                        let resp_text = match resp_result {
-                            Ok(resp) => resp.into_string(),
-                            Err(e) => {
-                                let (code, msg) = match e {
-                                    ureq::Error::Status(code, r) => {
-                                        (code as u16, r.into_string().unwrap_or_else(|_| "HTTP error".into()))
-                                    }
-                                    other => (500, other.to_string()),
-                                };
-                                Err(io::Error::new(io::ErrorKind::Other, format!("{}: {}", code, msg)))
-                            }
-                        };
-
-                        let mut guard = shared_state.lock().unwrap();
-                        let g = &mut *guard;
-                        match resp_text {
-                            Ok(body) => {
-                                let json_val: Result<Value, _> = serde_json::from_str(&body);
-                                let transcript = json_val
-                                    .ok()
-                                    .and_then(|v| {
-                                        v.pointer("/results/channels/0/alternatives/0/transcript")
-                                            .and_then(|t| t.as_str().map(String::from))
-                                    })
-                                    .unwrap_or_default();
-
-                                let resp_msg = AdapterMsg::ResponseText {
-                                    req_id,
-                                    text: transcript,
-                                    meta: Some(json!({"model": model})),
-                                    flags: 0,
-                                };
-                                let _ = send_adapter_msg(&mut g.1, &resp_msg);
-                            }
-                            Err(e) => {
-                                let err_msg = AdapterMsg::Error {
-                                    req_id: Some(req_id),
-                                    code: 500,
-                                    message: e.to_string(),
-                                };
-                                let _ = send_adapter_msg(&mut g.1, &err_msg);
-                            }
-                        }
-
-                        let _ = transition_state(AdapterState::IDLE, &mut g.0, &mut g.1);
-                    }
-                    CoreMsg::RequestText { req_id, text, meta } => {
-                        if stage_val != AdapterStage::TTS {
-                            let err_msg = AdapterMsg::Error {
-                                req_id: Some(req_id),
-                                code: 400,
-                                message: "Wrong stage for RequestText".to_string(),
-                            };
-                            let mut guard = shared_state.lock().unwrap();
-                            let g = &mut *guard;
-                            let _ = send_adapter_msg(&mut g.1, &err_msg);
-                            continue;
-                        }
-
-                        {
-                            let mut guard = shared_state.lock().unwrap();
-                            let g = &mut *guard;
-                            let _ = transition_state(AdapterState::BUSY, &mut g.0, &mut g.1);
-                        }
-
-                        cancel_flag_clone.store(false, Ordering::SeqCst);
-
-                        let settings_snapshot = settings_clone.lock().unwrap().clone();
-                        let mut model = settings_snapshot.tts_model.clone();
-                        if let Some(m) = meta.and_then(|v| v.get("voice").or_else(|| v.get("model")).and_then(|x| x.as_str().map(String::from))) {
-                            model = m;
-                        }
-
-                        let api_key = match env::var(&settings_snapshot.api_key_env) {
-                            Ok(k) if !k.trim().is_empty() => k,
-                            _ => {
-                                let err_msg = AdapterMsg::Error {
-                                    req_id: Some(req_id),
-                                    code: 401,
-                                    message: format!("Missing API key in env var {}", settings_snapshot.api_key_env),
-                                };
-                                let mut guard = shared_state.lock().unwrap();
-                                let g = &mut *guard;
-                                let _ = send_adapter_msg(&mut g.1, &err_msg);
-                                let _ = transition_state(AdapterState::IDLE, &mut g.0, &mut g.1);
-                                continue;
-                            }
-                        };
-
-                        if text.trim().is_empty() {
-                            let empty_frame = AudioFrame {
-                                sample_rate: settings_snapshot.sample_rate,
-                                channels: 1,
-                                format: SampleFormat::I16LE,
-                                samples: vec![],
-                            };
-                            let resp_msg = AdapterMsg::ResponseAudio {
+                    s.active_req = Some((req_id, Arc::clone(&cancel)));
+                    s.transition(AdapterState::BUSY);
+                }
+                let cfg = settings.lock().unwrap().clone();
+                let shared_w = Arc::clone(&shared);
+                thread::spawn(move || {
+                    let model = meta
+                        .as_ref()
+                        .and_then(|v| v.get("model"))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&cfg.stt_model)
+                        .to_string();
+                    let res = execute_stt(&cfg, &audio, &model, &cancel);
+                    let mut s = shared_w.lock().unwrap();
+                    match res {
+                        Ok(text) => s.finish_active(
+                            req_id,
+                            &cancel,
+                            Some(AdapterMsg::ResponseText {
                                 req_id,
-                                audio: empty_frame,
-                                meta: None,
-                                flags: FLAG_STREAM_END,
-                            };
-                            let mut guard = shared_state.lock().unwrap();
-                            let g = &mut *guard;
-                            let _ = send_adapter_msg(&mut g.1, &resp_msg);
-                            let _ = transition_state(AdapterState::IDLE, &mut g.0, &mut g.1);
-                            continue;
-                        }
-
-                        let base_url = settings_snapshot.base_url.trim_end_matches('/');
-                        let url = format!(
-                            "{}/speak?model={}&encoding=linear16&sample_rate={}&container=none",
-                            base_url,
-                            url_encode(&model),
-                            settings_snapshot.sample_rate
-                        );
-
-                        let payload = json!({ "text": text });
-                        let agent = ureq::agent();
-                        let resp_result = agent
-                            .post(&url)
-                            .set("Authorization", &format!("Token {}", api_key))
-                            .set("Content-Type", "application/json")
-                            .timeout(Duration::from_secs(settings_snapshot.timeout_secs))
-                            .send_json(payload);
-
-                        match resp_result {
-                            Ok(resp) => {
-                                let mut reader = resp.into_reader();
-                                let mut carry: Option<u8> = None;
-                                let mut chunk_buf = vec![0u8; 8192];
-                                let mut cancelled = false;
-
-                                loop {
-                                    if cancel_flag_clone.load(Ordering::SeqCst) {
-                                        cancelled = true;
-                                        break;
-                                    }
-
-                                    let n = match reader.read(&mut chunk_buf) {
-                                        Ok(0) => {
-                                            if let Some(rem) = carry.take() {
-                                                let audio = AudioFrame {
-                                                    sample_rate: settings_snapshot.sample_rate,
-                                                    channels: 1,
-                                                    format: SampleFormat::I16LE,
-                                                    samples: vec![rem, 0],
-                                                };
-                                                let resp_msg = AdapterMsg::ResponseAudio {
-                                                    req_id,
-                                                    audio,
-                                                    meta: None,
-                                                    flags: FLAG_STREAM_END,
-                                                };
-                                                let mut guard = shared_state.lock().unwrap();
-                                                let g = &mut *guard;
-                                                let _ = send_adapter_msg(&mut g.1, &resp_msg);
-                                            }
-                                            break;
-                                        }
-                                        Ok(n) => n,
-                                        Err(_) => break,
-                                    };
-
-                                    let mut data = Vec::new();
-                                    if let Some(rem) = carry.take() {
-                                        data.push(rem);
-                                    }
-                                    data.extend_from_slice(&chunk_buf[..n]);
-
-                                    let excess = data.len() % 2;
-                                    if excess != 0 {
-                                        carry = Some(data.pop().unwrap());
-                                    }
-
-                                    let is_last = n < chunk_buf.len() && carry.is_none();
-                                    let flags = if is_last {
-                                        FLAG_STREAM_CHUNK | FLAG_STREAM_END
-                                    } else {
-                                        FLAG_STREAM_CHUNK
-                                    };
-
-                                    if !data.is_empty() {
-                                        let audio = AudioFrame {
-                                            sample_rate: settings_snapshot.sample_rate,
-                                            channels: 1,
-                                            format: SampleFormat::I16LE,
-                                            samples: data,
-                                        };
-                                        let resp_msg = AdapterMsg::ResponseAudio {
-                                            req_id,
-                                            audio,
-                                            meta: None,
-                                            flags,
-                                        };
-                                        let mut guard = shared_state.lock().unwrap();
-                                        let g = &mut *guard;
-                                        let _ = send_adapter_msg(&mut g.1, &resp_msg);
-                                    }
-
-                                    if is_last {
-                                        break;
-                                    }
-                                }
-
-                                let mut guard = shared_state.lock().unwrap();
-                                let g = &mut *guard;
-                                if cancelled {
-                                    let err_msg = AdapterMsg::Error {
-                                        req_id: Some(req_id),
-                                        code: 499,
-                                        message: "Cancelled".to_string(),
-                                    };
-                                    let _ = send_adapter_msg(&mut g.1, &err_msg);
-                                }
-
-                                let _ = transition_state(AdapterState::IDLE, &mut g.0, &mut g.1);
-                            }
-                            Err(e) => {
-                                let (code, msg) = match e {
-                                    ureq::Error::Status(code, r) => {
-                                        (code as u16, r.into_string().unwrap_or_else(|_| "HTTP error".into()))
-                                    }
-                                    other => (500, other.to_string()),
-                                };
-                                let err_msg = AdapterMsg::Error {
-                                    req_id: Some(req_id),
-                                    code,
-                                    message: msg,
-                                };
-                                let mut guard = shared_state.lock().unwrap();
-                                let g = &mut *guard;
-                                let _ = send_adapter_msg(&mut g.1, &err_msg);
-                                let _ = transition_state(AdapterState::IDLE, &mut g.0, &mut g.1);
-                            }
-                        }
+                                text,
+                                meta: Some(json!({"model": model})),
+                                flags: 0,
+                            }),
+                        ),
+                        Err((code, message)) => s.finish_active(
+                            req_id,
+                            &cancel,
+                            Some(AdapterMsg::Error {
+                                req_id: Some(req_id),
+                                code,
+                                message,
+                            }),
+                        ),
                     }
-                    CoreMsg::RequestJson { req_id, .. } => {
-                        let err_msg = AdapterMsg::Error {
+                });
+            }
+            CoreMsg::RequestText { req_id, text, meta } => {
+                if stage != AdapterStage::TTS {
+                    let mut s = shared.lock().unwrap();
+                    s.send(&AdapterMsg::Error {
+                        req_id: Some(req_id),
+                        code: 400,
+                        message: "Wrong stage for RequestText".to_string(),
+                    });
+                    continue;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                {
+                    let mut s = shared.lock().unwrap();
+                    if s.state != AdapterState::IDLE {
+                        let cur = s.state;
+                        s.send(&AdapterMsg::Error {
                             req_id: Some(req_id),
-                            code: 400,
-                            message: "RequestJson not supported".to_string(),
-                        };
-                        let mut guard = shared_state.lock().unwrap();
-                        let g = &mut *guard;
-                        let _ = send_adapter_msg(&mut g.1, &err_msg);
+                            code: 409,
+                            message: format!("Adapter not IDLE (state: {:?})", cur),
+                        });
+                        continue;
                     }
+                    s.active_req = Some((req_id, Arc::clone(&cancel)));
+                    s.transition(AdapterState::BUSY);
+                }
+                let cfg = settings.lock().unwrap().clone();
+                let shared_w = Arc::clone(&shared);
+                thread::spawn(move || {
+                    let model = meta
+                        .as_ref()
+                        .and_then(|v| v.get("voice").or_else(|| v.get("model")))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&cfg.tts_model)
+                        .to_string();
+                    let res = execute_tts(req_id, &cfg, &text, &model, &cancel, &shared_w);
+                    let mut s = shared_w.lock().unwrap();
+                    let msg = res.err().map(|(code, message)| AdapterMsg::Error {
+                        req_id: Some(req_id),
+                        code,
+                        message,
+                    });
+                    s.finish_active(req_id, &cancel, msg);
+                });
+            }
+            CoreMsg::RequestJson { req_id, .. } => {
+                let mut s = shared.lock().unwrap();
+                s.send(&AdapterMsg::Error {
+                    req_id: Some(req_id),
+                    code: 400,
+                    message: "RequestJson not supported".to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn require_api_key(env_name: &str) -> Result<String, (u16, String)> {
+    match env::var(env_name) {
+        Ok(k) if !k.trim().is_empty() => Ok(k.trim().to_string()),
+        _ => Err((401, format!("Missing API key in env var {}", env_name))),
+    }
+}
+
+fn execute_stt(
+    cfg: &DeepgramSettings,
+    audio: &AudioFrame,
+    model: &str,
+    cancel: &AtomicBool,
+) -> Result<String, (u16, String)> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err((499, "Cancelled".to_string()));
+    }
+    let api_key = require_api_key(&cfg.api_key_env)?;
+    let frame = if audio.sample_rate == 0 {
+        AudioFrame {
+            sample_rate: 16000,
+            channels: audio.channels,
+            format: audio.format,
+            samples: audio.samples.clone(),
+        }
+    } else {
+        audio.clone()
+    };
+    let wav_bytes = encode_mono_i16_wav(&frame).map_err(|e| (400, e))?;
+
+    let mut url = format!(
+        "{}/listen?model={}&smart_format={}&punctuate={}",
+        cfg.base_url.trim_end_matches('/'),
+        url_encode(model),
+        cfg.smart_format,
+        cfg.punctuate
+    );
+    if let Some(ref lang) = cfg.language {
+        url.push_str(&format!("&language={}", url_encode(lang)));
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .build();
+    let resp = agent
+        .post(&url)
+        .set("Authorization", &format!("Token {}", api_key))
+        .set("Content-Type", "audio/wav")
+        .send_bytes(&wav_bytes)
+        .map_err(map_ureq_err)?;
+
+    let body = resp.into_string().map_err(|e| (500, e.to_string()))?;
+    let transcript = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/results/channels/0/alternatives/0/transcript")
+                .and_then(|t| t.as_str().map(String::from))
+        })
+        .unwrap_or_default();
+    Ok(transcript)
+}
+
+fn send_audio_if_active(
+    shared: &Arc<Mutex<SharedState>>,
+    req_id: u64,
+    cancel: &Arc<AtomicBool>,
+    sample_rate: u32,
+    samples: Vec<u8>,
+    flags: u8,
+) -> Result<(), (u16, String)> {
+    let mut s = shared.lock().unwrap();
+    if !s.is_active(req_id, cancel) {
+        return Err((499, "Cancelled".to_string()));
+    }
+    s.send(&AdapterMsg::ResponseAudio {
+        req_id,
+        audio: AudioFrame {
+            sample_rate,
+            channels: 1,
+            format: SampleFormat::I16LE,
+            samples,
+        },
+        meta: None,
+        flags,
+    });
+    Ok(())
+}
+
+fn execute_tts(
+    req_id: u64,
+    cfg: &DeepgramSettings,
+    text: &str,
+    model: &str,
+    cancel: &Arc<AtomicBool>,
+    shared: &Arc<Mutex<SharedState>>,
+) -> Result<(), (u16, String)> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err((499, "Cancelled".to_string()));
+    }
+    let api_key = require_api_key(&cfg.api_key_env)?;
+
+    if text.trim().is_empty() {
+        return send_audio_if_active(
+            shared,
+            req_id,
+            cancel,
+            cfg.sample_rate.max(1),
+            Vec::new(),
+            FLAG_STREAM_END,
+        );
+    }
+
+    let url = format!(
+        "{}/speak?model={}&encoding=linear16&sample_rate={}&container=none",
+        cfg.base_url.trim_end_matches('/'),
+        url_encode(model),
+        cfg.sample_rate.max(1)
+    );
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .build();
+    let resp = agent
+        .post(&url)
+        .set("Authorization", &format!("Token {}", api_key))
+        .set("Content-Type", "application/json")
+        .send_json(json!({ "text": text }))
+        .map_err(map_ureq_err)?;
+
+    let mut reader = resp.into_reader();
+    let mut carry: Option<u8> = None;
+    let mut chunk_buf = [0u8; 8192];
+    let sample_rate = cfg.sample_rate.max(1);
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err((499, "Cancelled".to_string()));
+        }
+        match reader.read(&mut chunk_buf) {
+            Ok(0) => {
+                let tail = flush_i16_carry(&mut carry);
+                send_audio_if_active(shared, req_id, cancel, sample_rate, tail, FLAG_STREAM_END)?;
+                return Ok(());
+            }
+            Ok(n) => {
+                let data = align_i16_chunk(&mut carry, &chunk_buf[..n]);
+                if !data.is_empty() {
+                    send_audio_if_active(
+                        shared,
+                        req_id,
+                        cancel,
+                        sample_rate,
+                        data,
+                        FLAG_STREAM_CHUNK,
+                    )?;
                 }
             }
-        });
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err((500, e.to_string())),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
-    use voicy_protocol::{recv_adapter_msg, send_core_msg};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicU64;
+    use voicy_protocol::{connect_adapter_socket_at, recv_adapter_msg, send_core_msg};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_sock_path(label: &str) -> std::path::PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "voicy_deepgram_{}_{}_{}.sock",
+            label,
+            std::process::id(),
+            seq
+        ))
+    }
 
     #[test]
-    fn test_url_encode() {
+    fn url_encode_and_defaults() {
         assert_eq!(url_encode("nova-2"), "nova-2");
-        assert_eq!(url_encode("aura-asteria-en"), "aura-asteria-en");
         assert_eq!(url_encode("hello world!"), "hello%20world%21");
+        let cfg = DeepgramSettings::default();
+        assert_eq!(cfg.stt_model, "nova-2");
+        assert_eq!(cfg.tts_model, "aura-asteria-en");
+        assert_eq!(cfg.sample_rate, 24000);
+        assert!(cfg.smart_format);
     }
 
     #[test]
-    fn test_wav_encoder_f32le() {
-        let frame = AudioFrame {
-            sample_rate: 16000,
-            channels: 1,
-            format: SampleFormat::F32LE,
-            samples: vec![0, 0, 128, 63], // 1.0 in f32
-        };
-        let wav = convert_audio_to_wav(&frame).unwrap();
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(&wav[36..40], b"data");
-    }
-
-    #[test]
-    fn test_wav_encoder_stereo_downmix() {
-        let mut samples = Vec::new();
-        samples.extend_from_slice(&1.0f32.to_le_bytes());
-        samples.extend_from_slice(&(-1.0f32).to_le_bytes());
-
-        let frame = AudioFrame {
-            sample_rate: 8000,
-            channels: 2,
-            format: SampleFormat::F32LE,
-            samples,
-        };
-        let wav = convert_audio_to_wav(&frame).unwrap();
-        assert!(wav.len() > 44);
-    }
-
-    #[test]
-    fn test_settings_default() {
-        let settings = DeepgramSettings::default();
-        assert_eq!(settings.stt_model, "nova-2");
-        assert_eq!(settings.tts_model, "aura-asteria-en");
-        assert_eq!(settings.sample_rate, 24000);
-        assert!(settings.smart_format);
-    }
-
-    #[test]
-    fn test_mock_stt_server() {
+    fn stt_mock_server() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-
-        thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = vec![0u8; 4096];
-                let n = stream.read(&mut buf).unwrap();
-                let request_str = String::from_utf8_lossy(&buf[..n]);
-                assert!(request_str.contains("Authorization: Token test_key"));
-                assert!(request_str.contains("Content-Type: audio/wav"));
-
-                let response_body = json!({
-                    "results": {
-                        "channels": [{
-                            "alternatives": [{
-                                "transcript": "hello deepgram"
-                            }]
-                        }]
-                    }
-                }).to_string();
-
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    response_body.len(),
-                    response_body
-                );
-                stream.write_all(response.as_bytes()).unwrap();
-            }
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.contains("Authorization: Token dg_test_key"));
+            assert!(req.contains("Content-Type: audio/wav"));
+            let body = json!({
+                "results": {
+                    "channels": [{
+                        "alternatives": [{ "transcript": "hello deepgram" }]
+                    }]
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
         });
 
-        env::set_var("DEEPGRAM_API_KEY", "test_key");
-        let settings = DeepgramSettings {
+        env::set_var("VOICY_TEST_DEEPGRAM_STT_KEY", "dg_test_key");
+        let cfg = DeepgramSettings {
             base_url: format!("http://{}", addr),
-            api_key_env: "DEEPGRAM_API_KEY".to_string(),
+            api_key_env: "VOICY_TEST_DEEPGRAM_STT_KEY".to_string(),
             ..Default::default()
         };
-
         let frame = AudioFrame {
             sample_rate: 16000,
             channels: 1,
             format: SampleFormat::I16LE,
             samples: vec![0, 0, 10, 0],
         };
-
-        let wav = convert_audio_to_wav(&frame).unwrap();
-        let agent = ureq::agent();
-        let resp = agent
-            .post(&format!("{}/listen?model=nova-2&smart_format=true&punctuate=true", settings.base_url))
-            .set("Authorization", "Token test_key")
-            .set("Content-Type", "audio/wav")
-            .send_bytes(&wav)
-            .unwrap();
-
-        let json_val: Value = resp.into_json().unwrap();
-        let transcript = json_val.pointer("/results/channels/0/alternatives/0/transcript").unwrap().as_str().unwrap();
-        assert_eq!(transcript, "hello deepgram");
+        let res = execute_stt(&cfg, &frame, "nova-2", &AtomicBool::new(false)).unwrap();
+        assert_eq!(res, "hello deepgram");
+        srv.join().unwrap();
     }
 
     #[test]
-    fn test_unix_listener_handshake() {
-        let tmp_dir = std::env::temp_dir().join(format!("voicy_deepgram_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp_dir);
-        let socket_path = tmp_dir.join("adapter.sock");
-        let socket_path_str = socket_path.to_str().unwrap().to_string();
-
-        let listener = std::os::unix::net::UnixListener::bind(&socket_path_str).unwrap();
-
-        let _server_path = socket_path_str.clone();
-        thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                // Read Hello
-                let msg = recv_adapter_msg(&mut stream).unwrap();
-                match msg {
-                    Some(AdapterMsg::Hello { id, stage }) => {
-                        assert_eq!(id, "voicy_deepgram_stt");
-                        assert_eq!(stage, AdapterStage::STT);
-                    }
-                    _ => panic!("Expected Hello"),
-                }
-
-                // Read StateChanged(Idle)
-                let msg = recv_adapter_msg(&mut stream).unwrap();
-                match msg {
-                    Some(AdapterMsg::StateChanged { state: AdapterState::IDLE }) => {}
-                    _ => panic!("Expected StateChanged(IDLE)"),
-                }
-
-                // Send Ping
-                send_core_msg(&mut stream, &CoreMsg::Ping).unwrap();
-
-                // Read Pong
-                let msg = recv_adapter_msg(&mut stream).unwrap();
-                match msg {
-                    Some(AdapterMsg::Pong { .. }) => {}
-                    _ => panic!("Expected Pong"),
-                }
-
-                // Send Halt
-                send_core_msg(&mut stream, &CoreMsg::Halt).unwrap();
-
-                // Read StateChanged(Halted)
-                let msg = recv_adapter_msg(&mut stream).unwrap();
-                match msg {
-                    Some(AdapterMsg::StateChanged { state: AdapterState::HALT }) => {}
-                    _ => panic!("Expected StateChanged(HALT)"),
-                }
-            }
+    fn tts_does_not_end_stream_on_short_tcp_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            // Send 3 short chunks separated by small delays (each << 8192 bytes).
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 9\r\nConnection: close\r\n\r\n";
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.write_all(&[1, 2, 3]).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(25));
+            stream.write_all(&[4, 5, 6]).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(25));
+            stream.write_all(&[7, 8, 9]).unwrap();
+            stream.flush().unwrap();
         });
 
-        let mut client_stream = UnixStream::connect(&socket_path_str).unwrap();
-        let hello = AdapterMsg::Hello {
-            id: "voicy_deepgram_stt".to_string(),
-            stage: AdapterStage::STT,
-        };
-        send_adapter_msg(&mut client_stream, &hello).unwrap();
-        send_adapter_msg(
-            &mut client_stream,
-            &AdapterMsg::StateChanged {
+        env::set_var("VOICY_TEST_DEEPGRAM_TTS_KEY", "dg_tts_key");
+        let sock = temp_sock_path("tts_short_reads");
+        let _ = std::fs::remove_file(&sock);
+        let unix_listener = UnixListener::bind(&sock).unwrap();
+
+        let sock_client = sock.clone();
+        let client = thread::spawn(move || {
+            let stream = connect_adapter_socket_at(&sock_client).unwrap();
+            run_client(stream, "dg-tts".to_string(), AdapterStage::TTS).unwrap();
+        });
+
+        let (mut server, _) = unix_listener.accept().unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::Hello {
+                id: "dg-tts".to_string(),
+                stage: AdapterStage::TTS,
+            }
+        );
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
                 state: AdapterState::IDLE,
+            }
+        );
+
+        send_core_msg(
+            &mut server,
+            &CoreMsg::Init {
+                config: json!({
+                    "settings": {
+                        "base_url": format!("http://{}", addr),
+                        "api_key_env": "VOICY_TEST_DEEPGRAM_TTS_KEY",
+                        "sample_rate": 24000
+                    }
+                }),
             },
         )
         .unwrap();
-
-        let core_msg = recv_core_msg(&mut client_stream).unwrap().unwrap();
-        match core_msg {
-            CoreMsg::Ping => {
-                send_adapter_msg(
-                    &mut client_stream,
-                    &AdapterMsg::Pong {
-                        name: "voicy_deepgram_stt".to_string(),
-                    },
-                )
-                .unwrap();
+        send_core_msg(
+            &mut server,
+            &CoreMsg::RequestText {
+                req_id: 1,
+                text: "stream me".to_string(),
+                meta: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::BUSY,
             }
-            _ => panic!("Expected Ping"),
-        }
+        );
 
-        let core_msg = recv_core_msg(&mut client_stream).unwrap().unwrap();
-        match core_msg {
-            CoreMsg::Halt => {
-                send_adapter_msg(
-                    &mut client_stream,
-                    &AdapterMsg::StateChanged {
-                        state: AdapterState::HALT,
-                    },
-                )
-                .unwrap();
+        let mut pcm = Vec::new();
+        let mut saw_end = false;
+        while !saw_end {
+            match recv_adapter_msg(&mut server).unwrap().unwrap() {
+                AdapterMsg::ResponseAudio { audio, flags, .. } => {
+                    pcm.extend_from_slice(&audio.samples);
+                    if flags & FLAG_STREAM_END != 0 {
+                        saw_end = true;
+                    }
+                }
+                other => panic!("unexpected msg: {:?}", other),
             }
-            _ => panic!("Expected Halt"),
         }
+        // All 9 bytes plus 1 zero pad byte from flush_i16_carry must arrive before STREAM_END.
+        assert_eq!(pcm, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 0]);
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::IDLE,
+            }
+        );
 
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        send_core_msg(&mut server, &CoreMsg::Ping).unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::Pong {
+                name: "dg-tts".to_string(),
+            }
+        );
+        send_core_msg(&mut server, &CoreMsg::Halt).unwrap();
+        assert_eq!(
+            recv_adapter_msg(&mut server).unwrap().unwrap(),
+            AdapterMsg::StateChanged {
+                state: AdapterState::HALT,
+            }
+        );
+
+        srv.join().unwrap();
+        client.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
     }
 }
