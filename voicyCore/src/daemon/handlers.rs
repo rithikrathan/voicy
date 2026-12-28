@@ -1,6 +1,5 @@
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::comms::remote::ws_server;
@@ -329,28 +328,20 @@ pub(super) fn handle_dataset_command(
 pub(super) fn get_voice_catalog_formatted() -> String {
     let mut out = String::from("Available On-Device Voices:\n");
 
-    let voicy_cfg = config::VoicyConfig::load();
-    let asset_paths = [
-        std::env::var("HOME")
-            .ok()
-            .map(|h| PathBuf::from(h).join(&voicy_cfg.share_voices_json_path)),
-        Some(PathBuf::from(&voicy_cfg.local_voices_json_path)),
-    ];
+    let asset_paths = crate::paths::get_voices_json_paths();
 
     let mut loaded = false;
-    for path_opt in asset_paths {
-        if let Some(path) = path_opt {
-            if path.exists() {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(voices) = serde_json::from_str::<Vec<serde_json::Value>>(&content) {
-                        for v in voices {
-                            let name = v["name"].as_str().unwrap_or("Unknown");
-                            let desc = v["description"].as_str().unwrap_or("");
-                            out.push_str(&format!("- {}: {}\n", name, desc));
-                        }
-                        loaded = true;
-                        break;
+    for path in asset_paths {
+        if path.exists() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(voices) = serde_json::from_str::<Vec<serde_json::Value>>(&content) {
+                    for v in voices {
+                        let name = v["name"].as_str().unwrap_or("Unknown");
+                        let desc = v["description"].as_str().unwrap_or("");
+                        out.push_str(&format!("- {}: {}\n", name, desc));
                     }
+                    loaded = true;
+                    break;
                 }
             }
         }

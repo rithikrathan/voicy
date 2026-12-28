@@ -32,14 +32,19 @@ lazy_static! {
     static ref PLAYER: Option<SoundPlayer> = init_player();
 }
 
+impl SoundCue {
+    fn filename(self) -> &'static str {
+        match self {
+            SoundCue::Start => "agentPop.mp3",
+            SoundCue::Delivered => "delivered.mp3",
+            SoundCue::TtsStart => "tts_start.wav",
+            SoundCue::Rejected => "timeout.mp3",
+        }
+    }
+}
+
 fn play_fallback(cue: SoundCue) {
-    let filename = match cue {
-        SoundCue::Start => "agentPop.mp3",
-        SoundCue::Delivered => "delivered.mp3",
-        SoundCue::TtsStart => "tts_start.wav",
-        SoundCue::Rejected => "timeout.mp3",
-    };
-    let path = get_sound_path(filename);
+    let path = get_sound_path(cue.filename());
     if path.exists() {
         let _ = std::process::Command::new("pw-play")
             .arg("--media-role=Notification")
@@ -75,12 +80,7 @@ fn init_player() -> Option<SoundPlayer> {
             };
 
             while let Ok(cue) = rx.recv() {
-                let filename = match cue {
-                    SoundCue::Start => "agentPop.mp3",
-                    SoundCue::Delivered => "delivered.mp3",
-                    SoundCue::TtsStart => "tts_start.wav",
-                    SoundCue::Rejected => "timeout.mp3",
-                };
+                let filename = cue.filename();
 
                 if let Some(bytes) = load_sound_bytes(filename) {
                     let cursor = Cursor::new(bytes);
