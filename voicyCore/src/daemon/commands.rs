@@ -108,6 +108,38 @@ pub(super) fn handle_target_command(
         return;
     }
 
+    if base_cmd == "TARGET:CLR_PRIMARY" {
+        let mut state = TargetState::load();
+        state.clear_primary();
+        {
+            let mut lock = ctx.active_target.lock().unwrap();
+            *lock = None;
+        }
+        ctx.ws_server
+            .broadcast(&ws_server::DaemonOutMessage::StatusUpdate {
+                target: None,
+                is_btw: false,
+                target_name: None,
+            });
+        crate::log_info!("[voicy] Primary target cleared. Defaulting to dictation fallback.");
+        let _ = stream.write_all(b"Target cleared (null). Defaulting to dictation fallback.\n");
+        let _ = stream.flush();
+        return;
+    }
+
+    if base_cmd == "TARGET:CLR_SLOT" {
+        if let Some(slot) = parsed.slot_opt {
+            let mut state = TargetState::load();
+            state.clear_slot(slot);
+            crate::log_info!("[voicy] Target slot {} cleared.", slot);
+            let _ = stream.write_all(format!("Target slot {} cleared.\n", slot).as_bytes());
+        } else {
+            let _ = stream.write_all(b"Error: Missing slot number for TARGET:CLR_SLOT.\n");
+        }
+        let _ = stream.flush();
+        return;
+    }
+
     if base_cmd == "TARGET:LIST" {
         let state = TargetState::load();
         let mut lines = Vec::new();

@@ -785,7 +785,7 @@ impl AdapterManager {
         )
     }
 
-    fn remove_pending(&self, id: &str, req_id: u64) {
+    pub(crate) fn remove_pending(&self, id: &str, req_id: u64) {
         let pending = {
             let adapters = self.adapters.lock().unwrap();
             adapters.get(id).map(|handle| Arc::clone(&handle.pending))

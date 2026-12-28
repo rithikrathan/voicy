@@ -258,6 +258,7 @@ fn collect_text_stream(
             Some(remaining) if !remaining.is_zero() => remaining,
             _ => {
                 let _ = manager.cancel_request(id, req_id);
+                manager.remove_pending(id, req_id);
                 return Err(format!("Request {} to adapter '{}' timed out", req_id, id));
             }
         };
@@ -293,6 +294,7 @@ fn collect_text_stream(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = manager.cancel_request(id, req_id);
+                manager.remove_pending(id, req_id);
                 return Err(format!("Request {} to adapter '{}' timed out", req_id, id));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -337,6 +339,7 @@ fn collect_audio_stream(
             Some(remaining) if !remaining.is_zero() => remaining,
             _ => {
                 let _ = manager.cancel_request(id, req_id);
+                manager.remove_pending(id, req_id);
                 return Err(format!("Request {} to adapter '{}' timed out", req_id, id));
             }
         };
@@ -371,6 +374,7 @@ fn collect_audio_stream(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = manager.cancel_request(id, req_id);
+                manager.remove_pending(id, req_id);
                 return Err(format!("Request {} to adapter '{}' timed out", req_id, id));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -508,11 +512,13 @@ impl PipelineRouter {
         loop {
             if task_id <= canceled_task_id.load(Ordering::SeqCst) {
                 let _ = self.manager.cancel_request(&id, req_id);
+                self.manager.remove_pending(&id, req_id);
                 return Some(Err("transcription canceled".to_string()));
             }
             let now = Instant::now();
             if now >= deadline {
                 let _ = self.manager.cancel_request(&id, req_id);
+                self.manager.remove_pending(&id, req_id);
                 return Some(Err(format!(
                     "STT adapter '{}' timed out for request {}",
                     id, req_id
