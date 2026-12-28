@@ -221,6 +221,9 @@ impl AdapterManager {
         if let Some(ref name) = spec.name {
             cmd.env("VOICY_ADAPTER_ID", name);
         }
+        if let Some(stage) = spec.stage {
+            cmd.env("VOICY_ADAPTER_STAGE", format!("{:?}", stage));
+        }
         let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
