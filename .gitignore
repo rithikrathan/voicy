@@ -48,3 +48,7 @@ Thumbs.db
 .env
 *.local
 worktree/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
