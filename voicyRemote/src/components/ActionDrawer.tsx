@@ -137,7 +137,7 @@ export function ActionDrawer({
     ? 'cursor-not-allowed border-white/[0.06] bg-black text-zinc-600 opacity-50'
     : 'border-white/[0.08] bg-black text-zinc-200 hover:border-zinc-700 hover:text-white';
 
-  const speakDisabled = !connected || !speakInput.trim();
+  const speakDisabled = !speakInput.trim();
 
   const renderKey = (def: KeyDef, primary: boolean) => (
     <button
@@ -307,10 +307,12 @@ export function ActionDrawer({
                 <form onSubmit={handleSpeakSubmit} className="flex items-center gap-2">
                   <input
                     type="text"
+                    inputMode="text"
+                    enterKeyHint="send"
                     value={speakInput}
                     onChange={(e) => setSpeakInput(e.target.value)}
                     placeholder="Speak text..."
-                    className="min-h-[42px] min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-black px-3 text-xs text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-red-500/60"
+                    className="min-h-[42px] min-w-0 flex-1 rounded-xl border border-white/[0.08] bg-black px-3 text-xs text-zinc-100 outline-none placeholder:text-zinc-500 focus:border-red-500/60 select-text"
                   />
                   <button
                     type="submit"

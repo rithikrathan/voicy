@@ -1,9 +1,6 @@
 use serde_json::Value;
 use std::collections::HashMap;
-use std::net::TcpStream;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use tungstenite::protocol::WebSocket;
 
 use crate::host::target::TargetState;
 
@@ -11,14 +8,14 @@ use super::panes::{list_tmux_panes, pane_names_for_targets, resolve_pane_names};
 use super::protocol::{
     normalize_target_dest, payload_bool, payload_str, payload_u8, snapshot_json,
 };
-use super::{broadcast_msg, DaemonOutMessage, SharedDaemonState};
+use super::{broadcast_msg, ClientMap, DaemonOutMessage, SharedDaemonState};
 
 pub(super) fn ipc(state: &SharedDaemonState, cmd: &str) -> Result<String, String> {
     crate::comms::ipc::send_command_to_path(&state.socket_path, cmd).map_err(|e| e.to_string())
 }
 
 pub(super) fn broadcast_targets(
-    clients: &Arc<Mutex<HashMap<usize, WebSocket<TcpStream>>>>,
+    clients: &ClientMap,
     primary: &Option<String>,
     slots: &HashMap<u8, String>,
 ) {
@@ -97,7 +94,7 @@ pub(super) fn dispatch_action(
     action: &str,
     payload: Option<&Value>,
     state: &SharedDaemonState,
-    clients: &Arc<Mutex<HashMap<usize, WebSocket<TcpStream>>>>,
+    clients: &ClientMap,
 ) -> (bool, String) {
     let normalized = action.trim().to_lowercase();
     match normalized.as_str() {

@@ -1,17 +1,15 @@
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::comms::remote::ws_server;
 use crate::config;
-use crate::stt;
+use voicy_protocol::AdapterStage;
 
 use super::commands::ParsedCommand;
-use super::worker::{SttWorkerTask, WorkerState};
 use super::DaemonContext;
+
+static TTS_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn handle_client_command(
     parsed: &ParsedCommand,
@@ -68,29 +66,70 @@ pub(super) fn handle_tts_command(
             text: String,
             voice: Option<String>,
             volume: Option<f32>,
+            adapter: Option<String>,
+            #[serde(default)]
+            oneshot: bool,
+            model: Option<String>,
+            options: Option<serde_json::Value>,
         }
 
-        let (text_to_speak, voice_opt, volume_opt) =
+        let (text_to_speak, voice_opt, volume_opt, adapter_opt, oneshot, model_opt, options_opt) =
             if let Ok(parsed) = serde_json::from_str::<SpeakPayload>(json_str) {
-                (parsed.text, parsed.voice, parsed.volume)
+                (
+                    parsed.text,
+                    parsed.voice,
+                    parsed.volume,
+                    parsed.adapter,
+                    parsed.oneshot,
+                    parsed.model,
+                    parsed.options,
+                )
             } else {
-                (json_str.to_string(), None, None)
+                (json_str.to_string(), None, None, None, false, None, None)
             };
 
-        let should_route_to_phone = ctx.shared_state.route_tts_to_phone.load(Ordering::SeqCst)
+        let explicit_adapter = adapter_opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .is_some();
+        let should_route_to_phone = !explicit_adapter
+            && ctx.shared_state.route_tts_to_phone.load(Ordering::SeqCst)
             && ctx.shared_state.client_connected.load(Ordering::SeqCst);
 
         if should_route_to_phone {
+            let skip_stages = ctx.pipeline.skip_stages_for_stage(AdapterStage::TTS);
+            let preprocessed = ctx
+                .pipeline
+                .preprocess_text_for_adapter(&text_to_speak, &skip_stages);
+            let request_id = format!("tts-{}", TTS_REQ_SEQ.fetch_add(1, Ordering::Relaxed));
             ctx.ws_server
                 .broadcast(&ws_server::DaemonOutMessage::TtsPrompt {
-                    text: text_to_speak,
+                    request_id,
+                    text: preprocessed,
+                    raw_text: Some(text_to_speak),
+                    preprocessed: true,
+                    interrupt: false,
                 });
             let _ = stream.write_all(b"ok\n");
-        } else if let Some(ref tts) = ctx.tts_manager {
-            tts.enqueue_speech(text_to_speak, voice_opt, volume_opt);
-            let _ = stream.write_all(b"ok\n");
         } else {
-            let _ = stream.write_all(b"ok\n");
+            let req = crate::adapters::pipeline::SpeakRequest {
+                text: text_to_speak,
+                voice: voice_opt,
+                volume: volume_opt,
+                adapter: adapter_opt,
+                oneshot,
+                model: model_opt,
+                options: options_opt,
+            };
+            match ctx.pipeline.speak(req) {
+                Ok(()) => {
+                    let _ = stream.write_all(b"ok\n");
+                }
+                Err(e) => {
+                    let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
+                }
+            }
         }
         let _ = stream.flush();
         return;
@@ -98,14 +137,24 @@ pub(super) fn handle_tts_command(
 
     match cmd.as_str() {
         "STOP_TTS" => {
-            if let Some(ref tts) = ctx.tts_manager {
-                tts.stop_current();
+            ctx.pipeline.cancel_tts_current();
+            ctx.playback.stop_current();
+            if ctx.shared_state.route_tts_to_phone.load(Ordering::SeqCst)
+                && ctx.shared_state.client_connected.load(Ordering::SeqCst)
+            {
+                ctx.ws_server
+                    .broadcast(&ws_server::DaemonOutMessage::TtsCancel { request_id: None });
             }
             let _ = stream.write_all(b"ok\n");
         }
         "TTS_CLEAR_AND_STOP" => {
-            if let Some(ref tts) = ctx.tts_manager {
-                tts.queue_free();
+            ctx.pipeline.cancel_tts_all();
+            ctx.playback.queue_free();
+            if ctx.shared_state.route_tts_to_phone.load(Ordering::SeqCst)
+                && ctx.shared_state.client_connected.load(Ordering::SeqCst)
+            {
+                ctx.ws_server
+                    .broadcast(&ws_server::DaemonOutMessage::TtsClear {});
             }
             let _ = stream.write_all(b"ok\n");
         }
@@ -121,17 +170,30 @@ pub(super) fn handle_tts_command(
 pub(super) fn handle_model_command(
     parsed: &ParsedCommand,
     ctx: &mut DaemonContext,
-    worker: &WorkerState,
     stream: &mut std::os::unix::net::UnixStream,
 ) {
     let cmd = &parsed.base_cmd;
     if cmd == "MODEL" {
-        let mut available: Vec<_> = ctx.voicy_cfg.models.keys().cloned().collect();
+        let primary_stt = ctx
+            .adapter_manager
+            .primary_id_for_stage(AdapterStage::STT)
+            .unwrap_or_else(|| "none".to_string());
+        let mut available: Vec<String> = ctx
+            .adapter_manager
+            .list_registered()
+            .into_iter()
+            .filter(|entry| entry.stage == AdapterStage::STT)
+            .map(|entry| entry.name)
+            .collect();
         available.sort();
         let resp = format!(
-            "Active STT model: {}\nAvailable models: {}\n",
-            ctx.active_model_name,
-            available.join(", ")
+            "Active primary STT adapter: {}\nRegistered STT adapters: {}\n",
+            primary_stt,
+            if available.is_empty() {
+                "none".to_string()
+            } else {
+                available.join(", ")
+            }
         );
         let _ = stream.write_all(resp.as_bytes());
         let _ = stream.flush();
@@ -140,74 +202,11 @@ pub(super) fn handle_model_command(
 
     if cmd.starts_with("MODEL:") {
         let target_name = cmd.strip_prefix("MODEL:").unwrap_or("").trim();
-        if let Some(profile) = ctx.voicy_cfg.models.get(target_name).cloned() {
-            if let Err(missing) = stt::validate_model_files(&profile) {
-                let missing_list = missing.join(", ");
-                crate::log_warn!(
-                    "[voicy] Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.",
-                    target_name, missing_list, ctx.active_model_name
-                );
-                let msg = format!(
-                    "Model '{}' not found. Missing files: [{}]. Falling back to active model '{}'.\n",
-                    target_name, missing_list, ctx.active_model_name
-                );
-                let _ = stream.write_all(msg.as_bytes());
-                let _ = stream.flush();
-                return;
-            }
-
-            let (resp_tx, resp_rx) = mpsc::channel();
-            if let Err(e) = worker.tx.send(SttWorkerTask::ReloadModel {
-                model_name: target_name.to_string(),
-                model_profile: profile,
-                resp_tx,
-            }) {
-                let msg = format!("Error sending reload task to worker: {}\n", e);
-                let _ = stream.write_all(msg.as_bytes());
-                let _ = stream.flush();
-                return;
-            }
-
-            match resp_rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(Ok(reloaded_name)) => {
-                    ctx.active_model_name = reloaded_name.clone();
-                    ctx.voicy_cfg.active_model = reloaded_name.clone();
-                    if let Err(e) = ctx.voicy_cfg.save() {
-                        crate::log_warn!("[voicy] Warning: Failed to persist config: {}", e);
-                    }
-                    let msg = format!(
-                        "Successfully switched active STT model to '{}'.\n",
-                        reloaded_name
-                    );
-                    let _ = stream.write_all(msg.as_bytes());
-                }
-                Ok(Err(e)) => {
-                    let msg = format!(
-                        "Failed to reload model '{}': {}. Falling back to active model '{}'.\n",
-                        target_name, e, ctx.active_model_name
-                    );
-                    crate::log_warn!(
-                        "[voicy] Failed to reload model '{}': {}. Falling back to active model '{}'.",
-                        target_name, e, ctx.active_model_name
-                    );
-                    let _ = stream.write_all(msg.as_bytes());
-                }
-                Err(e) => {
-                    let msg = format!("Timeout waiting for model reload: {}\n", e);
-                    let _ = stream.write_all(msg.as_bytes());
-                }
-            }
-        } else {
-            let msg = format!(
-                "Error: Model '{}' not found in config.toml. Falling back to active model '{}'.\n",
-                target_name, ctx.active_model_name
-            );
-            crate::log_warn!(
-                "[voicy] Model '{}' not found in config.toml. Falling back to active model '{}'.",
-                target_name, ctx.active_model_name
-            );
-            let _ = stream.write_all(msg.as_bytes());
-        }
+        let msg = format!(
+            "Error: Built-in STT models were removed; cannot switch to '{}'. Configure STT models per adapter in adapters.toml and reload with ADAPTER:<name>:RELOAD.\n",
+            target_name
+        );
+        let _ = stream.write_all(msg.as_bytes());
         let _ = stream.flush();
     }
 }
@@ -329,28 +328,20 @@ pub(super) fn handle_dataset_command(
 pub(super) fn get_voice_catalog_formatted() -> String {
     let mut out = String::from("Available On-Device Voices:\n");
 
-    let voicy_cfg = config::VoicyConfig::load();
-    let asset_paths = [
-        std::env::var("HOME")
-            .ok()
-            .map(|h| PathBuf::from(h).join(&voicy_cfg.share_voices_json_path)),
-        Some(PathBuf::from(&voicy_cfg.local_voices_json_path)),
-    ];
+    let asset_paths = crate::paths::get_voices_json_paths();
 
     let mut loaded = false;
-    for path_opt in asset_paths {
-        if let Some(path) = path_opt {
-            if path.exists() {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    if let Ok(voices) = serde_json::from_str::<Vec<serde_json::Value>>(&content) {
-                        for v in voices {
-                            let name = v["name"].as_str().unwrap_or("Unknown");
-                            let desc = v["description"].as_str().unwrap_or("");
-                            out.push_str(&format!("- {}: {}\n", name, desc));
-                        }
-                        loaded = true;
-                        break;
+    for path in asset_paths {
+        if path.exists() {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(voices) = serde_json::from_str::<Vec<serde_json::Value>>(&content) {
+                    for v in voices {
+                        let name = v["name"].as_str().unwrap_or("Unknown");
+                        let desc = v["description"].as_str().unwrap_or("");
+                        out.push_str(&format!("- {}: {}\n", name, desc));
                     }
+                    loaded = true;
+                    break;
                 }
             }
         }

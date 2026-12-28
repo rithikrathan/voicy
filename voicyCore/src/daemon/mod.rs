@@ -2,14 +2,16 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::adapters::interface;
+use crate::adapters::pipeline::PipelineRouter;
 use crate::comms::ipc;
 use crate::comms::remote::ws_server;
 use crate::config;
 use crate::host::{sink, TargetState};
-use crate::stt::{self, audio};
-use crate::tts;
+use crate::stt::audio;
+use crate::tts::playback::PlaybackService;
 
 mod commands;
 mod handlers;
@@ -17,8 +19,8 @@ mod recording;
 mod worker;
 
 use commands::{
-    handle_calibrate_command, handle_recording_command, handle_status_command,
-    handle_target_command, parse_command,
+    handle_adapter_command, handle_calibrate_command, handle_recording_command,
+    handle_status_command, handle_target_command, handle_test_command, parse_command,
 };
 use handlers::{
     handle_client_command, handle_dataset_command, handle_model_command, handle_tts_command,
@@ -30,97 +32,31 @@ use worker::{start_stt_worker, SttWorkerTask, WorkerState};
 // Internal Types
 // =============================================================================
 
+#[derive(Clone)]
 pub(super) struct DaemonContext {
     pub(super) voicy_cfg: config::VoicyConfig,
-    pub(super) active_model_name: String,
-    #[allow(dead_code)]
-    pub(super) model_profile: config::ModelProfile,
     pub(super) dataset_settings: Arc<Mutex<config::DatasetSettings>>,
     pub(super) active_target: Arc<Mutex<Option<String>>>,
     pub(super) shared_state: Arc<ws_server::SharedDaemonState>,
     pub(super) ws_server: ws_server::WsServer,
-    pub(super) tts_manager: Option<Arc<dyn tts::TtsEngine>>,
+    pub(super) playback: PlaybackService,
+    pub(super) adapter_manager: crate::adapters::manager::AdapterManager,
+    pub(super) pipeline: Arc<PipelineRouter>,
 }
 
 // =============================================================================
 // Daemon Initialization
 // =============================================================================
 
-fn load_daemon_config(
-    custom_model_dir: Option<PathBuf>,
-) -> (config::VoicyConfig, String, config::ModelProfile) {
+fn load_daemon_config(custom_model_dir: Option<PathBuf>) -> config::VoicyConfig {
     let voicy_cfg = config::VoicyConfig::load();
-    if voicy_cfg.active_model.is_empty() || voicy_cfg.models.is_empty() {
-        crate::log_error!(
-            "[voicy] Fatal: No STT model configured. Please configure an active model and model profiles in config.toml"
-        );
-        std::process::exit(1);
-    }
-
-    let (model_name, mut model_profile) = match voicy_cfg.get_active_model_profile() {
-        Some((name, prof)) => (name, prof),
-        None => {
-            crate::log_error!(
-                "[voicy] Fatal: Active model '{}' is not defined in config.toml.",
-                voicy_cfg.active_model
-            );
-            std::process::exit(1);
-        }
-    };
-
     if let Some(dir) = custom_model_dir {
-        crate::log_info!(
-            "[voicy] Overriding model directory with CLI flag: {}",
+        crate::log_warn!(
+            "[voicy] Ignoring --model-dir ({}) in adapter-only mode; configure STT models per adapter in adapters.toml.",
             dir.display()
         );
-        model_profile.path = dir;
     }
-
-    if let Err(missing) = stt::validate_model_files(&model_profile) {
-        crate::log_error!(
-            "[voicy] Fatal: Active model '{}' validation failed. Missing files:",
-            model_name
-        );
-        for item in &missing {
-            crate::log_error!("  - {}", item);
-        }
-        std::process::exit(1);
-    }
-
-    crate::log_info!("[voicy] Active model selected: '{}'", model_name);
-    (voicy_cfg, model_name, model_profile)
-}
-
-fn initialize_tts(voicy_cfg: &config::VoicyConfig) -> Option<Arc<dyn tts::TtsEngine>> {
-    if voicy_cfg.tts.enabled && voicy_cfg.tts.model_dir.exists() {
-        crate::log_info!(
-            "[voicy] Initializing local {} TTS engine from {}...",
-            voicy_cfg.tts.engine,
-            voicy_cfg.tts.model_dir.display()
-        );
-        match tts::create_engine(&voicy_cfg.tts.engine, &voicy_cfg.tts.model_dir) {
-            Ok(mgr) => {
-                mgr.set_default_voice(&voicy_cfg.tts.default_voice);
-                crate::log_info!(
-                    "[voicy] TTS initialized successfully with default voice '{}'!",
-                    voicy_cfg.tts.default_voice
-                );
-                Some(mgr)
-            }
-            Err(e) => {
-                crate::log_warn!("[voicy] Warning: Failed to initialize Phonon TTS: {}", e);
-                None
-            }
-        }
-    } else {
-        if !voicy_cfg.tts.model_dir.exists() {
-            crate::log_info!(
-                "[voicy] Phonon TTS model not found at {}. TTS disabled.",
-                voicy_cfg.tts.model_dir.display()
-            );
-        }
-        None
-    }
+    voicy_cfg
 }
 
 // =============================================================================
@@ -129,13 +65,14 @@ fn initialize_tts(voicy_cfg: &config::VoicyConfig) -> Option<Arc<dyn tts::TtsEng
 
 pub fn run_daemon(
     custom_model_dir: Option<PathBuf>,
-    socket_path: PathBuf,
+    voicy_socket_path: PathBuf,
+    adapter_socket_path: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // <c1:1>
     crate::log_info!("[voicy] Starting daemon with chunked STT & live dictation router...");
 
     // 1. Load Configuration, config.toml
-    let (voicy_cfg, active_model_name, model_profile) = load_daemon_config(custom_model_dir);
+    let voicy_cfg = load_daemon_config(custom_model_dir);
     let dataset_settings = Arc::new(Mutex::new(voicy_cfg.dataset.clone()));
 
     // 2. Worker Channel & State
@@ -156,6 +93,7 @@ pub fn run_daemon(
     let initial_target_state = TargetState::load();
     let active_target = Arc::new(Mutex::new(initial_target_state.target));
 
+    let pipeline_slot: Arc<OnceLock<Arc<PipelineRouter>>> = Arc::new(OnceLock::new());
     let shared_state = Arc::new(ws_server::SharedDaemonState {
         client_mode_enabled: AtomicBool::new(false),
         client_connected: AtomicBool::new(false),
@@ -165,7 +103,11 @@ pub fn run_daemon(
         active_target: Arc::clone(&active_target),
         is_typing: Arc::clone(&is_typing),
         log_file: voicy_cfg.dataset.log_file.clone(),
-        socket_path: socket_path.clone(),
+        socket_path: voicy_socket_path.clone(),
+        ws_auth_token: voicy_cfg.ws_auth_token.clone(),
+        dataset_audio_dir: voicy_cfg.dataset.audio_dir.clone(),
+        pipeline: Arc::clone(&pipeline_slot),
+        dataset_commit_lock: Arc::new(Mutex::new(())),
     });
 
     let ws_port = voicy_cfg.ws_port;
@@ -173,13 +115,44 @@ pub fn run_daemon(
     if let Err(e) = ws_server_instance.start(ws_port) {
         crate::log_warn!(
             "[voicy] Warning: Failed to start WebSocket server on port {}: {}",
-            ws_port, e
+            ws_port,
+            e
         );
     }
 
+    crate::log_info!("[voicy] Initializing audio recorder with arithmetic chunker...");
+    let mut recorder = audio::AudioRecorder::new(voicy_cfg.audio.silence_threshold)?;
+
+    // 4. Initialize shared playback service
+    let playback = PlaybackService::new();
+
+    // start adapters and control sockets
+    let voicy_socket_listener = ipc::connect_or_clean(&voicy_socket_path)?;
+    let adapter_socket_listener = ipc::connect_or_clean(&adapter_socket_path)?;
+
+    crate::log_info!(
+        "[voicy] Control socket listening on: {}",
+        voicy_socket_path.display()
+    );
+
+    crate::log_info!(
+        "[voicy] Adapter socket listening on: {}",
+        adapter_socket_path.display()
+    );
+
+    let adapter_manager = interface::AdapterManager::new(adapter_socket_listener);
+    adapter_manager.start_idle_watchdog();
+    let adapters_cfg = crate::adapters::adapter_config::AdaptersConfig::load();
+    adapter_manager.register_entries(adapters_cfg.adapters);
+    adapter_manager.spawn_primaries();
+    let pipeline = Arc::new(PipelineRouter::new(
+        adapter_manager.clone(),
+        playback.clone(),
+    ));
+    let _ = pipeline_slot.set(Arc::clone(&pipeline));
+
     let log_file = voicy_cfg.dataset.log_file.clone();
     let _worker_handle = start_stt_worker(
-        model_profile.clone(),
         voicy_cfg.audio.clone(),
         rx,
         Arc::clone(&is_transcribing),
@@ -188,47 +161,42 @@ pub fn run_daemon(
         Arc::clone(&active_target),
         log_file,
         Arc::clone(&dataset_settings),
+        Arc::clone(&pipeline),
     );
 
-    crate::log_info!("[voicy] Initializing audio recorder with arithmetic chunker...");
-    let mut recorder = audio::AudioRecorder::new(voicy_cfg.audio.silence_threshold)?;
-
-    // 4. Initialize TTS Engine
-    let tts_manager = initialize_tts(&voicy_cfg);
-
-    let listener = ipc::connect_or_clean(&socket_path)?;
-    crate::log_info!(
-        "[voicy] Control socket listening on: {}",
-        socket_path.display()
-    );
-
-    let sock_for_cleanup = socket_path.clone();
+    let voicy_sock_for_cleanup = voicy_socket_path.clone();
+    let adapter_sock_for_cleanup = adapter_socket_path.clone();
+    let adapter_manager_for_cleanup = adapter_manager.clone();
     let running = Arc::new(AtomicBool::new(true));
     let r = running.clone();
 
+    //INFO: CLEANUP IS THERE A WAY TO MAKE THE CLEANUP SCRITP A FILE
     ctrlc::set_handler(move || {
         crate::log_info!("\n[voicy] Received termination signal. Cleaning up...");
+        adapter_manager_for_cleanup.halt_all();
         sink::resume_media();
-        let _ = std::fs::remove_file(&sock_for_cleanup);
+        let _ = std::fs::remove_file(&voicy_sock_for_cleanup);
+        let _ = std::fs::remove_file(&adapter_sock_for_cleanup);
         r.store(false, Ordering::SeqCst);
         std::process::exit(0);
     })?;
 
-    listener.set_nonblocking(false)?;
+    voicy_socket_listener.set_nonblocking(false)?;
 
     let mut recording_state = RecordingState::new();
     let mut ctx = DaemonContext {
         voicy_cfg,
-        active_model_name,
-        model_profile,
         dataset_settings,
         active_target,
         shared_state,
         ws_server: ws_server_instance,
-        tts_manager,
+        playback,
+        adapter_manager: adapter_manager.clone(),
+        pipeline,
     };
 
-    for stream in listener.incoming() {
+    // voicy socket listenning and handline
+    for stream in voicy_socket_listener.incoming() {
         if !running.load(Ordering::SeqCst) {
             break;
         }
@@ -236,7 +204,7 @@ pub fn run_daemon(
         let mut stream = match stream {
             Ok(s) => s,
             Err(e) => {
-                crate::log_warn!("[voicy] Incoming connection error: {}", e);
+                crate::log_warn!("[voicy] Incoming voicy socket connection error: {}", e);
                 continue;
             }
         };
@@ -246,7 +214,16 @@ pub fn run_daemon(
         if reader.read_line(&mut line).is_err() {
             continue;
         }
-        drop(reader);
+
+        // <question:20> this is a test
+        if line.starts_with("TEST:") {
+            let manager = adapter_manager.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                handle_test_command(&line, &manager, &mut stream);
+            });
+            continue;
+        }
 
         if line.trim() == "LOG_STREAM" {
             let rx = crate::utils::logger::subscribe();
@@ -300,15 +277,23 @@ pub fn run_daemon(
             continue;
         }
 
-        if base_cmd.starts_with("SPEAK:")
-            || matches!(base_cmd, "STOP_TTS" | "TTS_CLEAR_AND_STOP" | "LIST_VOICES")
-        {
+        if base_cmd.starts_with("SPEAK:") {
+            let ctx_clone = ctx.clone();
+            let parsed_clone = parsed.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                handle_tts_command(&parsed_clone, &ctx_clone, &mut stream);
+            });
+            continue;
+        }
+
+        if matches!(base_cmd, "STOP_TTS" | "TTS_CLEAR_AND_STOP" | "LIST_VOICES") {
             handle_tts_command(&parsed, &ctx, &mut stream);
             continue;
         }
 
         if base_cmd == "MODEL" || base_cmd.starts_with("MODEL:") {
-            handle_model_command(&parsed, &mut ctx, &worker, &mut stream);
+            handle_model_command(&parsed, &mut ctx, &mut stream);
             continue;
         }
 
@@ -322,12 +307,24 @@ pub fn run_daemon(
             continue;
         }
 
+        // ADAPTER:* - inspect and control adapters through the manager
+        if parsed.base_cmd.to_ascii_uppercase().starts_with("ADAPTER:") {
+            let manager = adapter_manager.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                handle_adapter_command(&parsed, &manager, &mut stream);
+            });
+            continue;
+        }
+
         crate::log_warn!("[voicy] Unknown command received: {}", base_cmd);
         let _ = stream.write_all(b"unknown command\n");
         let _ = stream.flush();
     }
 
+    adapter_manager.halt_all();
     sink::force_resume_media();
-    let _ = std::fs::remove_file(&socket_path);
+    let _ = std::fs::remove_file(&voicy_socket_path);
+    let _ = std::fs::remove_file(&adapter_socket_path);
     Ok(())
 }

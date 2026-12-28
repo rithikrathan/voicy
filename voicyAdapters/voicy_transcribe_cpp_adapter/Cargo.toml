@@ -1,0 +1,18 @@
+[package]
+name = "voicy_transcribe_cpp_adapter"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+native = ["dep:transcribe-cpp"]
+vulkan = ["native", "transcribe-cpp/vulkan"]
+cuda = ["native", "transcribe-cpp/cuda"]
+metal = ["native", "transcribe-cpp/metal"]
+openmp = ["native", "transcribe-cpp/openmp"]
+
+[dependencies]
+voicy_protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+transcribe-cpp = { workspace = true, optional = true }

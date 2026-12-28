@@ -1,7 +1,3 @@
-// TODO: Ambient Noise Floor Auto-Calibration — on daemon startup, manual "voicy calibrate" command or mic
-// activation, sample 200-500ms of ambient room audio to dynamically calibrate
-// `silence_threshold`.
-
 // NOTE: the pipeline is this for the future, arithmetic chunking output > VAD for realtime asr
 // #  3 ways, only arithmetic, only vad or both
 //      - only arithmetic : current way where it just chunks based on rms energy shii

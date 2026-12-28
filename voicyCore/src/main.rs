@@ -1,3 +1,4 @@
+pub mod adapters;
 pub mod comms;
 pub mod config;
 pub mod daemon;
@@ -33,6 +34,46 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum TestCommand {
+    Ping {
+        #[arg(long)]
+        name: Option<String>,
+    },
+    Close,
+    Speak {
+        /// Text to speak
+        text: String,
+        /// Route directly to a specific TTS adapter
+        #[arg(long)]
+        adapter: Option<String>,
+        /// Spawn the target adapter in one-shot mode
+        #[arg(long)]
+        oneshot: bool,
+        /// Optional voice name
+        #[arg(long)]
+        voice: Option<String>,
+        /// Optional model name
+        #[arg(long)]
+        model: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AdapterAction {
+    /// Restart the adapter subprocess (halt and respawn it)
+    Reload,
+    /// List all registered and active adapters
+    List,
+    /// Start an adapter
+    Start {
+        #[arg(long)]
+        oneshot: bool,
+    },
+    /// Stop an adapter
+    Stop,
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Start the background daemon
     Daemon {
@@ -43,6 +84,19 @@ enum Commands {
 
     /// Run the Model Context Protocol (stdio JSON-RPC) server for agents
     Mcp,
+    // i want commands voicy test ping, and voicy test close to test the adapter and the daemon
+    Test {
+        #[command(subcommand)]
+        command: TestCommand,
+    },
+
+    /// Manage adapter subprocesses (e.g. restart one by name)
+    Adapter {
+        /// Adapter name/ID to control (or 'reload-config')
+        name: String,
+        #[command(subcommand)]
+        action: Option<AdapterAction>,
+    },
 
     /// Stream live daemon logs to stdout or append to a file
     Log {
@@ -127,8 +181,14 @@ enum Commands {
         /// Playback volume (0.0 to 1.0)
         #[arg(long)]
         volume: Option<f32>,
+        /// Route directly to a specific TTS adapter
+        #[arg(long)]
+        adapter: Option<String>,
+        /// Spawn the target adapter in one-shot mode
+        #[arg(long)]
+        oneshot: bool,
     },
-    /// Speak text using local on-device TTS (Phonon) - alias for voicy tts <text>
+    /// Speak text using the active TTS adapter - alias for voicy tts <text>
     Speak {
         /// Text to speak
         text: String,
@@ -138,6 +198,12 @@ enum Commands {
         /// Playback volume (0.0 to 1.0)
         #[arg(long)]
         volume: Option<f32>,
+        /// Route directly to a specific TTS adapter
+        #[arg(long)]
+        adapter: Option<String>,
+        /// Spawn the target adapter in one-shot mode
+        #[arg(long)]
+        oneshot: bool,
     },
     /// Stop ongoing TTS speech immediately
     StopTts,
@@ -174,11 +240,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Daemon { model_dir } => {
             let socket_path = paths::get_socket_path();
-            daemon::run_daemon(model_dir, socket_path)?;
+            let adapter_path = paths::get_adapter_path();
+            daemon::run_daemon(model_dir, socket_path, adapter_path)?;
         }
         Commands::Mcp => {
             mcp::run()?;
         }
+
+        Commands::Test { command } => match command {
+            TestCommand::Speak {
+                text,
+                adapter,
+                oneshot,
+                voice,
+                model,
+            } => {
+                send_speak_command(text, voice, None, adapter, oneshot, model);
+            }
+            other => {
+                let cmd = match other {
+                    TestCommand::Ping { name } => match name {
+                        Some(n) if !n.trim().is_empty() => format!("TEST:PING:{}", n.trim()),
+                        _ => "TEST:PING".to_string(),
+                    },
+                    TestCommand::Close => "TEST:CLOSE".to_string(),
+                    TestCommand::Speak { .. } => unreachable!(),
+                };
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("Daemon response: {}", resp.trim());
+                }
+            }
+        },
+
+        Commands::Adapter { name, action } => match action {
+            Some(AdapterAction::Reload) => {
+                let cmd = format!("ADAPTER:{}:RELOAD", name.trim());
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("{}", resp.trim());
+                }
+            }
+            Some(AdapterAction::List) => {
+                let cmd = "ADAPTER:LIST".to_string();
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("{}", resp.trim());
+                }
+            }
+            Some(AdapterAction::Start { oneshot }) => {
+                let mode = if oneshot { "ONESHOT" } else { "AUXILIARY" };
+                let cmd = format!("ADAPTER:{}:START:{}", name.trim(), mode);
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("{}", resp.trim());
+                }
+            }
+            Some(AdapterAction::Stop) => {
+                let cmd = format!("ADAPTER:{}:STOP", name.trim());
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("{}", resp.trim());
+                }
+            }
+            None if name.trim().eq_ignore_ascii_case("reload-config") => {
+                if let Some(resp) = send_daemon_command("ADAPTER:RELOAD_CONFIG") {
+                    println!("{}", resp.trim());
+                }
+            }
+            None if name.trim().eq_ignore_ascii_case("list") => {
+                let cmd = "ADAPTER:LIST".to_string();
+                if let Some(resp) = send_daemon_command(&cmd) {
+                    println!("{}", resp.trim());
+                }
+            }
+            None => {
+                eprintln!("Usage: voicy adapter <name> reload | voicy adapter reload-config");
+            }
+        },
+
         Commands::Log {
             file,
             head,
@@ -334,13 +469,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             queue_free,
             voice,
             volume,
+            adapter,
+            oneshot,
         } => {
             if queue_free {
                 send_daemon_ok("TTS_CLEAR_AND_STOP");
             } else if stop {
                 send_daemon_ok("STOP_TTS");
             } else if let Some(t) = text {
-                send_speak_command(t, voice, volume);
+                send_speak_command(t, voice, volume, adapter, oneshot, None);
             } else {
                 eprintln!("Error: Please provide text to speak, or use --stop or --queue-free");
             }
@@ -349,8 +486,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             text,
             voice,
             volume,
+            adapter,
+            oneshot,
         } => {
-            send_speak_command(text, voice, volume);
+            send_speak_command(text, voice, volume, adapter, oneshot, None);
         }
         Commands::StopTts => {
             send_daemon_ok("STOP_TTS");
@@ -597,12 +736,24 @@ fn build_recording_command(action: &str, dictate: bool, btw: bool, slot: Option<
     cmd
 }
 
-fn send_speak_command(text: String, voice: Option<String>, volume: Option<f32>) {
-    let payload = serde_json::json!({
+fn send_speak_command(
+    text: String,
+    voice: Option<String>,
+    volume: Option<f32>,
+    adapter: Option<String>,
+    oneshot: bool,
+    model: Option<String>,
+) {
+    let mut payload = serde_json::json!({
         "text": text,
         "voice": voice,
         "volume": volume,
+        "adapter": adapter,
+        "oneshot": oneshot,
     });
+    if let Some(m) = model {
+        payload["model"] = serde_json::Value::String(m);
+    }
     send_daemon_ok(&format!("SPEAK:{}", payload));
 }
 

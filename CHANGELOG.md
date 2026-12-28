@@ -9,6 +9,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Shared Adapter Protocol & Helpers (`voicyProtocol`)**:
+  - Workspace `voicy_protocol` crate defining `Adapter`, `AdapterStage`, `AdapterState`, `AdapterMode`, `SampleFormat`, `AudioFrame`, `CoreMsg`, and `AdapterMsg` over binary v1 framing (18-byte little-endian header starting with `VP`, `MAX_PAYLOAD_LEN` 16 MiB).
+  - Added `voicyProtocol/src/helpers.rs` (re-exported from `lib.rs`, zero new dependencies): `get_runtime_dir()`, `adapter_socket_path()`, `adapter_id()`, `parse_stage_str()`, `parse_adapter_stage()`, `connect_adapter_socket()`, `decode_pcm_mono_f32()`, `decode_pcm_mono_i16()`, `encode_mono_i16_le_bytes()`, `encode_mono_i16_wav()`, `parse_wav_header()`, `align_i16_chunk()`, `flush_i16_carry()`, `make_multipart_boundary()`, `build_multipart_wav()`, and `read_tagged_frame_le()`.
+  - Inline protocol unit tests cover framing, roundtrips, error rejection, stage modes, runtime helpers, PCM/WAV, multipart boundaries, and client socket connections.
+- **Adapter Lifecycle Manager & Pipeline (`voicyCore/src/adapters/`)**:
+  - `AdapterManager` spawns adapter subprocesses, performs `Hello`/`Init` handshakes, validates `AdapterState` transitions, queues requests while `BUSY`, auto-resumes from `SUSPEND`, enforces idle timeouts (50 s default) and restart limits (3 default), and captures prefixed crash tails.
+  - Added `PipelineRouter` (`pipeline.rs`) for cross-stage Listen (STT) and Speak (TTS) orchestration and TOML configuration (`adapter_config.rs`).
+- **Adapter Catalog (`voicyAdapters/*`)**:
+  - Added 10 new adapters:
+    - Cloud/API (multi-stage via `--stage` or `VOICY_ADAPTER_STAGE`): `voicy_openai_compat_adapter` (`STT`, `TTS`, `TextPreprocess`, `TextPostprocess`), `voicy_deepgram_adapter` (`STT`, `TTS`), and `voicy_elevenlabs_adapter` (`STT`, `TTS`).
+    - Python-worker local adapters: `voicy_kokoro_tts_adapter`, `voicy_nano_edge_tts_adapter`, `voicy_sanotts_adapter`, `voicy_supertonic_tts_adapter`, and `voicy_vosk_stt_adapter`.
+    - Heavy/native local adapters: `voicy_zonos3_tts_adapter` (`server`/`cli` modes) and `voicy_transcribe_cpp_adapter` (optional `--features native` ggml bindings).
+  - Existing core adapters: `template`, `voicy_whisper_onnx_adapter`, `voicy_phonon_tts_adapter`, `voicy_edge_tts_adapter`, `voicy_audio_pre_adapter`, `voicy_audio_post_adapter`, `voicy_text_pre_adapter`, `voicy_text_post_adapter`, and `voicy_dispatch_adapter`.
+- **Adapter Control CLI, Documentation & Audit**:
+  - Added `voicy adapter <name> reload` (`ADAPTER:<name>:RELOAD`), `voicy adapter list`, `voicy test ping`, `voicy test close`, and dedicated `$XDG_RUNTIME_DIR/voicyAdapter.sock`.
+  - Added `docs/adapters/` guides, `docs/adapters/adapters.example.toml`, and `docs/bloat_audit.md`.
+
+### Changed
+- **Workspace Layout & Standardization**:
+  - Relocated core crate to `voicyCore/`, shared framing/helpers to `voicyProtocol/`, standalone adapter binaries to `voicyAdapters/`, and remote client to `voicyRemote/`.
+  - Standardized all four Python TTS workers (`kokoro`, `nano_edge`, `sanotts`, `supertonic`) on little-endian `<I` length-prefixed `tag(1B) + len_le(4B) + payload` framing.
+  - Refactored all 10 new adapters onto `voicy_protocol::helpers` with reader/writer socket splits, per-request cancellation tokens, and lock-free subprocess `kill()`/`wait()` on `Cancel`, `Suspend`, and `Halt`.
+  - Refreshed `README.md`, `AGENT.md`, `install.sh`, and `docs/adapters/*` to match actual configuration schemas and CLI behavior.
+
+### Fixed
+- **Adapter Socket Ownership**: Converted `voicy_openai_compat_adapter`, `voicy_deepgram_adapter`, `voicy_sanotts_adapter`, `voicy_zonos3_tts_adapter`, and `voicy_transcribe_cpp_adapter` from `remove_file` + `UnixListener::bind` to `connect_adapter_socket()`, and removed the `fs::remove_file` call before connect in `voicy_supertonic_tts_adapter`.
+- **Adapter Concurrency & Protocol Bugs**:
+  - `voicy_openai_compat_adapter`: handled `Cancel`/`Suspend` out-of-band without queuing behind blocking HTTP calls, eliminated invalid `BUSY -> SUSPEND` transition, and fixed streaming WAV header reads spanning multiple TCP chunks.
+  - `voicy_deepgram_adapter`: fixed premature `FLAG_STREAM_END` on short TCP reads and moved HTTP calls off the socket reader thread.
+  - `voicy_elevenlabs_adapter`, `voicy_nano_edge_tts_adapter`, `voicy_supertonic_tts_adapter`: fixed hardcoded `Pong` names and duplicate `Error`+`IDLE` emissions on `Cancel`.
+  - `voicy_nano_edge_tts_adapter`: honored `python_bin` and `speed` settings, reported worker read errors, and fixed temp-file collisions in tests.
+  - `voicy_sanotts_adapter` & `voicy_supertonic_tts_adapter`: moved synthesis off the reader thread, propagated worker `sample_rate` from `load`/`E` frames, passed configured `voice`/`lang`/`speed`/`steps` in `supertonic`, and reused loaded workers instead of reloading on every request.
+  - `voicy_vosk_stt_adapter`: released worker mutex across blocking I/O and stopped overwriting `SUSPEND` with `IDLE`.
+  - `voicy_kokoro_tts_adapter`: eliminated socket and context deadlocks, removed `unsafe fn libc_dup`, and migrated worker framing from `>I` to `<I`.
+  - `voicy_zonos3_tts_adapter`: moved server/CLI synthesis off the reader thread and fixed dead preload check before `Init`.
+  - `voicy_transcribe_cpp_adapter`: removed dead worker thread, kept `SUSPEND` state while dropping model handles, passed full `Init` config for `meta.model` overrides, fixed `--features native` types (`meta: None`, `flags: FLAG_STREAM_END`), and cleared compiler warnings.
+- **Core IPC & Pipeline Leaks (`voicyCore`)**:
+  - Handled `TARGET:CLR_PRIMARY` and `TARGET:CLR_SLOT` in `voicyCore/src/daemon/commands.rs` so `voicy target clear [slot]` clears targets instead of setting literal `"CLR_PRIMARY"` / `"CLR_SLOT"`.
+  - Exposed `AdapterManager::remove_pending` (`pub(crate)`) and called it after `cancel_request` on timeout/cancel in `voicyCore/src/adapters/pipeline.rs`.
+
 ---
 
 ## [1.0.0] - 2026-12-14

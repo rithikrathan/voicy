@@ -3,40 +3,53 @@ import {
   Activity,
   Check,
   Database,
-  Mic,
   Play,
   RefreshCw,
   Search,
   Star,
+  UploadCloud,
   Volume2,
 } from 'lucide-react';
 import {
-  FAVORITE_VOICES,
+  STORAGE_KEYS,
+  type AndroidVoiceInfo,
   type DaemonStatusFull,
-  type ModelsSnapshot,
-  type VoiceCatalogEntry,
 } from '../types/voicy';
+import type {
+  DatasetDumpProgress,
+  DatasetDumpSummary,
+  DatasetStats,
+} from '../services/LocalDatasetService';
 
 export interface DaemonSettingsSectionProps {
   connected: boolean;
   statusFull: DaemonStatusFull | null;
-  modelsSnapshot: ModelsSnapshot | null;
-  isSwitchingModel: boolean;
-  voices: VoiceCatalogEntry[];
+  voices: AndroidVoiceInfo[];
   activeVoice: string;
   onSelectVoice: (voice: string) => void;
+  onRefreshVoices: () => void;
   onTestVoice: () => void;
   onRefreshStatus: () => void;
-  onSelectModel: (name: string) => void;
   sttAvailable: boolean;
   ttsEngineLabel: string;
-  onToggleDatasetAudio: (enabled: boolean) => void;
-  onToggleDatasetText: (enabled: boolean) => void;
-  useAndroidTts?: boolean;
+  localDatasetEnabled: boolean;
+  onToggleLocalDataset: (enabled: boolean) => void;
+  datasetStats: DatasetStats;
+  onRefreshDatasetStats: () => void;
+  onDumpDataset: () => void;
+  isDumping: boolean;
+  dumpProgress: DatasetDumpProgress | null;
+  lastDumpSummary: DatasetDumpSummary | null;
 }
 
 const formatMb = (value?: number): string =>
   typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(1)} MB` : '—';
+
+const formatBytes = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+};
 
 const formatState = (state: string): string => {
   if (!state) return 'unknown';
@@ -88,71 +101,40 @@ function TelemetryRow({
   );
 }
 
-function DatasetToggle({
-  enabled,
-  connected,
-  label,
-  onToggle,
-}: {
-  enabled: boolean;
-  connected: boolean;
-  label: string;
-  onToggle: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={enabled}
-      aria-label={label}
-      disabled={!connected}
-      onClick={onToggle}
-      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors ${
-        enabled
-          ? 'border-red-500/60 bg-red-600'
-          : 'border-white/[0.12] bg-zinc-800'
-      } ${!connected ? 'cursor-not-allowed opacity-50' : ''}`}
-    >
-      <span
-        className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
-          enabled ? 'translate-x-6' : 'translate-x-1'
-        }`}
-      />
-    </button>
-  );
-}
-
 export function DaemonSettingsSection({
   connected,
   statusFull,
-  modelsSnapshot: _modelsSnapshot,
-  isSwitchingModel: _isSwitchingModel,
   voices,
   activeVoice,
-  sttAvailable,
-  ttsEngineLabel,
   onSelectVoice,
+  onRefreshVoices,
   onTestVoice,
   onRefreshStatus,
-  onSelectModel: _onSelectModel,
-  onToggleDatasetAudio,
-  onToggleDatasetText,
-  useAndroidTts: _useAndroidTts = false,
+  sttAvailable,
+  ttsEngineLabel,
+  localDatasetEnabled,
+  onToggleLocalDataset,
+  datasetStats,
+  onRefreshDatasetStats,
+  onDumpDataset,
+  isDumping,
+  dumpProgress,
+  lastDumpSummary,
 }: DaemonSettingsSectionProps) {
   const [voiceQuery, setVoiceQuery] = useState('');
   const [showAllVoices, setShowAllVoices] = useState(false);
   const [isVoicePickerOpen, setIsVoicePickerOpen] = useState(false);
   const [favoriteNames, setFavoriteNames] = useState<string[]>(() => {
     try {
-      const saved = localStorage.getItem('voicy_favorite_voices');
+      const saved = localStorage.getItem(STORAGE_KEYS.favAndroidVoices);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) return parsed.filter((v): v is string => typeof v === 'string');
       }
     } catch {
       // ignore storage errors
     }
-    return [...FAVORITE_VOICES];
+    return [];
   });
 
   const favoriteSet = useMemo(() => {
@@ -165,7 +147,7 @@ export function DaemonSettingsSection({
     setFavoriteNames((prev) => {
       const next = prev.includes(name) ? prev.filter((v) => v !== name) : [...prev, name];
       try {
-        localStorage.setItem('voicy_favorite_voices', JSON.stringify(next));
+        localStorage.setItem(STORAGE_KEYS.favAndroidVoices, JSON.stringify(next));
       } catch {
         // ignore storage errors
       }
@@ -173,37 +155,31 @@ export function DaemonSettingsSection({
     });
   };
 
-  const catalog = useMemo<VoiceCatalogEntry[]>(() => {
-    if (voices.length > 0) return voices;
-    return FAVORITE_VOICES.map((name) => ({ name, description: 'Bundled default voice' }));
-  }, [voices]);
-
   const query = voiceQuery.trim().toLowerCase();
   const matchingVoices = useMemo(() => {
     if (!query) return null;
-    return catalog.filter(
+    return voices.filter(
       (voice) =>
-        voice.name.toLowerCase().includes(query) || voice.description.toLowerCase().includes(query),
+        voice.name.toLowerCase().includes(query) ||
+        voice.locale.toLowerCase().includes(query) ||
+        voice.description.toLowerCase().includes(query),
     );
-  }, [catalog, query]);
+  }, [voices, query]);
 
   const favoriteVoices = useMemo(() => {
-    const favorites = catalog.filter((voice) => favoriteSet.has(voice.name));
-    const withActive = favorites.some((voice) => voice.name === activeVoice)
-      ? favorites
-      : [{ name: activeVoice, description: 'Currently selected voice' }, ...favorites];
-    return withActive.length > 0 ? withActive : catalog;
-  }, [catalog, activeVoice, favoriteSet]);
+    const favs = voices.filter((voice) => favoriteSet.has(voice.name));
+    return favs.length > 0 ? favs : voices;
+  }, [voices, favoriteSet]);
 
-  const visibleVoices = matchingVoices ?? (showAllVoices ? catalog : favoriteVoices);
+  const visibleVoices = matchingVoices ?? (showAllVoices ? voices : favoriteVoices);
 
-  const dataset = statusFull?.dataset;
-  const audioEnabled = dataset?.audio_enabled ?? false;
-  const textEnabled = dataset?.text_enabled ?? false;
   const memory = statusFull?.memory;
-
   const favoritesSelected = !showAllVoices && !query;
   const allSelected = showAllVoices || Boolean(query);
+  const progressPct =
+    dumpProgress && dumpProgress.totalBytes > 0
+      ? Math.min(100, Math.round((dumpProgress.sentBytes / dumpProgress.totalBytes) * 100))
+      : 0;
 
   return (
     <div className="space-y-6">
@@ -249,12 +225,12 @@ export function DaemonSettingsSection({
           />
           <TelemetryRow
             label="Phone STT"
-            value={sttAvailable ? 'Whisper ONNX' : 'Unavailable'}
+            value={sttAvailable ? 'Android SpeechRecognizer' : 'Unavailable'}
             tone={sttAvailable ? 'text-emerald-400' : 'text-amber-400'}
           />
           <TelemetryRow
             label="Phone TTS"
-            value={`${ttsEngineLabel} · ${activeVoice}`}
+            value={`${ttsEngineLabel} · ${activeVoice || 'System default'}`}
             tone="text-emerald-400"
           />
           <TelemetryRow
@@ -277,63 +253,133 @@ export function DaemonSettingsSection({
           {memory && (
             <TelemetryRow
               label="Memory"
-              value={`RSS ${formatMb(memory.process_rss_mb)} · STT ${formatMb(memory.stt_model_memory_mb)}`}
+              value={`RSS ${formatMb(memory.process_rss_mb)}`}
               tone="text-zinc-400"
             />
           )}
         </div>
       </section>
 
-      {/* Datasets */}
+      {/* Local Dataset */}
       <section className="space-y-3">
-        <SectionHeader icon={<Database size={15} />} title="Datasets" />
+        <SectionHeader
+          icon={<Database size={15} />}
+          title="Local Dataset"
+          aside={
+            <button
+              type="button"
+              onClick={onRefreshDatasetStats}
+              aria-label="Refresh dataset stats"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-black px-3 text-xs font-medium text-zinc-300 transition voicy-control hover:border-zinc-600 hover:text-white active:scale-95"
+            >
+              <RefreshCw size={13} />
+              <span>Refresh</span>
+            </button>
+          }
+        />
 
         <div className="voicy-surface space-y-3 rounded-2xl p-4">
           <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0 space-y-0.5">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
-                <Mic size={14} className="shrink-0 text-zinc-400" />
-                <span>Audio</span>
-              </div>
-              <div className="break-all text-[11px] font-mono text-zinc-500">
-                {dataset?.audio_dir || '—'}
-              </div>
-            </div>
-            <DatasetToggle
-              enabled={audioEnabled}
-              connected={connected}
-              label="Toggle audio dataset"
-              onToggle={() => onToggleDatasetAudio(!audioEnabled)}
-            />
+            <span className="text-xs font-medium text-zinc-200">Collect Locally</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={localDatasetEnabled}
+              aria-label="Toggle local dataset collection"
+              onClick={() => onToggleLocalDataset(!localDatasetEnabled)}
+              className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors ${
+                localDatasetEnabled
+                  ? 'border-red-500/60 bg-red-600'
+                  : 'border-white/[0.12] bg-zinc-800'
+              }`}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform ${
+                  localDatasetEnabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
           </div>
 
-          <div className="flex items-center justify-between gap-3 border-t border-white/[0.06] pt-3">
-            <div className="min-w-0 space-y-0.5">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
-                <Database size={14} className="shrink-0 text-zinc-400" />
-                <span>Text</span>
+          <div className="space-y-2 border-t border-white/[0.06] pt-3">
+            <TelemetryRow label="Pending STT" value={String(datasetStats.stt_count)} />
+            <TelemetryRow label="Pending TTS" value={String(datasetStats.tts_count)} />
+            <TelemetryRow label="Total Size" value={formatBytes(datasetStats.total_bytes)} tone="text-zinc-300" />
+          </div>
+
+          {isDumping && dumpProgress && (
+            <div className="space-y-1.5 border-t border-white/[0.06] pt-3">
+              <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400">
+                <span className="truncate">
+                  Batch {dumpProgress.batchIndex}/{dumpProgress.batchCount} ·{' '}
+                  {dumpProgress.completedFiles}/{dumpProgress.totalFiles}
+                </span>
+                <span className="shrink-0">{progressPct}%</span>
               </div>
-              <div className="break-all text-[11px] font-mono text-zinc-500">
-                {dataset?.log_file || '—'}
+              <div className="h-2 w-full overflow-hidden rounded-full border border-white/[0.08] bg-black">
+                <div
+                  className="h-full bg-red-600 transition-all duration-150"
+                  style={{ width: `${progressPct}%` }}
+                />
               </div>
             </div>
-            <DatasetToggle
-              enabled={textEnabled}
-              connected={connected}
-              label="Toggle text dataset"
-              onToggle={() => onToggleDatasetText(!textEnabled)}
-            />
-          </div>
+          )}
+
+          <button
+            type="button"
+            disabled={!connected || isDumping || datasetStats.total_count === 0}
+            onClick={onDumpDataset}
+            className={`flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl px-4 text-xs font-semibold transition ${
+              !connected || isDumping || datasetStats.total_count === 0
+                ? 'cursor-not-allowed bg-zinc-900 text-zinc-500'
+                : 'bg-red-600 text-white shadow-lg shadow-red-950/50 hover:bg-red-500 active:scale-95'
+            }`}
+          >
+            <UploadCloud size={14} />
+            <span>{isDumping ? 'Dumping…' : 'Dump Dataset'}</span>
+          </button>
+
+          {lastDumpSummary && (
+            <div className="space-y-1 border-t border-white/[0.06] pt-3 text-[11px] font-mono">
+              <div className="text-zinc-300">
+                Committed {lastDumpSummary.committed} · Already existed{' '}
+                {lastDumpSummary.alreadyExisted} · Failed {lastDumpSummary.failed}
+              </div>
+              {lastDumpSummary.errors.length > 0 && (
+                <ul className="max-h-24 space-y-0.5 overflow-y-auto text-red-400">
+                  {lastDumpSummary.errors.map((err, idx) => (
+                    <li key={`${idx}_${err}`} className="break-words">
+                      • {err}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
       </section>
 
-      {/* TTS Voice */}
+      {/* Android TTS Voice */}
       <section className="space-y-3">
-        <SectionHeader icon={<Volume2 size={15} />} title="TTS Voice" />
+        <SectionHeader
+          icon={<Volume2 size={15} />}
+          title="TTS Voice"
+          aside={
+            <button
+              type="button"
+              onClick={onRefreshVoices}
+              aria-label="Refresh Android voices"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-white/[0.08] bg-black px-3 text-xs font-medium text-zinc-300 transition voicy-control hover:border-zinc-600 hover:text-white active:scale-95"
+            >
+              <RefreshCw size={13} />
+              <span>Refresh</span>
+            </button>
+          }
+        />
         <div className="voicy-surface flex items-center justify-between gap-3 rounded-2xl p-4">
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold font-mono text-zinc-100">
-              {activeVoice}
+              {activeVoice || 'System default'}
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -347,7 +393,10 @@ export function DaemonSettingsSection({
             </button>
             <button
               type="button"
-              onClick={() => setIsVoicePickerOpen(true)}
+              onClick={() => {
+                onRefreshVoices();
+                setIsVoicePickerOpen(true);
+              }}
               className="inline-flex min-h-[36px] items-center rounded-xl border border-white/[0.08] bg-black px-3 text-xs font-semibold text-zinc-200 transition voicy-control hover:border-red-500/40 hover:text-white active:scale-95"
             >
               Change
@@ -364,11 +413,11 @@ export function DaemonSettingsSection({
           />
           <div
             role="dialog"
-            aria-label="TTS Voice"
+            aria-label="Android TTS Voices"
             className="relative z-10 flex max-h-[80dvh] w-full max-w-md flex-col space-y-3 rounded-3xl border border-white/[0.1] bg-zinc-950/95 p-4 shadow-[0_20px_56px_rgba(0,0,0,0.9)] backdrop-blur-xl animate-menu-pop-in"
           >
             <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              TTS Voice
+              Android TTS Voices
             </div>
 
             <div className="relative">
@@ -381,7 +430,7 @@ export function DaemonSettingsSection({
                 value={voiceQuery}
                 onChange={(e) => setVoiceQuery(e.target.value)}
                 placeholder="Search voices..."
-                aria-label="Search daemon voices"
+                aria-label="Search Android voices"
                 className="min-h-[42px] w-full rounded-xl border border-white/[0.08] bg-black py-2 pl-9 pr-3 text-xs font-mono text-zinc-100 placeholder:text-zinc-500 focus:border-red-500 focus:outline-none"
               />
             </div>
@@ -413,13 +462,42 @@ export function DaemonSettingsSection({
                     : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                All ({catalog.length})
+                All ({voices.length})
               </button>
             </div>
 
             <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
+              <div
+                className={`flex min-h-[46px] w-full items-center gap-2 rounded-xl border px-3 py-2 transition ${
+                  activeVoice === ''
+                    ? 'border-red-500/50 bg-red-500/10'
+                    : 'border-white/[0.06] bg-black hover:border-zinc-700'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectVoice('');
+                    setIsVoicePickerOpen(false);
+                  }}
+                  aria-pressed={activeVoice === ''}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <span
+                    className={`block truncate text-xs font-semibold ${
+                      activeVoice === '' ? 'text-red-200' : 'text-zinc-100'
+                    }`}
+                  >
+                    System default
+                  </span>
+                </button>
+                {activeVoice === '' && <Check size={14} className="shrink-0 text-red-400" />}
+              </div>
+
               {visibleVoices.length === 0 ? (
-                <p className="py-4 text-center text-xs text-zinc-500">No matches</p>
+                <p className="py-4 text-center text-xs text-zinc-500">
+                  {voices.length === 0 ? 'No Android voices available yet' : 'No matches'}
+                </p>
               ) : (
                 visibleVoices.map((voice) => {
                   const isActive = voice.name === activeVoice;
@@ -449,7 +527,7 @@ export function DaemonSettingsSection({
                         >
                           {voice.name}
                         </span>
-                        <span className="mt-0.5 block text-[11px] leading-snug text-zinc-400 line-clamp-1">
+                        <span className="mt-0.5 block line-clamp-1 text-[11px] leading-snug text-zinc-400">
                           {voice.description}
                         </span>
                       </button>

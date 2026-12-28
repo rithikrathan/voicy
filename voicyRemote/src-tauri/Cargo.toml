@@ -23,8 +23,6 @@ serde = { workspace = true }
 log = { workspace = true }
 tauri = { workspace = true }
 tauri-plugin-log = { workspace = true }
-ptts = { workspace = true }
-jni = { workspace = true }
 
 
 

@@ -5,11 +5,12 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::paths::{get_rain_path, get_socket_path};
+use crate::paths::{get_adapter_path, get_rain_path, get_socket_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sockets {
     Voicy,
+    Adapter,
     Rain,
 }
 
@@ -18,6 +19,7 @@ impl Sockets {
         match self {
             Sockets::Voicy => get_socket_path(),
             Sockets::Rain => get_rain_path(),
+            Sockets::Adapter => get_adapter_path(),
         }
     }
 }

@@ -4,9 +4,10 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::adapters::pipeline::PipelineRouter;
 use crate::host::{sink, TargetState};
 use crate::stt::audio;
-use crate::tts;
+use crate::tts::playback::PlaybackService;
 use crate::utils::sound;
 
 use super::worker::{SttWorkerTask, WorkerState};
@@ -40,7 +41,7 @@ pub(super) fn start_recording(
     recorder: &mut audio::AudioRecorder,
     recording_state: &mut RecordingState,
     worker: &WorkerState,
-    tts_manager: &Option<Arc<dyn tts::TtsEngine>>,
+    playback: &PlaybackService,
     stream: &mut std::os::unix::net::UnixStream,
 ) {
     if recorder.is_recording() {
@@ -52,9 +53,7 @@ pub(super) fn start_recording(
         "[voicy] Start live dictation recording (dictate={}, btw={}, target={:?})...",
         recording_state.is_dictate, recording_state.is_btw, recording_state.target_override
     );
-    if let Some(ref tts) = tts_manager {
-        tts.pause_playback();
-    }
+    playback.pause_playback();
     sink::pause_media();
 
     let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<f32>>();
@@ -83,9 +82,7 @@ pub(super) fn start_recording(
         }
         Err(e) => {
             sink::resume_media();
-            if let Some(ref tts) = tts_manager {
-                tts.resume_playback();
-            }
+            playback.resume_playback();
             crate::log_error!("[voicy] Failed to start recording: {}", e);
             let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
         }
@@ -96,16 +93,14 @@ pub(super) fn stop_recording(
     recorder: &mut audio::AudioRecorder,
     recording_state: &mut RecordingState,
     worker: &WorkerState,
-    tts_manager: &Option<Arc<dyn tts::TtsEngine>>,
+    playback: &PlaybackService,
     stream: &mut std::os::unix::net::UnixStream,
 ) {
     if recorder.is_recording() {
         crate::log_info!("[voicy] Stop live dictation. Draining speech pipeline...");
         let _samples = recorder.stop();
         sink::resume_media();
-        if let Some(ref tts) = tts_manager {
-            tts.resume_playback();
-        }
+        playback.resume_playback();
 
         // <c1:3>
         if let Some(h) = recording_state.chunk_forwarder_thread.take() {
@@ -130,26 +125,27 @@ pub(super) fn cancel_recording(
     recorder: &mut audio::AudioRecorder,
     recording_state: &mut RecordingState,
     worker: &WorkerState,
-    tts_manager: &Option<Arc<dyn tts::TtsEngine>>,
+    playback: &PlaybackService,
+    pipeline: &PipelineRouter,
     stream: &mut std::os::unix::net::UnixStream,
 ) {
     if recorder.is_recording() {
         recorder.cancel();
         sink::resume_media();
-        if let Some(ref tts) = tts_manager {
-            tts.resume_playback();
-        }
+        playback.resume_playback();
         // <c1:3>
         if let Some(h) = recording_state.chunk_forwarder_thread.take() {
             let _ = h.join();
         }
         let current_tid = worker.task_counter.load(Ordering::SeqCst);
         worker.canceled_task_id.store(current_tid, Ordering::SeqCst);
+        pipeline.cancel_stt();
         crate::log_info!("[voicy] [cancel] Top of stack: Active recording canceled and discarded.");
         let _ = stream.write_all(b"canceled_recording\n");
     } else if worker.is_transcribing.load(Ordering::SeqCst) {
         let current_tid = worker.task_counter.load(Ordering::SeqCst);
         worker.canceled_task_id.store(current_tid, Ordering::SeqCst);
+        pipeline.cancel_stt();
         crate::log_info!(
             "[voicy] [cancel] In-flight transcription task #{} marked canceled and output suppressed.",
             current_tid

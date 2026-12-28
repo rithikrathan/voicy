@@ -132,6 +132,8 @@ pub struct VoicyConfig {
     pub tts: TtsSettings,
     #[serde(default = "default_ws_port")]
     pub ws_port: u16,
+    #[serde(default)]
+    pub ws_auth_token: String,
     #[serde(default = "default_share_voices_json_path")]
     pub share_voices_json_path: String,
     #[serde(default = "default_local_voices_json_path")]

@@ -1,7 +1,7 @@
 /**
  * WebSocket client for the Voicy desktop daemon.
  *
- * The connection lifecycle is intentionally keyed **only** on `host` / `port`.
+ * The connection lifecycle is intentionally keyed **only** on `host` / `port` / `authToken`.
  * Callback identity, the selected voice, volume, phone-TTS routing and target
  * selection are read through refs, so those values never tear down and
  * recreate the socket.
@@ -20,35 +20,51 @@ import type {
   DaemonAction,
   DaemonOutEvent,
   DaemonStatusFull,
+  DatasetDumpAckEvent,
+  DatasetDumpReadyEvent,
+  DatasetSampleAckEvent,
   DeliverTextMessage,
   KeyPressMessage,
-  ModelsSnapshot,
   TargetsSnapshot,
   TmuxPaneInfo,
-  VoiceCatalogEntry,
+  TtsAckMessage,
+  TtsPromptEvent,
 } from '../types/voicy';
+import {
+  localDataset,
+  type DatasetDumpProgress,
+  type DatasetDumpSummary,
+  type PendingDatasetSample,
+} from './LocalDatasetService';
 
 const RECONNECT_DELAY_MS = 2000;
 const ACTION_TIMEOUT_MS = 6000;
+const DUMP_READY_TIMEOUT_MS = 15000;
+const SAMPLE_ACK_TIMEOUT_MS = 20000;
+const DUMP_ACK_TIMEOUT_MS = 60000;
+const DEFAULT_MAX_CHUNK_BYTES = 65536;
+const DEFAULT_MAX_BATCH_FILES = 500;
+const DEFAULT_MAX_BATCH_BYTES = 524288000; // 500 MiB
 const RESEND_TOKEN = '__VOICY_RESEND__';
 
 // ---------------------------------------------------------------------------
-// Public API (kept in sync with Wave 3 `App.tsx`)
+// Public API
 // ---------------------------------------------------------------------------
 
 export interface UseDaemonSocketOptions {
   host: string;
   port: string;
+  authToken: string;
   phoneTtsEnabled: boolean;
   onClientStatus: (enabled: boolean) => void;
-  onStatusUpdate: (target: string | null, isBtw: boolean) => void;
+  onStatusUpdate: (target: string | null, isBtw: boolean, targetName?: string | null) => void;
   onStateUpdate: (state: string) => void;
   onTargetsUpdate: (snapshot: TargetsSnapshot) => void;
-  onTtsPrompt: (text: string) => void;
+  onTtsPrompt: (event: TtsPromptEvent) => void;
+  onTtsCancel: (requestId: string | null) => void;
+  onTtsClear: () => void;
   onActionError: (message: string) => void;
   onStatusFull: (status: DaemonStatusFull) => void;
-  onVoicesLoaded: (voices: VoiceCatalogEntry[]) => void;
-  onModelsLoaded: (models: ModelsSnapshot) => void;
   onTmuxPanesLoaded: (panes: TmuxPaneInfo[]) => void;
   onConnectionChange: (connected: boolean, notice: string) => void;
 }
@@ -60,6 +76,7 @@ export interface DeliverTextParams {
   slot?: number;
   target?: string;
   pressEnter?: boolean;
+  requestId?: string;
 }
 
 export interface SendKeyParams {
@@ -77,6 +94,11 @@ export interface DaemonClientApi {
   resend: (params?: { isDictate?: boolean; slot?: number; target?: string }) => boolean;
   sendClientState: (state: ClientStateValue) => void;
   setTtsRouting: (routeToPhone: boolean) => void;
+  sendTtsAck: (
+    requestId: string,
+    status: 'started' | 'done' | 'cancelled' | 'error',
+    message?: string,
+  ) => void;
   stopDaemonTts: () => Promise<ActionResultMessage>;
   queueFreeDaemonTts: () => Promise<ActionResultMessage>;
   speakDesktop: (text: string, voice?: string, volumePercent?: number) => Promise<ActionResultMessage>;
@@ -87,11 +109,7 @@ export interface DaemonClientApi {
   setTargetSlot: (slot: number, target: string) => Promise<ActionResultMessage>;
   clearTargetSlot: (slot: number) => Promise<ActionResultMessage>;
   clearAllTargets: () => Promise<ActionResultMessage>;
-  fetchModels: () => Promise<ModelsSnapshot | null>;
-  setModel: (name: string) => Promise<ActionResultMessage>;
-  fetchVoices: () => Promise<VoiceCatalogEntry[]>;
-  setDatasetAudio: (enabled: boolean) => Promise<ActionResultMessage>;
-  setDatasetText: (enabled: boolean) => Promise<ActionResultMessage>;
+  dumpDataset: (onProgress?: (p: DatasetDumpProgress) => void) => Promise<DatasetDumpSummary>;
   refreshAll: () => Promise<void>;
 }
 
@@ -102,6 +120,12 @@ export interface DaemonClientApi {
 interface PendingAction {
   action: string;
   resolve: (result: ActionResultMessage) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface PendingWaiter<T> {
+  resolve: (value: T) => void;
+  reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -122,7 +146,16 @@ function parseRecord(raw: string): Record<string, unknown> | null {
   return isRecord(value) ? value : null;
 }
 
-function toTargetsSnapshot(primary: unknown, slots: unknown): TargetsSnapshot {
+function normalizeStringRecord(value: unknown): Record<string, string> | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string') out[key] = item;
+  }
+  return out;
+}
+
+function toTargetsSnapshot(primary: unknown, slots: unknown, paneNames?: unknown): TargetsSnapshot {
   const normalizedSlots: Record<string, string> = {};
   if (isRecord(slots)) {
     for (const [key, value] of Object.entries(slots)) {
@@ -133,6 +166,7 @@ function toTargetsSnapshot(primary: unknown, slots: unknown): TargetsSnapshot {
   return {
     primary: typeof primary === 'string' && primary.length > 0 ? primary : null,
     slots: normalizedSlots,
+    pane_names: normalizeStringRecord(paneNames),
   };
 }
 
@@ -140,21 +174,21 @@ function parseTargets(raw: string): TargetsSnapshot | null {
   const value = parseRecord(raw);
   if (!value) return null;
   if (!('primary' in value) && !('slots' in value)) return null;
-  return toTargetsSnapshot(value.primary, value.slots);
+  return toTargetsSnapshot(value.primary, value.slots, value.pane_names);
 }
 
 function parseStatusFull(raw: string): DaemonStatusFull | null {
   const value = parseRecord(raw);
   if (!value || typeof value.state !== 'string') return null;
 
-  const targets = toTargetsSnapshot(value.target, value.slots);
+  const targets = toTargetsSnapshot(value.target, value.slots, value.pane_names);
   const memory = isRecord(value.memory) ? value.memory : undefined;
-  const dataset = isRecord(value.dataset) ? value.dataset : undefined;
 
   return {
     state: value.state,
     target: targets.primary,
     slots: targets.slots,
+    pane_names: targets.pane_names,
     is_dictate: value.is_dictate === true,
     is_btw: value.is_btw === true,
     whisper_model: typeof value.whisper_model === 'string' ? value.whisper_model : '',
@@ -163,39 +197,12 @@ function parseStatusFull(raw: string): DaemonStatusFull | null {
     tts_speaking: value.tts_speaking === true,
     voice: typeof value.voice === 'string' ? value.voice : '',
     memory: memory as unknown as DaemonStatusFull['memory'],
-    dataset: dataset as unknown as DaemonStatusFull['dataset'],
     client_mode_enabled:
       typeof value.client_mode_enabled === 'boolean' ? value.client_mode_enabled : undefined,
     client_connected: typeof value.client_connected === 'boolean' ? value.client_connected : undefined,
     route_tts_to_phone:
       typeof value.route_tts_to_phone === 'boolean' ? value.route_tts_to_phone : undefined,
   };
-}
-
-function parseModels(raw: string): ModelsSnapshot | null {
-  const value = parseRecord(raw);
-  if (!value || typeof value.active !== 'string') return null;
-
-  const available = Array.isArray(value.available)
-    ? value.available.filter((item): item is string => typeof item === 'string')
-    : [];
-
-  return { active: value.active, available };
-}
-
-function parseVoices(raw: string): VoiceCatalogEntry[] | null {
-  const value = parseJson(raw);
-  if (!Array.isArray(value)) return null;
-
-  const voices: VoiceCatalogEntry[] = [];
-  for (const item of value) {
-    if (!isRecord(item) || typeof item.name !== 'string' || item.name.trim().length === 0) continue;
-    voices.push({
-      name: item.name,
-      description: typeof item.description === 'string' ? item.description : '',
-    });
-  }
-  return voices;
 }
 
 function parseTmuxPanes(raw: string): TmuxPaneInfo[] {
@@ -219,17 +226,53 @@ function disconnectedResult(action: string, message: string): ActionResultMessag
   return { type: 'ACTION_RESULT', action, success: false, message };
 }
 
+function partitionBatches(
+  samples: PendingDatasetSample[],
+  maxFiles: number,
+  maxBytes: number,
+): PendingDatasetSample[][] {
+  const batches: PendingDatasetSample[][] = [];
+  let current: PendingDatasetSample[] = [];
+  let currentBytes = 0;
+
+  for (const sample of samples) {
+    const wouldExceedFiles = current.length >= maxFiles;
+    const wouldExceedBytes = current.length > 0 && currentBytes + sample.size_bytes > maxBytes;
+    if (wouldExceedFiles || wouldExceedBytes) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(sample);
+    currentBytes += sample.size_bytes;
+  }
+
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+function makeDumpId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `dump_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+}
+
 // ---------------------------------------------------------------------------
 // Hook
 // ---------------------------------------------------------------------------
 
 export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientApi {
-  const { host, port } = options;
+  const { host, port, authToken } = options;
 
   const [connected, setConnected] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const pendingRef = useRef<Map<string, PendingAction>>(new Map());
+  const dumpInProgressRef = useRef(false);
+  const dumpReadyWaitersRef = useRef<Map<string, PendingWaiter<DatasetDumpReadyEvent>>>(new Map());
+  const sampleAckWaitersRef = useRef<Map<string, PendingWaiter<DatasetSampleAckEvent>>>(new Map());
+  const dumpAckWaitersRef = useRef<Map<string, PendingWaiter<DatasetDumpAckEvent>>>(new Map());
   const seqRef = useRef(0);
 
   // Latest options without making them socket-lifecycle dependencies.
@@ -242,6 +285,25 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
       pending.resolve(disconnectedResult(pending.action, message));
     });
     pendingRef.current.clear();
+
+    const err = new Error(message);
+    dumpReadyWaitersRef.current.forEach((waiter) => {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    });
+    dumpReadyWaitersRef.current.clear();
+
+    sampleAckWaitersRef.current.forEach((waiter) => {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    });
+    sampleAckWaitersRef.current.clear();
+
+    dumpAckWaitersRef.current.forEach((waiter) => {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    });
+    dumpAckWaitersRef.current.clear();
   }, []);
 
   const sendRaw = useCallback((message: ClientInMessage): boolean => {
@@ -256,12 +318,6 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
     }
   }, []);
 
-  /**
-   * Send an `ACTION` frame and resolve with its `ACTION_RESULT`.
-   *
-   * Never rejects: disconnects and timeouts resolve a `success: false` result
-   * so callers can stay simple and crash-free.
-   */
   const sendAction = useCallback(
     (action: DaemonAction, payload?: ActionPayload, timeoutMs: number = ACTION_TIMEOUT_MS) => {
       const ws = wsRef.current;
@@ -316,6 +372,7 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
         optionsRef.current.onStatusUpdate(
           typeof data.target === 'string' && data.target.length > 0 ? data.target : null,
           data.is_btw === true,
+          typeof data.target_name === 'string' ? data.target_name : data.target_name === null ? null : undefined,
         );
         break;
 
@@ -326,14 +383,57 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
         break;
 
       case 'TARGETS_UPDATE':
-        optionsRef.current.onTargetsUpdate(toTargetsSnapshot(data.primary, data.slots));
+        optionsRef.current.onTargetsUpdate(
+          toTargetsSnapshot(data.primary, data.slots, data.pane_names),
+        );
         break;
 
       case 'TTS_PROMPT':
         if (typeof data.text === 'string' && data.text.length > 0) {
-          optionsRef.current.onTtsPrompt(data.text);
+          optionsRef.current.onTtsPrompt(data);
         }
         break;
+
+      case 'TTS_CANCEL':
+        optionsRef.current.onTtsCancel(
+          typeof data.request_id === 'string' && data.request_id.length > 0 ? data.request_id : null,
+        );
+        break;
+
+      case 'TTS_CLEAR':
+        optionsRef.current.onTtsClear();
+        break;
+
+      case 'DATASET_DUMP_READY': {
+        const waiter = dumpReadyWaitersRef.current.get(data.dump_id);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          dumpReadyWaitersRef.current.delete(data.dump_id);
+          waiter.resolve(data);
+        }
+        break;
+      }
+
+      case 'DATASET_SAMPLE_ACK': {
+        const key = `${data.dump_id}:${data.sample_id}`;
+        const waiter = sampleAckWaitersRef.current.get(key);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          sampleAckWaitersRef.current.delete(key);
+          waiter.resolve(data);
+        }
+        break;
+      }
+
+      case 'DATASET_DUMP_ACK': {
+        const waiter = dumpAckWaitersRef.current.get(data.dump_id);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          dumpAckWaitersRef.current.delete(data.dump_id);
+          waiter.resolve(data);
+        }
+        break;
+      }
 
       case 'ACTION_RESULT': {
         const requestId = typeof data.request_id === 'string' ? data.request_id : null;
@@ -352,12 +452,14 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
           break;
         }
 
-        // Unsolicited failure (e.g. `resend` / `key_press` rejections).
+        // Unsolicited failure (including `deliver_text` / `resend` / `key_press` rejections).
         if (data.success !== true) {
           optionsRef.current.onActionError(
             typeof data.message === 'string' && data.message.length > 0
               ? data.message
-              : 'Daemon action failed',
+              : data.action === 'deliver_text'
+                ? 'Delivery failed'
+                : 'Daemon action failed',
           );
         }
         break;
@@ -390,6 +492,7 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
         slot: params.slot ?? null,
         target: params.target ?? null,
         press_enter: params.pressEnter ?? true,
+        ...(params.requestId ? { request_id: params.requestId } : {}),
       };
       return sendRaw(message);
     },
@@ -435,6 +538,24 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
     [sendRaw],
   );
 
+  const sendTtsAck = useCallback(
+    (
+      requestId: string,
+      status: 'started' | 'done' | 'cancelled' | 'error',
+      message?: string,
+    ) => {
+      if (!requestId) return;
+      const ack: TtsAckMessage = {
+        type: 'TTS_ACK',
+        request_id: requestId,
+        status,
+        ...(message ? { message } : {}),
+      };
+      sendRaw(ack);
+    },
+    [sendRaw],
+  );
+
   // -------------------------------------------------------------------------
   // Queries / actions
   // -------------------------------------------------------------------------
@@ -459,28 +580,6 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
 
     optionsRef.current.onTargetsUpdate(snapshot);
     return snapshot;
-  }, [sendAction]);
-
-  const fetchVoices = useCallback(async (): Promise<VoiceCatalogEntry[]> => {
-    const result = await sendAction('list_voices');
-    if (!result.success) return [];
-
-    const voices = parseVoices(result.message);
-    if (!voices) return [];
-
-    optionsRef.current.onVoicesLoaded(voices);
-    return voices;
-  }, [sendAction]);
-
-  const fetchModels = useCallback(async (): Promise<ModelsSnapshot | null> => {
-    const result = await sendAction('list_models');
-    if (!result.success) return null;
-
-    const models = parseModels(result.message);
-    if (!models) return null;
-
-    optionsRef.current.onModelsLoaded(models);
-    return models;
   }, [sendAction]);
 
   const fetchTmuxPanes = useCallback(async (): Promise<TmuxPaneInfo[]> => {
@@ -537,33 +636,6 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
     return result;
   }, [sendAction]);
 
-  const setModel = useCallback(
-    async (name: string): Promise<ActionResultMessage> => {
-      const result = await sendAction('set_model', { name }, 32000);
-      if (result.success) await fetchModels();
-      return result;
-    },
-    [sendAction, fetchModels],
-  );
-
-  const setDatasetAudio = useCallback(
-    async (enabled: boolean): Promise<ActionResultMessage> => {
-      const result = await sendAction('dataset_audio', { enabled });
-      if (result.success) await fetchStatusFull();
-      return result;
-    },
-    [sendAction, fetchStatusFull],
-  );
-
-  const setDatasetText = useCallback(
-    async (enabled: boolean): Promise<ActionResultMessage> => {
-      const result = await sendAction('dataset_text', { enabled });
-      if (result.success) await fetchStatusFull();
-      return result;
-    },
-    [sendAction, fetchStatusFull],
-  );
-
   const stopDaemonTts = useCallback(
     (): Promise<ActionResultMessage> => sendAction('stop_tts'),
     [sendAction],
@@ -579,7 +651,6 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
       const payload: { text: string; voice?: string; volume?: number } = { text };
       if (voice) payload.voice = voice;
       if (volumePercent !== undefined && Number.isFinite(volumePercent)) {
-        // UI volume is 0..100; rodio::Sink::set_volume expects 0.0..1.0.
         payload.volume = Math.max(0, Math.min(1, volumePercent / 100));
       }
       return sendAction('speak', payload);
@@ -587,27 +658,343 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
     [sendAction],
   );
 
+  const waitForDumpReady = useCallback(
+    (dumpId: string) =>
+      new Promise<DatasetDumpReadyEvent>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          dumpReadyWaitersRef.current.delete(dumpId);
+          reject(new Error('DATASET_DUMP_READY timed out'));
+        }, DUMP_READY_TIMEOUT_MS);
+        dumpReadyWaitersRef.current.set(dumpId, { resolve, reject, timer });
+      }),
+    [],
+  );
+
+  const waitForSampleAck = useCallback(
+    (dumpId: string, sampleId: string) => {
+      const key = `${dumpId}:${sampleId}`;
+      return new Promise<DatasetSampleAckEvent>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          sampleAckWaitersRef.current.delete(key);
+          reject(new Error(`DATASET_SAMPLE_ACK timed out for ${sampleId}`));
+        }, SAMPLE_ACK_TIMEOUT_MS);
+        sampleAckWaitersRef.current.set(key, { resolve, reject, timer });
+      });
+    },
+    [],
+  );
+
+  const waitForDumpAck = useCallback(
+    (dumpId: string) =>
+      new Promise<DatasetDumpAckEvent>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          dumpAckWaitersRef.current.delete(dumpId);
+          reject(new Error('DATASET_DUMP_ACK timed out'));
+        }, DUMP_ACK_TIMEOUT_MS);
+        dumpAckWaitersRef.current.set(dumpId, { resolve, reject, timer });
+      }),
+    [],
+  );
+
+  const dumpDataset = useCallback(
+    async (onProgress?: (p: DatasetDumpProgress) => void): Promise<DatasetDumpSummary> => {
+      const summary: DatasetDumpSummary = {
+        committed: 0,
+        alreadyExisted: 0,
+        failed: 0,
+        errors: [],
+      };
+
+      if (dumpInProgressRef.current) {
+        summary.errors.push('Dataset dump already in progress');
+        return summary;
+      }
+
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        summary.errors.push('Daemon disconnected');
+        return summary;
+      }
+
+      const allSamples = localDataset.listPendingSamples();
+      if (allSamples.length === 0) {
+        return summary;
+      }
+
+      dumpInProgressRef.current = true;
+      try {
+        const totalAllBytes = allSamples.reduce((acc, s) => acc + s.size_bytes, 0);
+        let sentAllBytes = 0;
+        let completedAllFiles = 0;
+
+        let batches = partitionBatches(allSamples, DEFAULT_MAX_BATCH_FILES, DEFAULT_MAX_BATCH_BYTES);
+
+        for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+          const batch = batches[bIdx];
+          const activeWs = wsRef.current;
+          if (!activeWs || activeWs.readyState !== WebSocket.OPEN) {
+            summary.errors.push('Daemon disconnected before batch started');
+            break;
+          }
+
+          const dumpId = makeDumpId();
+          const batchTotalBytes = batch.reduce((acc, s) => acc + s.size_bytes, 0);
+
+          const readyPromise = waitForDumpReady(dumpId);
+          const beginSent = sendRaw({
+            type: 'DATASET_DUMP_BEGIN',
+            dump_id: dumpId,
+            expected_count: batch.length,
+            total_bytes: batchTotalBytes,
+          });
+          if (!beginSent) {
+            summary.errors.push('Failed to send DATASET_DUMP_BEGIN');
+            break;
+          }
+
+          let ready: DatasetDumpReadyEvent;
+          try {
+            ready = await readyPromise;
+          } catch (err) {
+            summary.errors.push(err instanceof Error ? err.message : 'DATASET_DUMP_READY failed');
+            if (wsRef.current?.readyState === WebSocket.OPEN) {
+              sendRaw({ type: 'DATASET_DUMP_ABORT', dump_id: dumpId });
+            }
+            break;
+          }
+
+          const maxChunkBytes = Math.max(
+            1,
+            Math.min(DEFAULT_MAX_CHUNK_BYTES, ready.max_chunk_bytes || DEFAULT_MAX_CHUNK_BYTES),
+          );
+          const maxFileBytes =
+            ready.max_file_bytes && ready.max_file_bytes > 0 ? ready.max_file_bytes : Number.MAX_SAFE_INTEGER;
+
+          // Respect daemon-returned batch limits for any remaining batches.
+          if (bIdx + 1 < batches.length) {
+            const daemonMaxFiles =
+              ready.max_batch_files && ready.max_batch_files > 0
+                ? Math.min(DEFAULT_MAX_BATCH_FILES, ready.max_batch_files)
+                : DEFAULT_MAX_BATCH_FILES;
+            const daemonMaxBytes =
+              ready.max_batch_bytes && ready.max_batch_bytes > 0
+                ? Math.min(DEFAULT_MAX_BATCH_BYTES, ready.max_batch_bytes)
+                : DEFAULT_MAX_BATCH_BYTES;
+            const remaining = batches.slice(bIdx + 1).flat();
+            batches = [
+              ...batches.slice(0, bIdx + 1),
+              ...partitionBatches(remaining, daemonMaxFiles, daemonMaxBytes),
+            ];
+          }
+
+          const batchSampleIds = batch.map((s) => s.sample_id);
+          localDataset.markDumpSamplesActive(batchSampleIds);
+
+          let stagedCount = 0;
+          let aborted = false;
+
+          try {
+            for (const sample of batch) {
+              if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+                summary.errors.push('Daemon disconnected during transfer');
+                aborted = true;
+                break;
+              }
+
+              if (sample.size_bytes > maxFileBytes) {
+                summary.failed++;
+                summary.errors.push(`${sample.filename}: exceeds max_file_bytes (${maxFileBytes})`);
+                completedAllFiles++;
+                continue;
+              }
+
+              onProgress?.({
+                batchIndex: bIdx + 1,
+                batchCount: batches.length,
+                completedFiles: completedAllFiles,
+                totalFiles: allSamples.length,
+                sentBytes: sentAllBytes,
+                totalBytes: totalAllBytes,
+                currentFilename: sample.filename,
+              });
+
+              const sampleBeginOk = sendRaw({
+                type: 'DATASET_SAMPLE_BEGIN',
+                dump_id: dumpId,
+                sample_id: sample.sample_id,
+                source: sample.source,
+                filename: sample.filename,
+                size_bytes: sample.size_bytes,
+                file_sha256: sample.file_sha256,
+                sample_rate: sample.sample_rate,
+                duration_ms: sample.duration_ms,
+                created_at: sample.created_at,
+              });
+              if (!sampleBeginOk) {
+                summary.errors.push(`${sample.filename}: failed to send DATASET_SAMPLE_BEGIN`);
+                aborted = true;
+                break;
+              }
+
+              let offset = 0;
+              let chunkFailed = false;
+              while (offset < sample.size_bytes) {
+                const currentWs = wsRef.current;
+                if (!currentWs || currentWs.readyState !== WebSocket.OPEN) {
+                  chunkFailed = true;
+                  aborted = true;
+                  summary.errors.push(`${sample.filename}: disconnected while streaming chunks`);
+                  break;
+                }
+                const toRead = Math.min(maxChunkBytes, sample.size_bytes - offset);
+                const chunk = localDataset.readSampleChunkBytes(sample.sample_id, offset, toRead);
+                if (chunk.byteLength === 0) {
+                  chunkFailed = true;
+                  summary.failed++;
+                  summary.errors.push(`${sample.filename}: unexpected EOF at offset ${offset}`);
+                  break;
+                }
+                try {
+                  currentWs.send(chunk);
+                } catch (err) {
+                  chunkFailed = true;
+                  aborted = true;
+                  summary.errors.push(
+                    `${sample.filename}: send failed (${err instanceof Error ? err.message : 'error'})`,
+                  );
+                  break;
+                }
+                offset += chunk.byteLength;
+                sentAllBytes += chunk.byteLength;
+                onProgress?.({
+                  batchIndex: bIdx + 1,
+                  batchCount: batches.length,
+                  completedFiles: completedAllFiles,
+                  totalFiles: allSamples.length,
+                  sentBytes: sentAllBytes,
+                  totalBytes: totalAllBytes,
+                  currentFilename: sample.filename,
+                });
+              }
+
+              if (chunkFailed) {
+                completedAllFiles++;
+                if (aborted) break;
+                continue;
+              }
+
+              const ackPromise = waitForSampleAck(dumpId, sample.sample_id);
+              const sampleEndOk = sendRaw({
+                type: 'DATASET_SAMPLE_END',
+                dump_id: dumpId,
+                sample_id: sample.sample_id,
+              });
+              if (!sampleEndOk) {
+                summary.errors.push(`${sample.filename}: failed to send DATASET_SAMPLE_END`);
+                aborted = true;
+                break;
+              }
+
+              try {
+                const sampleAck = await ackPromise;
+                if (
+                  sampleAck.status === 'staged_verified' ||
+                  sampleAck.status === 'already_exists_verified'
+                ) {
+                  stagedCount++;
+                } else {
+                  summary.failed++;
+                  summary.errors.push(
+                    `${sample.filename}: ${sampleAck.reason || 'staging verification failed'}`,
+                  );
+                }
+              } catch (err) {
+                summary.errors.push(
+                  `${sample.filename}: ${err instanceof Error ? err.message : 'sample ack failed'}`,
+                );
+                aborted = true;
+                break;
+              }
+
+              completedAllFiles++;
+            }
+
+            if (aborted || stagedCount === 0) {
+              if (wsRef.current?.readyState === WebSocket.OPEN) {
+                sendRaw({ type: 'DATASET_DUMP_ABORT', dump_id: dumpId });
+              }
+              if (aborted) break;
+              continue;
+            }
+
+            const dumpAckPromise = waitForDumpAck(dumpId);
+            const commitOk = sendRaw({
+              type: 'DATASET_DUMP_COMMIT',
+              dump_id: dumpId,
+            });
+            if (!commitOk) {
+              summary.errors.push('Failed to send DATASET_DUMP_COMMIT');
+              break;
+            }
+
+            const dumpAck = await dumpAckPromise;
+            // CRITICAL DELETION INVARIANT: pass ONLY ack.verified to verifyAndDeleteSamples.
+            if (Array.isArray(dumpAck.verified) && dumpAck.verified.length > 0) {
+              localDataset.verifyAndDeleteSamples(dumpAck.verified);
+              for (const item of dumpAck.verified) {
+                if (item.status === 'committed') summary.committed++;
+                else if (item.status === 'already_exists_verified') summary.alreadyExisted++;
+              }
+            }
+            if (Array.isArray(dumpAck.failed) && dumpAck.failed.length > 0) {
+              summary.failed += dumpAck.failed.length;
+              for (const fail of dumpAck.failed) {
+                summary.errors.push(`${fail.sample_id}: ${fail.reason}`);
+              }
+            }
+          } catch (err) {
+            summary.errors.push(err instanceof Error ? err.message : 'Dataset dump failed');
+            if (wsRef.current?.readyState === WebSocket.OPEN) {
+              sendRaw({ type: 'DATASET_DUMP_ABORT', dump_id: dumpId });
+            }
+            break;
+          } finally {
+            localDataset.clearDumpSamplesActive();
+          }
+        }
+
+        onProgress?.({
+          batchIndex: batches.length,
+          batchCount: batches.length,
+          completedFiles: allSamples.length,
+          totalFiles: allSamples.length,
+          sentBytes: sentAllBytes,
+          totalBytes: totalAllBytes,
+          currentFilename: '',
+        });
+
+        return summary;
+      } finally {
+        dumpInProgressRef.current = false;
+      }
+    },
+    [sendRaw, waitForDumpReady, waitForSampleAck, waitForDumpAck],
+  );
+
   const refreshAll = useCallback(async (): Promise<void> => {
-    await Promise.all([
-      fetchStatusFull(),
-      fetchTargets(),
-      fetchVoices(),
-      fetchModels(),
-      fetchTmuxPanes(),
-    ]);
-  }, [fetchStatusFull, fetchTargets, fetchVoices, fetchModels, fetchTmuxPanes]);
+    await Promise.all([fetchStatusFull(), fetchTargets(), fetchTmuxPanes()]);
+  }, [fetchStatusFull, fetchTargets, fetchTmuxPanes]);
 
   const refreshAllRef = useRef(refreshAll);
   refreshAllRef.current = refreshAll;
 
-  // Keep daemon TTS routing in sync without ever reconnecting. `onopen` also
-  // sends the latest value from `optionsRef`.
+  // Keep daemon TTS routing in sync without ever reconnecting.
   useEffect(() => {
     sendRaw({ type: 'SET_TTS_ROUTING', route_to_phone: options.phoneTtsEnabled });
   }, [options.phoneTtsEnabled, sendRaw]);
 
   // -------------------------------------------------------------------------
-  // Socket lifecycle: depends ONLY on host / port
+  // Socket lifecycle: depends ONLY on host / port / authToken
   // -------------------------------------------------------------------------
 
   useEffect(() => {
@@ -615,8 +1002,6 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
     let activeWs: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    // A host/port change starts a fresh connection; never show the previous
-    // socket's "connected" state in the meantime.
     setConnected(false);
 
     const scheduleReconnect = () => {
@@ -631,9 +1016,14 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
     const connect = () => {
       if (disposed) return;
 
+      const trimmedToken = authToken.trim();
+      const wsUrl = trimmedToken
+        ? `ws://${host}:${port}?token=${encodeURIComponent(trimmedToken)}`
+        : `ws://${host}:${port}`;
+
       let ws: WebSocket;
       try {
-        ws = new WebSocket(`ws://${host}:${port}`);
+        ws = new WebSocket(wsUrl);
       } catch {
         scheduleReconnect();
         return;
@@ -645,6 +1035,16 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
       ws.onopen = () => {
         if (disposed || wsRef.current !== ws) return;
 
+        // Send AUTH frame first when authToken is configured.
+        if (trimmedToken.length > 0) {
+          try {
+            const authMsg: ClientInMessage = { type: 'AUTH', token: trimmedToken };
+            ws.send(JSON.stringify(authMsg));
+          } catch {
+            // Best-effort; daemon will reject if auth required.
+          }
+        }
+
         setConnected(true);
         optionsRef.current.onConnectionChange(true, 'Daemon connected');
 
@@ -655,8 +1055,7 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
           };
           ws.send(JSON.stringify(routing));
         } catch {
-          // The socket is still considered connected; a later route change or
-          // reconnect will resend routing.
+          // A later route change or reconnect will resend routing.
         }
 
         void refreshAllRef.current().catch(() => {});
@@ -712,10 +1111,9 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
 
       flushPending('Daemon disconnected');
     };
-    // Intentionally ONLY host/port: voice, volume, targets and callbacks must
-    // never reconnect the socket.
+    // Intentionally ONLY host/port/authToken.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host, port]);
+  }, [host, port, authToken]);
 
   return {
     connected,
@@ -724,6 +1122,7 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
     resend,
     sendClientState,
     setTtsRouting,
+    sendTtsAck,
     stopDaemonTts,
     queueFreeDaemonTts,
     speakDesktop,
@@ -734,11 +1133,7 @@ export function useDaemonSocket(options: UseDaemonSocketOptions): DaemonClientAp
     setTargetSlot,
     clearTargetSlot,
     clearAllTargets,
-    fetchModels,
-    setModel,
-    fetchVoices,
-    setDatasetAudio,
-    setDatasetText,
+    dumpDataset,
     refreshAll,
   };
 }

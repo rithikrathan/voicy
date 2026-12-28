@@ -180,8 +180,18 @@ pub fn save_audio_sample_with_metadata(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let filename = format!("voicy_sample_{}.wav", timestamp);
-    let filepath = audio_dir.join(filename);
+    let mut filepath = audio_dir.join(format!("voicy_sample_{}.wav", timestamp));
+    if filepath.exists() {
+        let mut suffix = 1u32;
+        loop {
+            let candidate = audio_dir.join(format!("voicy_sample_{}_{}.wav", timestamp, suffix));
+            if !candidate.exists() {
+                filepath = candidate;
+                break;
+            }
+            suffix += 1;
+        }
+    }
 
     // Convert f32 samples (-1.0 to 1.0) to 16-bit signed PCM
     let mut pcm_bytes = Vec::with_capacity(samples.len() * 2);
@@ -191,65 +201,16 @@ pub fn save_audio_sample_with_metadata(
         pcm_bytes.extend_from_slice(&val.to_le_bytes());
     }
 
-    // Prepare RIFF INFO chunk if metadata embedding is enabled
-    let mut info_chunk = Vec::new();
-    if embed_metadata && !transcript.trim().is_empty() {
-        let text_bytes = transcript.trim().as_bytes();
-        let mut inam_sub = Vec::new();
-        inam_sub.extend_from_slice(b"INAM"); // Title / Transcript
-        let len = (text_bytes.len() + 1) as u32; // Include null terminator
-        inam_sub.extend_from_slice(&len.to_le_bytes());
-        inam_sub.extend_from_slice(text_bytes);
-        inam_sub.push(0); // Null byte
-        if inam_sub.len() % 2 != 0 {
-            inam_sub.push(0); // Word padding
-        }
+    let tags = super::wav_meta::WavInfoTags {
+        inam: if embed_metadata && !transcript.trim().is_empty() {
+            Some(transcript.trim().to_string())
+        } else {
+            None
+        },
+        ..Default::default()
+    };
 
-        let mut list_body = Vec::new();
-        list_body.extend_from_slice(b"INFO");
-        list_body.extend_from_slice(&inam_sub);
-
-        info_chunk.extend_from_slice(b"LIST");
-        info_chunk.extend_from_slice(&(list_body.len() as u32).to_le_bytes());
-        info_chunk.extend_from_slice(&list_body);
-    }
-
-    let channels: u16 = 1;
-    let bits_per_sample: u16 = 16;
-    let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
-    let block_align = channels * (bits_per_sample / 8);
-    let data_len = pcm_bytes.len() as u32;
-
-    // RIFF header
-    // 4 (WAVE) + 24 (fmt chunk) + 8 + data_len + info_chunk.len()
-    let riff_size = 4 + 24 + 8 + data_len + info_chunk.len() as u32;
-
-    let mut wav_file = std::fs::File::create(&filepath)?;
-    wav_file.write_all(b"RIFF")?;
-    wav_file.write_all(&riff_size.to_le_bytes())?;
-    wav_file.write_all(b"WAVE")?;
-
-    // 'fmt ' subchunk
-    wav_file.write_all(b"fmt ")?;
-    wav_file.write_all(&16u32.to_le_bytes())?; // Subchunk1Size for PCM
-    wav_file.write_all(&1u16.to_le_bytes())?; // AudioFormat 1 = PCM
-    wav_file.write_all(&channels.to_le_bytes())?;
-    wav_file.write_all(&sample_rate.to_le_bytes())?;
-    wav_file.write_all(&byte_rate.to_le_bytes())?;
-    wav_file.write_all(&block_align.to_le_bytes())?;
-    wav_file.write_all(&bits_per_sample.to_le_bytes())?;
-
-    // 'data' subchunk
-    wav_file.write_all(b"data")?;
-    wav_file.write_all(&data_len.to_le_bytes())?;
-    wav_file.write_all(&pcm_bytes)?;
-
-    // Embedded RIFF INFO metadata subchunk
-    if !info_chunk.is_empty() {
-        wav_file.write_all(&info_chunk)?;
-    }
-
-    wav_file.flush()?;
+    super::wav_meta::write_pcm16_wav(&filepath, sample_rate, &pcm_bytes, &tags)?;
     crate::log_info!(
         "[voicy] [dataset] Saved audio sample ({}s) with embedded transcript to {}",
         samples.len() as f32 / sample_rate as f32,
@@ -279,10 +240,15 @@ pub fn append_to_dataset_log(text: &str, log_file: Option<&Path>) {
 }
 
 /// Unified multi-channel delivery router
-fn format_delivered_text(text: &str, is_btw: bool, is_first: bool) -> String {
+fn format_delivered_text(
+    text: &str,
+    is_btw: bool,
+    is_first: bool,
+    skip_postprocess: bool,
+) -> String {
     if is_btw {
         format_btw_instruction(text)
-    } else if is_first {
+    } else if is_first && !skip_postprocess {
         postprocess::post_process(text)
     } else {
         text.to_string()
@@ -317,6 +283,28 @@ pub fn deliver_text_with_mode(
     log_file: Option<&Path>,
     press_enter: bool,
 ) {
+    deliver_text_with_options(
+        text,
+        is_dictate,
+        is_btw,
+        is_first,
+        target,
+        log_file,
+        press_enter,
+        false,
+    );
+}
+
+pub fn deliver_text_with_options(
+    text: &str,
+    is_dictate: bool,
+    is_btw: bool,
+    is_first: bool,
+    target: Option<&str>,
+    log_file: Option<&Path>,
+    press_enter: bool,
+    skip_postprocess: bool,
+) {
     if text.trim().is_empty() {
         return;
     }
@@ -326,7 +314,7 @@ pub fn deliver_text_with_mode(
     // Channel 1: Dictation Mode (Active GUI Window typing)
     if is_dictate {
         crate::log_info!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
-        let delivered_text = format_delivered_text(text, is_btw, is_first);
+        let delivered_text = format_delivered_text(text, is_btw, is_first, skip_postprocess);
         type_text(&delivered_text, press_enter);
         return;
     }
@@ -335,7 +323,7 @@ pub fn deliver_text_with_mode(
     if let Some(t) = target {
         if t != "none" && !t.is_empty() {
             crate::log_info!("[voicy] [output] Delivering to tmux target '{}'...", t);
-            let processed_text = format_delivered_text(text, is_btw, is_first);
+            let processed_text = format_delivered_text(text, is_btw, is_first, skip_postprocess);
 
             // Check for resend command
             let text_to_send = if processed_text.trim() == "__VOICY_RESEND__" {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-pub const RULES_CONFIG_FILENAME: &str = "rules.toml";
+
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct RulesConfig {

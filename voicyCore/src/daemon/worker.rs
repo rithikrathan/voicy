@@ -3,10 +3,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+use crate::adapters::pipeline::PipelineRouter;
 use crate::config;
 use crate::host::output;
-use crate::stt::{self, preprocess};
+use crate::stt::preprocess;
 use crate::utils::sound;
+use voicy_protocol::AdapterStage;
 
 // =============================================================================
 // STT Worker Internals
@@ -23,12 +25,6 @@ pub(super) enum SttWorkerTask {
         target_override: Option<String>,
         task_id: u64,
     },
-    ReloadModel {
-        model_name: String,
-        #[allow(dead_code)]
-        model_profile: config::ModelProfile,
-        resp_tx: Sender<Result<String, String>>,
-    },
 }
 
 pub(super) struct WorkerState {
@@ -43,7 +39,7 @@ fn transcribe_chunk(
     raw_samples: &[f32],
     audio_settings: &config::AudioSettings,
     task_id: u64,
-    stt_engine: &mut Box<dyn stt::SttEngine>,
+    pipeline: &Arc<PipelineRouter>,
     is_transcribing: &Arc<AtomicBool>,
     canceled_task_id: &Arc<AtomicU64>,
     session_audio_samples: &mut Vec<f32>,
@@ -66,7 +62,8 @@ fn transcribe_chunk(
         compress_internal: audio_settings.compress_internal,
         max_pause_ms: audio_settings.max_pause_ms,
     };
-    let samples = preprocess::process_audio(raw_samples, &trim_cfg);
+    let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
+    let samples = pipeline.preprocess_audio(raw_samples, &trim_cfg, &skip_stages);
     if samples.len() < 3200 {
         return;
     }
@@ -81,7 +78,11 @@ fn transcribe_chunk(
         samples.len() as f32 / 16000.0
     );
 
-    let transcribe_result = stt_engine.transcribe(&samples);
+    let transcribe_result: Result<String, String> =
+        match pipeline.transcribe(&samples, task_id, canceled_task_id) {
+            Some(res) => res,
+            None => Err("No active primary STT adapter available".to_string()),
+        };
     is_transcribing.store(false, Ordering::SeqCst);
 
     if task_id <= canceled_task_id.load(Ordering::SeqCst) {
@@ -125,6 +126,7 @@ fn commit_session(
     log_file: Option<PathBuf>,
     active_target: &Arc<Mutex<Option<String>>>,
     is_typing: &Arc<AtomicBool>,
+    pipeline: &Arc<PipelineRouter>,
 ) {
     if task_id <= canceled_task_id.load(Ordering::SeqCst) {
         crate::log_info!(
@@ -196,17 +198,36 @@ fn commit_session(
 
         output::copy_to_clipboard(trimmed_session);
 
+        let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
+        let postprocessed =
+            pipeline.postprocess_text(trimmed_session, is_btw, true, &skip_stages);
+
         is_typing.store(true, Ordering::SeqCst);
-        output::deliver_text_with_mode(
-            trimmed_session,
-            is_dictate,
-            is_btw,
-            true,
-            target_str,
-            effective_log.as_deref(),
-            false,
-        );
+        match postprocessed.as_deref() {
+            Some(processed) => output::deliver_text_with_options(
+                processed,
+                is_dictate,
+                is_btw,
+                true,
+                target_str,
+                effective_log.as_deref(),
+                false,
+                true,
+            ),
+            None => output::deliver_text_with_mode(
+                trimmed_session,
+                is_dictate,
+                is_btw,
+                true,
+                target_str,
+                effective_log.as_deref(),
+                false,
+            ),
+        }
         is_typing.store(false, Ordering::SeqCst);
+
+        let dispatch_text = postprocessed.as_deref().unwrap_or(trimmed_session);
+        pipeline.dispatch_text(dispatch_text, is_dictate, is_btw, target_str);
     }
 
     is_typing.store(true, Ordering::SeqCst);
@@ -217,7 +238,6 @@ fn commit_session(
 }
 
 pub(super) fn start_stt_worker(
-    #[allow(dead_code)] model_profile: config::ModelProfile,
     audio_settings: config::AudioSettings,
     rx: Receiver<SttWorkerTask>,
     is_transcribing: Arc<AtomicBool>,
@@ -226,57 +246,14 @@ pub(super) fn start_stt_worker(
     active_target: Arc<Mutex<Option<String>>>,
     log_file: Option<PathBuf>,
     dataset_settings: Arc<Mutex<config::DatasetSettings>>,
+    pipeline: Arc<PipelineRouter>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        crate::log_info!(
-            "[voicy] [worker] Loading Whisper model from {}...",
-            model_profile.path.display()
-        );
-        let mut stt_engine = match stt::create_engine(&model_profile) {
-            Ok(engine) => {
-                crate::log_info!("[voicy] [worker] STT model loaded successfully!");
-                engine
-            }
-            Err(e) => {
-                crate::log_error!("[voicy] [worker] Failed to initialize STT model: {}", e);
-                return;
-            }
-        };
-
         let mut session_transcript: Vec<String> = Vec::new();
         let mut session_audio_samples: Vec<f32> = Vec::new();
 
         while let Ok(task) = rx.recv() {
             match task {
-                SttWorkerTask::ReloadModel {
-                    model_name,
-                    model_profile,
-                    resp_tx,
-                } => {
-                    crate::log_info!(
-                        "[voicy] [worker] Reloading Whisper model to '{}' from {}...",
-                        model_name,
-                        model_profile.path.display()
-                    );
-                    match stt::create_engine(&model_profile) {
-                        Ok(engine) => {
-                            stt_engine = engine;
-                            crate::log_info!(
-                                "[voicy] [worker] Whisper model '{}' reloaded successfully!",
-                                model_name
-                            );
-                            let _ = resp_tx.send(Ok(model_name));
-                        }
-                        Err(e) => {
-                            crate::log_error!(
-                                "[voicy] [worker] Failed to reload Whisper model '{}': {}",
-                                model_name, e
-                            );
-                            let _ = resp_tx.send(Err(e.to_string()));
-                        }
-                    }
-                }
-
                 SttWorkerTask::TranscribeChunk {
                     samples: raw_samples,
                     task_id,
@@ -285,7 +262,7 @@ pub(super) fn start_stt_worker(
                         &raw_samples,
                         &audio_settings,
                         task_id,
-                        &mut stt_engine,
+                        &pipeline,
                         &is_transcribing,
                         &canceled_task_id,
                         &mut session_audio_samples,
@@ -311,6 +288,7 @@ pub(super) fn start_stt_worker(
                         log_file.clone(),
                         &active_target,
                         &is_typing,
+                        &pipeline,
                     );
                 }
             }
