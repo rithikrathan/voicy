@@ -40,7 +40,6 @@ pub(super) struct DaemonContext {
     pub(super) shared_state: Arc<ws_server::SharedDaemonState>,
     pub(super) ws_server: ws_server::WsServer,
     pub(super) playback: PlaybackService,
-    #[allow(dead_code)]
     pub(super) adapter_manager: crate::adapters::manager::AdapterManager,
     pub(super) pipeline: Arc<PipelineRouter>,
 }
