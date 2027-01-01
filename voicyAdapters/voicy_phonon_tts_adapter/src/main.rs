@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ptts::checkpoint::read_config;
 use ptts::preprocess::Lang;
@@ -26,11 +26,24 @@ const MIN_CHUNK_SAMPLES: usize = 256;
 const DEFAULT_CHUNK_SAMPLES: usize = 4096;
 const DEFAULT_SAMPLE_RATE: u32 = 24_000;
 const PCM_SAMPLE_BYTES: usize = 4;
+const DEFAULT_PREBUFFER_MS: u64 = 0;
+const MAX_PREBUFFER_MS: u64 = 120_000;
+const DEFAULT_AUTO_FALLBACK_RTF: f32 = 0.95;
+const MIN_AUTO_RTF_AUDIO_SECS: f64 = 0.5;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+enum StreamingMode {
+    #[default]
+    Stream,
+    Buffered,
+    Auto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -47,6 +60,9 @@ struct PhononSettings {
     default_model: Option<String>,
     default_voice: Option<String>,
     missing_voice_policy: MissingVoicePolicy,
+    streaming_mode: StreamingMode,
+    prebuffer_ms: u64,
+    auto_fallback_rtf: f32,
     temperature: Option<f32>,
     seed: Option<u64>,
     cfg_coef: Option<f32>,
@@ -61,6 +77,9 @@ impl Default for PhononSettings {
             default_model: None,
             default_voice: None,
             missing_voice_policy: MissingVoicePolicy::default(),
+            streaming_mode: StreamingMode::default(),
+            prebuffer_ms: DEFAULT_PREBUFFER_MS,
+            auto_fallback_rtf: DEFAULT_AUTO_FALLBACK_RTF,
             temperature: None,
             seed: None,
             cfg_coef: None,
@@ -84,6 +103,15 @@ impl PhononSettings {
             if let Some(value) = parse_setting::<MissingVoicePolicy>(values, "missing_voice_policy")
             {
                 settings.missing_voice_policy = value;
+            }
+            if let Some(value) = parse_setting::<StreamingMode>(values, "streaming_mode") {
+                settings.streaming_mode = value;
+            }
+            if let Some(value) = parse_setting::<u64>(values, "prebuffer_ms") {
+                settings.prebuffer_ms = value;
+            }
+            if let Some(value) = parse_setting::<f32>(values, "auto_fallback_rtf") {
+                settings.auto_fallback_rtf = value;
             }
             if let Some(value) = parse_setting::<f32>(values, "temperature") {
                 settings.temperature = Some(value);
@@ -113,10 +141,33 @@ impl PhononSettings {
         if self.chunk_samples < MIN_CHUNK_SAMPLES {
             self.chunk_samples = MIN_CHUNK_SAMPLES;
         }
+        self.prebuffer_ms = normalize_prebuffer_ms(self.prebuffer_ms);
+        self.auto_fallback_rtf = normalize_auto_fallback_rtf(self.auto_fallback_rtf);
         self.default_model = self.default_model.and_then(trim_non_empty);
         self.default_voice = self.default_voice.and_then(trim_non_empty);
         self
     }
+}
+
+fn normalize_prebuffer_ms(value: u64) -> u64 {
+    value.min(MAX_PREBUFFER_MS)
+}
+
+fn normalize_auto_fallback_rtf(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        DEFAULT_AUTO_FALLBACK_RTF
+    }
+}
+
+fn prebuffer_target_samples(prebuffer_ms: u64, sample_rate: u32) -> usize {
+    let clamped = normalize_prebuffer_ms(prebuffer_ms);
+    if clamped == 0 || sample_rate == 0 {
+        return 0;
+    }
+    let needed = (clamped as u128 * sample_rate as u128).div_ceil(1000);
+    needed.min(usize::MAX as u128) as usize
 }
 
 fn trim_non_empty(value: String) -> Option<String> {
@@ -382,8 +433,17 @@ impl PcmChunker {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, samples: &[f32]) -> Vec<Vec<u8>> {
+        self.extend(samples);
+        self.drain_ready()
+    }
+
+    fn extend(&mut self, samples: &[f32]) {
         self.pending.extend_from_slice(samples);
+    }
+
+    fn drain_ready(&mut self) -> Vec<Vec<u8>> {
         let mut chunks = Vec::new();
         while self.pending.len() >= self.chunk_samples {
             let rest = self.pending.split_off(self.chunk_samples);
@@ -395,6 +455,100 @@ impl PcmChunker {
 
     fn finish(self) -> Vec<u8> {
         samples_to_bytes(&self.pending)
+    }
+}
+
+struct AudioOutputQueue {
+    chunker: PcmChunker,
+    sample_rate: u32,
+    mode: StreamingMode,
+    prebuffer_target_samples: usize,
+    auto_fallback_rtf: f32,
+    total_samples: usize,
+    streaming_released: bool,
+    buffering_remainder: bool,
+    emitted_any_chunk: bool,
+}
+
+impl AudioOutputQueue {
+    fn new(
+        chunk_samples: usize,
+        sample_rate: u32,
+        mode: StreamingMode,
+        prebuffer_ms: u64,
+        auto_fallback_rtf: f32,
+    ) -> Self {
+        let prebuffer_target = match mode {
+            StreamingMode::Buffered => 0,
+            StreamingMode::Stream | StreamingMode::Auto => {
+                prebuffer_target_samples(prebuffer_ms, sample_rate)
+            }
+        };
+        let buffering_remainder = mode == StreamingMode::Buffered;
+        let streaming_released = !buffering_remainder && prebuffer_target == 0;
+        Self {
+            chunker: PcmChunker::new(chunk_samples),
+            sample_rate,
+            mode,
+            prebuffer_target_samples: prebuffer_target,
+            auto_fallback_rtf: normalize_auto_fallback_rtf(auto_fallback_rtf),
+            total_samples: 0,
+            streaming_released,
+            buffering_remainder,
+            emitted_any_chunk: false,
+        }
+    }
+
+    fn push(&mut self, samples: &[f32], elapsed: Duration) -> Vec<Vec<u8>> {
+        self.chunker.extend(samples);
+        self.total_samples = self.total_samples.saturating_add(samples.len());
+
+        // In Auto mode, require both at least one full chunk and 0.5 s of audio
+        // before checking RTF so initial warm-up jitter cannot falsely trigger buffering.
+        if self.mode == StreamingMode::Auto && !self.buffering_remainder && self.sample_rate > 0 {
+            let audio_secs = self.total_samples as f64 / self.sample_rate as f64;
+            if self.total_samples >= self.chunker.chunk_samples
+                && audio_secs >= MIN_AUTO_RTF_AUDIO_SECS
+            {
+                let rtf = elapsed.as_secs_f64() / audio_secs;
+                if rtf > self.auto_fallback_rtf as f64 {
+                    self.buffering_remainder = true;
+                    self.streaming_released = false;
+                }
+            }
+        }
+
+        if self.buffering_remainder {
+            return Vec::new();
+        }
+        if !self.streaming_released {
+            if self.total_samples >= self.prebuffer_target_samples {
+                self.streaming_released = true;
+            } else {
+                return Vec::new();
+            }
+        }
+
+        let chunks = self.chunker.drain_ready();
+        if !chunks.is_empty() {
+            self.emitted_any_chunk = true;
+        }
+        chunks
+    }
+
+    fn finish(mut self) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let chunks = self.chunker.drain_ready();
+        let remainder = self.chunker.finish();
+        (chunks, remainder)
+    }
+
+    fn has_emitted_chunk(&self) -> bool {
+        self.emitted_any_chunk
+    }
+
+    #[cfg(test)]
+    fn is_buffering_remainder(&self) -> bool {
+        self.buffering_remainder
     }
 }
 
@@ -676,6 +830,26 @@ fn send_empty_audio(ctx: &WorkerContext, req_id: u64) -> TaskOutcome {
     TaskOutcome::Completed
 }
 
+fn emit_audio_chunks(
+    ctx: &WorkerContext,
+    req_id: u64,
+    sample_rate: u32,
+    chunks: Vec<Vec<u8>>,
+) -> Result<(), TaskOutcome> {
+    for chunk in chunks {
+        if let Some(interrupt) = check_interrupt(ctx, req_id) {
+            return Err(interrupt.into());
+        }
+        if let Err(e) = send_audio_chunk(ctx, req_id, sample_rate, chunk, FLAG_STREAM_CHUNK) {
+            return Err(TaskOutcome::Failed(format!(
+                "failed to send phonon audio chunk: {}",
+                e
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn process_request_text(
     ctx: &WorkerContext,
     req_id: u64,
@@ -750,7 +924,14 @@ fn process_request_text(
         max_tokens_per_chunk: options.max_tokens_per_chunk,
         post_process: None,
     };
-    let mut chunker = PcmChunker::new(config.settings.chunk_samples);
+    let mut output_queue = AudioOutputQueue::new(
+        config.settings.chunk_samples,
+        sample_rate,
+        config.settings.streaming_mode,
+        config.settings.prebuffer_ms,
+        config.settings.auto_fallback_rtf,
+    );
+    let synth_start = Instant::now();
 
     for sentence in sentences {
         if let Some(interrupt) = check_interrupt(ctx, req_id) {
@@ -758,7 +939,33 @@ fn process_request_text(
         }
         let stream = match loaded.synth.stream_with(&sentence, &speech_options) {
             Ok(stream) => stream,
-            Err(e) => return TaskOutcome::Failed(format!("phonon synthesis failed: {}", e)),
+            Err(stream_err) => {
+                if config.settings.streaming_mode == StreamingMode::Auto
+                    && !output_queue.has_emitted_chunk()
+                {
+                    match loaded.synth.say_with(&sentence, &speech_options) {
+                        Ok(samples) => {
+                            if let Some(interrupt) = check_interrupt(ctx, req_id) {
+                                return interrupt.into();
+                            }
+                            let chunks = output_queue.push(&samples, synth_start.elapsed());
+                            if let Err(outcome) =
+                                emit_audio_chunks(ctx, req_id, sample_rate, chunks)
+                            {
+                                return outcome;
+                            }
+                            continue;
+                        }
+                        Err(fallback_err) => {
+                            return TaskOutcome::Failed(format!(
+                                "phonon synthesis failed: {} (fallback failed: {})",
+                                stream_err, fallback_err
+                            ));
+                        }
+                    }
+                }
+                return TaskOutcome::Failed(format!("phonon synthesis failed: {}", stream_err));
+            }
         };
         for item in stream {
             if let Some(interrupt) = check_interrupt(ctx, req_id) {
@@ -768,17 +975,9 @@ fn process_request_text(
                 Ok(samples) => samples,
                 Err(e) => return TaskOutcome::Failed(format!("phonon synthesis failed: {}", e)),
             };
-            for chunk in chunker.push(&samples) {
-                if let Some(interrupt) = check_interrupt(ctx, req_id) {
-                    return interrupt.into();
-                }
-                if let Err(e) = send_audio_chunk(ctx, req_id, sample_rate, chunk, FLAG_STREAM_CHUNK)
-                {
-                    return TaskOutcome::Failed(format!(
-                        "failed to send phonon audio chunk: {}",
-                        e
-                    ));
-                }
+            let chunks = output_queue.push(&samples, synth_start.elapsed());
+            if let Err(outcome) = emit_audio_chunks(ctx, req_id, sample_rate, chunks) {
+                return outcome;
             }
         }
     }
@@ -786,7 +985,10 @@ fn process_request_text(
     if let Some(interrupt) = check_interrupt(ctx, req_id) {
         return interrupt.into();
     }
-    let remainder = chunker.finish();
+    let (chunks, remainder) = output_queue.finish();
+    if let Err(outcome) = emit_audio_chunks(ctx, req_id, sample_rate, chunks) {
+        return outcome;
+    }
     if let Some(interrupt) = check_interrupt(ctx, req_id) {
         return interrupt.into();
     }
@@ -1422,5 +1624,199 @@ mod tests {
         )
         .expect_err("Error policy must reject missing voice");
         assert!(err.contains("missing"));
+    }
+
+    #[test]
+    fn streaming_settings_defaults_parsing_and_clamping() {
+        let defaults = PhononSettings::default();
+        assert_eq!(defaults.streaming_mode, StreamingMode::Stream);
+        assert_eq!(defaults.prebuffer_ms, 0);
+        assert_eq!(defaults.auto_fallback_rtf, 0.95);
+
+        let stream_cfg = PhononConfig::from_init_config(&json!({
+            "settings": {
+                "streaming_mode": "stream",
+                "prebuffer_ms": 30_000,
+                "auto_fallback_rtf": 0.8
+            }
+        }));
+        assert_eq!(stream_cfg.settings.streaming_mode, StreamingMode::Stream);
+        assert_eq!(stream_cfg.settings.prebuffer_ms, 30_000);
+        assert_eq!(stream_cfg.settings.auto_fallback_rtf, 0.8);
+
+        let buffered_cfg = PhononConfig::from_init_config(&json!({
+            "settings": { "streaming_mode": "buffered" }
+        }));
+        assert_eq!(buffered_cfg.settings.streaming_mode, StreamingMode::Buffered);
+
+        let auto_cfg = PhononConfig::from_init_config(&json!({
+            "settings": { "streaming_mode": "auto" }
+        }));
+        assert_eq!(auto_cfg.settings.streaming_mode, StreamingMode::Auto);
+
+        let clamped_cfg = PhononConfig::from_init_config(&json!({
+            "settings": {
+                "prebuffer_ms": 999_999,
+                "auto_fallback_rtf": -2.0
+            }
+        }));
+        assert_eq!(clamped_cfg.settings.prebuffer_ms, 120_000);
+        assert_eq!(clamped_cfg.settings.auto_fallback_rtf, 0.95);
+
+        let negative_cfg = PhononConfig::from_init_config(&json!({
+            "settings": {
+                "prebuffer_ms": -500,
+                "auto_fallback_rtf": 0.0
+            }
+        }));
+        assert_eq!(negative_cfg.settings.prebuffer_ms, 0);
+        assert_eq!(negative_cfg.settings.auto_fallback_rtf, 0.95);
+
+        let float_cfg = PhononConfig::from_init_config(&json!({
+            "settings": {
+                "prebuffer_ms": 1500.5
+            }
+        }));
+        assert_eq!(float_cfg.settings.prebuffer_ms, 0);
+
+        let invalid_types_cfg = PhononConfig::from_init_config(&json!({
+            "settings": {
+                "streaming_mode": "unknown_mode",
+                "prebuffer_ms": "thirty",
+                "auto_fallback_rtf": true
+            }
+        }));
+        assert_eq!(invalid_types_cfg.settings.streaming_mode, StreamingMode::Stream);
+        assert_eq!(invalid_types_cfg.settings.prebuffer_ms, 0);
+        assert_eq!(invalid_types_cfg.settings.auto_fallback_rtf, 0.95);
+
+        let non_finite_settings = PhononSettings {
+            auto_fallback_rtf: f32::INFINITY,
+            ..PhononSettings::default()
+        }
+        .normalized();
+        assert_eq!(non_finite_settings.auto_fallback_rtf, 0.95);
+
+        let nan_settings = PhononSettings {
+            auto_fallback_rtf: f32::NAN,
+            ..PhononSettings::default()
+        }
+        .normalized();
+        assert_eq!(nan_settings.auto_fallback_rtf, 0.95);
+
+        // Ceiling division check: 1 ms at 24001 Hz = 25 samples
+        assert_eq!(prebuffer_target_samples(1, 24_001), 25);
+        assert_eq!(prebuffer_target_samples(30_000, 24_000), 720_000);
+        assert_eq!(prebuffer_target_samples(0, 24_000), 0);
+        assert_eq!(prebuffer_target_samples(30_000, 0), 0);
+    }
+
+    #[test]
+    fn output_queue_streams_immediately_when_prebuffer_is_zero() {
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Stream, 0, 0.95);
+        let chunks = queue.push(&[1.0, 2.0, 3.0, 4.0, 5.0], Duration::from_millis(1));
+        assert_eq!(chunks, vec![samples_to_bytes(&[1.0, 2.0, 3.0, 4.0])]);
+        assert!(queue.has_emitted_chunk());
+
+        let (tail_chunks, remainder) = queue.finish();
+        assert!(tail_chunks.is_empty());
+        assert_eq!(remainder, samples_to_bytes(&[5.0]));
+    }
+
+    #[test]
+    fn output_queue_holds_short_utterance_until_finish_when_prebuffering() {
+        let mut queue = AudioOutputQueue::new(4, 10, StreamingMode::Stream, 30_000, 0.95);
+        // 10 samples at 10 Hz = 1 s < 30 s prebuffer target
+        assert!(queue.push(&[1.0; 10], Duration::from_millis(10)).is_empty());
+        assert!(!queue.has_emitted_chunk());
+
+        let (chunks, remainder) = queue.finish();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 4 * PCM_SAMPLE_BYTES);
+        assert_eq!(chunks[1].len(), 4 * PCM_SAMPLE_BYTES);
+        assert_eq!(remainder.len(), 2 * PCM_SAMPLE_BYTES);
+    }
+
+    #[test]
+    fn output_queue_flushes_at_prebuffer_threshold_then_streams_live() {
+        // 100 Hz * 100 ms / 1000 = 10 samples threshold, chunk size = 4
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Stream, 100, 0.95);
+        assert!(queue.push(&[1.0; 5], Duration::from_millis(5)).is_empty());
+        assert!(queue.push(&[2.0; 4], Duration::from_millis(9)).is_empty());
+        assert!(!queue.has_emitted_chunk());
+
+        // Reaching 11 samples crosses the 10-sample cushion and releases two full chunks
+        let released = queue.push(&[3.0; 2], Duration::from_millis(11));
+        assert_eq!(released.len(), 2);
+        assert_eq!(released[0].len(), 4 * PCM_SAMPLE_BYTES);
+        assert_eq!(released[1].len(), 4 * PCM_SAMPLE_BYTES);
+        assert!(queue.has_emitted_chunk());
+
+        // Subsequent samples stream immediately without re-accumulating prebuffer
+        let live = queue.push(&[4.0; 2], Duration::from_millis(13));
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].len(), 4 * PCM_SAMPLE_BYTES);
+
+        let (tail_chunks, remainder) = queue.finish();
+        assert!(tail_chunks.is_empty());
+        assert_eq!(remainder, samples_to_bytes(&[4.0]));
+    }
+
+    #[test]
+    fn output_queue_buffered_mode_always_holds_until_finish() {
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Buffered, 0, 0.95);
+        assert!(queue.is_buffering_remainder());
+        assert!(queue.push(&[1.0; 20], Duration::from_millis(1)).is_empty());
+        assert!(!queue.has_emitted_chunk());
+
+        let (chunks, remainder) = queue.finish();
+        assert_eq!(chunks.len(), 5);
+        for chunk in &chunks {
+            assert_eq!(chunk.len(), 4 * PCM_SAMPLE_BYTES);
+        }
+        assert!(remainder.is_empty());
+    }
+
+    #[test]
+    fn output_queue_auto_mode_guards_warmup_and_switches_on_high_rtf() {
+        // 100 Hz, chunk = 4, warmup guard requires >= 4 samples AND >= 0.5 s (50 samples)
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Auto, 0, 0.95);
+
+        // High RTF on tiny warm-up burst (0.1 s) must NOT flip to buffering
+        let warmup = queue.push(&[1.0; 10], Duration::from_secs(5));
+        assert_eq!(warmup.len(), 2);
+        assert!(!queue.is_buffering_remainder());
+
+        // Fast once past 0.5 s (60 samples total = 0.6 s, elapsed = 0.4 s -> RTF ~0.67 <= 0.95)
+        let fast = queue.push(&[2.0; 50], Duration::from_millis(400));
+        assert!(!fast.is_empty());
+        assert!(!queue.is_buffering_remainder());
+
+        // Slow past 0.5 s (70 samples total = 0.7 s, elapsed = 1.0 s -> RTF ~1.43 > 0.95)
+        let slow = queue.push(&[3.0; 10], Duration::from_millis(1000));
+        assert!(slow.is_empty());
+        assert!(queue.is_buffering_remainder());
+
+        // Subsequent audio remains buffered until finish()
+        assert!(queue.push(&[4.0; 12], Duration::from_millis(1050)).is_empty());
+        let (chunks, remainder) = queue.finish();
+        assert_eq!(chunks.len(), 5);
+        assert_eq!(remainder.len(), 2 * PCM_SAMPLE_BYTES);
+    }
+
+    #[test]
+    fn output_queue_handles_empty_request_and_zero_sample_rate() {
+        let empty = AudioOutputQueue::new(4, 24_000, StreamingMode::Stream, 30_000, 0.95);
+        let (chunks, remainder) = empty.finish();
+        assert!(chunks.is_empty());
+        assert!(remainder.is_empty());
+
+        let mut zero_sr = AudioOutputQueue::new(4, 0, StreamingMode::Auto, 30_000, 0.95);
+        let chunks = zero_sr.push(&[1.0; 5], Duration::from_secs(10));
+        assert_eq!(chunks.len(), 1);
+        assert!(!zero_sr.is_buffering_remainder());
+        let (tail_chunks, remainder) = zero_sr.finish();
+        assert!(tail_chunks.is_empty());
+        assert_eq!(remainder, samples_to_bytes(&[1.0]));
     }
 }
