@@ -255,64 +255,93 @@ fn format_delivered_text(
     }
 }
 
-pub fn deliver_text(
-    text: &str,
-    mode: RecordingMode,
-    target: Option<&str>,
-    log_file: Option<&Path>,
-    is_first: bool,
-    press_enter: bool,
-) {
-    deliver_text_with_mode(text, mode, is_first, target, log_file, press_enter);
+/// Structured parameters for a single text delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeliveryRequest<'a> {
+    pub text: &'a str,
+    pub mode: RecordingMode,
+    pub target: Option<&'a str>,
+    pub log_file: Option<&'a Path>,
+    pub is_first: bool,
+    pub press_enter: bool,
+    pub skip_postprocess: bool,
 }
 
-pub fn deliver_text_with_mode(
-    text: &str,
-    mode: RecordingMode,
-    is_first: bool,
-    target: Option<&str>,
-    log_file: Option<&Path>,
-    press_enter: bool,
-) {
-    deliver_text_with_options(
-        text,
-        mode,
-        is_first,
-        target,
-        log_file,
-        press_enter,
-        false,
-    );
+impl<'a> DeliveryRequest<'a> {
+    pub fn new(text: &'a str, mode: RecordingMode) -> Self {
+        Self {
+            text,
+            mode,
+            target: None,
+            log_file: None,
+            is_first: true,
+            press_enter: false,
+            skip_postprocess: false,
+        }
+    }
+
+    pub fn target(mut self, target: Option<&'a str>) -> Self {
+        self.target = target;
+        self
+    }
+
+    pub fn log_file(mut self, log_file: Option<&'a Path>) -> Self {
+        self.log_file = log_file;
+        self
+    }
+
+    pub fn is_first(mut self, is_first: bool) -> Self {
+        self.is_first = is_first;
+        self
+    }
+
+    pub fn press_enter(mut self, press_enter: bool) -> Self {
+        self.press_enter = press_enter;
+        self
+    }
+
+    pub fn skip_postprocess(mut self, skip_postprocess: bool) -> Self {
+        self.skip_postprocess = skip_postprocess;
+        self
+    }
 }
 
-pub fn deliver_text_with_options(
-    text: &str,
-    mode: RecordingMode,
-    is_first: bool,
-    target: Option<&str>,
-    log_file: Option<&Path>,
-    press_enter: bool,
-    skip_postprocess: bool,
-) {
-    if text.trim().is_empty() {
+/// Choose the text to deliver and whether built-in post-processing should be skipped.
+///
+/// When an external postprocess adapter produced output, we deliver that output
+/// and skip built-in post-processing so it is not applied twice.
+pub fn resolve_postprocessed_delivery<'a>(
+    raw: &'a str,
+    postprocessed: Option<&'a str>,
+) -> (&'a str, bool) {
+    match postprocessed {
+        Some(processed) => (processed, true),
+        None => (raw, false),
+    }
+}
+
+pub fn deliver(req: DeliveryRequest<'_>) {
+    if req.text.trim().is_empty() {
         return;
     }
 
-    append_to_dataset_log(text, log_file);
+    append_to_dataset_log(req.text, req.log_file);
 
     // Channel 1: Dictation Mode (Active GUI Window typing)
-    if mode.is_dictate() {
+    if req.mode.is_dictate() {
         crate::log_info!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
-        let delivered_text = format_delivered_text(text, mode, is_first, skip_postprocess);
-        type_text(&delivered_text, press_enter);
+        let delivered_text =
+            format_delivered_text(req.text, req.mode, req.is_first, req.skip_postprocess);
+        type_text(&delivered_text, req.press_enter);
         return;
     }
 
     // Channel 2: Targeted Mode (Tmux PTY injection with dictation fallback)
-    if let Some(t) = target {
+    if let Some(t) = req.target {
         if t != "none" && !t.is_empty() {
             crate::log_info!("[voicy] [output] Delivering to tmux target '{}'...", t);
-            let processed_text = format_delivered_text(text, mode, is_first, skip_postprocess);
+            let processed_text =
+                format_delivered_text(req.text, req.mode, req.is_first, req.skip_postprocess);
 
             // Check for resend command
             let text_to_send = if processed_text.trim() == "__VOICY_RESEND__" {
@@ -328,7 +357,7 @@ pub fn deliver_text_with_options(
                 processed_text
             };
 
-            match tmux::push_text(t, &text_to_send, press_enter) {
+            match tmux::push_text(t, &text_to_send, req.press_enter) {
                 Ok(_) => {
                     return;
                 }
@@ -344,10 +373,69 @@ pub fn deliver_text_with_options(
 
     // Target is None or Tmux failed -> Clean Fallback to Desktop Dictation
     crate::log_info!("[voicy] [output] No active target set; falling back to desktop dictation...");
-    let delivered_text = if mode.is_btw() {
-        format_btw_instruction(text)
+    let delivered_text = if req.mode.is_btw() {
+        format_btw_instruction(req.text)
     } else {
-        text.to_string()
+        req.text.to_string()
     };
-    type_text(&delivered_text, press_enter);
+    type_text(&delivered_text, req.press_enter);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_request_defaults_and_builders() {
+        let log = Path::new("/tmp/voicy-test.log");
+        let req = DeliveryRequest::new("hello", RecordingMode::Dictate)
+            .target(Some("0:1.0"))
+            .log_file(Some(log))
+            .is_first(false)
+            .press_enter(true)
+            .skip_postprocess(true);
+
+        assert_eq!(req.text, "hello");
+        assert_eq!(req.mode, RecordingMode::Dictate);
+        assert_eq!(req.target, Some("0:1.0"));
+        assert_eq!(req.log_file, Some(log));
+        assert!(!req.is_first);
+        assert!(req.press_enter);
+        assert!(req.skip_postprocess);
+
+        let default_req = DeliveryRequest::new("hi", RecordingMode::Targeted);
+        assert_eq!(default_req.target, None);
+        assert_eq!(default_req.log_file, None);
+        assert!(default_req.is_first);
+        assert!(!default_req.press_enter);
+        assert!(!default_req.skip_postprocess);
+    }
+
+    #[test]
+    fn resolve_postprocessed_delivery_skips_builtin_only_when_present() {
+        assert_eq!(
+            resolve_postprocessed_delivery("raw text", Some("processed text")),
+            ("processed text", true)
+        );
+        assert_eq!(
+            resolve_postprocessed_delivery("raw text", None),
+            ("raw text", false)
+        );
+    }
+
+    #[test]
+    fn format_delivered_text_respects_mode_and_skip_flag() {
+        assert_eq!(
+            format_delivered_text("hello", RecordingMode::Targeted, true, true),
+            "hello"
+        );
+        assert_eq!(
+            format_delivered_text("hello", RecordingMode::Targeted, false, false),
+            "hello"
+        );
+        assert_eq!(
+            format_delivered_text("check logs", RecordingMode::Btw, true, true),
+            format_btw_instruction("check logs")
+        );
+    }
 }

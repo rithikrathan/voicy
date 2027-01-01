@@ -136,56 +136,41 @@ pub(super) fn handle_client_message(
                 );
 
                 let mut final_delivered_text = effective_text.clone();
-                if run_postprocess {
-                    if let Some(pipeline) = state.pipeline.get() {
-                        let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
-                        let postprocessed =
-                            pipeline.postprocess_text(&effective_text, mode, true, &skip_stages);
-                        if let Some(ref processed) = postprocessed {
-                            final_delivered_text = processed.clone();
-                            crate::host::output::deliver_text_with_options(
-                                processed,
-                                mode,
-                                true,
-                                target_str.as_deref(),
-                                state.log_file.as_deref(),
-                                false,
-                                true,
-                            );
-                        } else {
-                            crate::host::output::deliver_text_with_mode(
+                let (deliver_text, is_first, skip_postprocess, dispatch_pipeline) =
+                    if run_postprocess {
+                        if let Some(pipeline) = state.pipeline.get() {
+                            let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
+                            let postprocessed = pipeline.postprocess_text(
                                 &effective_text,
                                 mode,
                                 true,
-                                target_str.as_deref(),
-                                state.log_file.as_deref(),
-                                false,
+                                &skip_stages,
                             );
+                            if let Some(ref processed) = postprocessed {
+                                final_delivered_text = processed.clone();
+                            }
+                            let (text, skip_pp) = crate::host::output::resolve_postprocessed_delivery(
+                                &effective_text,
+                                postprocessed.as_deref(),
+                            );
+                            let dispatch_text = text.to_string();
+                            (dispatch_text, true, skip_pp, Some(pipeline))
+                        } else {
+                            (effective_text.clone(), true, false, None)
                         }
-                        pipeline.dispatch_text(
-                            postprocessed.as_deref().unwrap_or(&effective_text),
-                            mode,
-                            target_str.as_deref(),
-                        );
                     } else {
-                        crate::host::output::deliver_text_with_mode(
-                            &effective_text,
-                            mode,
-                            true,
-                            target_str.as_deref(),
-                            state.log_file.as_deref(),
-                            false,
-                        );
-                    }
-                } else {
-                    crate::host::output::deliver_text_with_mode(
-                        &effective_text,
-                        mode,
-                        false,
-                        target_str.as_deref(),
-                        state.log_file.as_deref(),
-                        false,
-                    );
+                        (effective_text.clone(), false, false, None)
+                    };
+
+                crate::host::output::deliver(
+                    crate::host::output::DeliveryRequest::new(&deliver_text, mode)
+                        .target(target_str.as_deref())
+                        .log_file(state.log_file.as_deref())
+                        .is_first(is_first)
+                        .skip_postprocess(skip_postprocess),
+                );
+                if let Some(pipeline) = dispatch_pipeline {
+                    pipeline.dispatch_text(&deliver_text, mode, target_str.as_deref());
                 }
 
                 if press_enter {

@@ -128,6 +128,63 @@ fn transcribe_chunk(
     }
 }
 
+fn maybe_save_dataset_audio(
+    samples: &[f32],
+    transcript: &str,
+    dataset_settings: &Arc<Mutex<config::DatasetSettings>>,
+) {
+    let (audio_enabled, audio_dir, embed_transcript) = {
+        let d = dataset_settings.lock_recover();
+        (d.audio_enabled, d.audio_dir.clone(), d.embed_transcript)
+    };
+    if !audio_enabled || audio_dir.as_os_str().is_empty() || samples.is_empty() {
+        return;
+    }
+    match output::save_audio_sample_with_metadata(
+        samples,
+        16000,
+        transcript,
+        &audio_dir,
+        embed_transcript,
+    ) {
+        Ok(saved_path) => {
+            crate::log_info!(
+                "[voicy] [worker] Saved audio dataset sample to: {}",
+                saved_path.display()
+            );
+        }
+        Err(e) => {
+            crate::log_error!("[voicy] [worker] Failed to save dataset audio sample: {}", e);
+        }
+    }
+}
+
+fn emit_segment(req: output::DeliveryRequest<'_>, is_typing: &Arc<AtomicBool>) {
+    is_typing.store(true, Ordering::SeqCst);
+    output::deliver(req);
+    is_typing.store(false, Ordering::SeqCst);
+}
+
+fn finalize_session(
+    mode: RecordingMode,
+    target_str: Option<&str>,
+    dispatch_text: Option<&str>,
+    is_typing: &Arc<AtomicBool>,
+    pipeline: &Arc<PipelineRouter>,
+) {
+    if let Some(text) = dispatch_text {
+        pipeline.dispatch_text(text, mode, target_str);
+    }
+
+    if mode.should_press_enter() {
+        is_typing.store(true, Ordering::SeqCst);
+        output::press_enter_key(mode, target_str);
+        is_typing.store(false, Ordering::SeqCst);
+    }
+
+    sound::play_delivered_sound();
+}
+
 fn commit_session(
     mode: RecordingMode,
     target_override: Option<String>,
@@ -155,99 +212,47 @@ fn commit_session(
     let session_samples = std::mem::take(session_audio_samples);
     session_transcript.clear();
 
-    let (audio_enabled, audio_dir, embed_transcript, text_enabled, text_log) = {
-        let d = dataset_settings.lock_recover();
-        (
-            d.audio_enabled,
-            d.audio_dir.clone(),
-            d.embed_transcript,
-            d.text_enabled,
-            d.log_file.clone(),
-        )
-    };
-
-    let effective_log: Option<PathBuf> = if text_enabled {
-        text_log.or_else(|| log_file.clone())
-    } else {
-        None
-    };
-
-    let effective_target = match target_override.as_deref() {
-        Some(t) => Some(t.to_string()),
-        None => active_target.lock_recover().clone(),
-    };
+    let effective_log = effective_log_file(dataset_settings, &log_file);
+    let effective_target = resolve_delivery_target(&target_override, active_target);
     let target_str = effective_target.as_deref();
 
-    if !full_session_text.trim().is_empty() {
-        let trimmed_session = full_session_text.trim();
+    let trimmed_session = full_session_text.trim();
+    let dispatch_text = if !trimmed_session.is_empty() {
         crate::log_info!(
             "[voicy] [worker] Session finished. Broadcasting full transcript ({} chars): \"{}\"",
             trimmed_session.len(),
             trimmed_session
         );
 
-        if audio_enabled && !audio_dir.as_os_str().is_empty() && !session_samples.is_empty() {
-            match output::save_audio_sample_with_metadata(
-                &session_samples,
-                16000,
-                trimmed_session,
-                &audio_dir,
-                embed_transcript,
-            ) {
-                Ok(saved_path) => {
-                    crate::log_info!(
-                        "[voicy] [worker] Saved audio dataset sample to: {}",
-                        saved_path.display()
-                    );
-                }
-                Err(e) => {
-                    crate::log_error!(
-                        "[voicy] [worker] Failed to save dataset audio sample: {}",
-                        e
-                    );
-                }
-            }
-        }
-
+        maybe_save_dataset_audio(&session_samples, trimmed_session, dataset_settings);
         output::copy_to_clipboard(trimmed_session);
 
         let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
         let postprocessed =
             pipeline.postprocess_text(trimmed_session, mode, true, &skip_stages);
+        let (deliver_text, skip_postprocess) =
+            output::resolve_postprocessed_delivery(trimmed_session, postprocessed.as_deref());
 
-        is_typing.store(true, Ordering::SeqCst);
-        match postprocessed.as_deref() {
-            Some(processed) => output::deliver_text_with_options(
-                processed,
-                mode,
-                true,
-                target_str,
-                effective_log.as_deref(),
-                false,
-                true,
-            ),
-            None => output::deliver_text_with_mode(
-                trimmed_session,
-                mode,
-                true,
-                target_str,
-                effective_log.as_deref(),
-                false,
-            ),
-        }
-        is_typing.store(false, Ordering::SeqCst);
+        emit_segment(
+            output::DeliveryRequest::new(deliver_text, mode)
+                .target(target_str)
+                .log_file(effective_log.as_deref())
+                .skip_postprocess(skip_postprocess),
+            is_typing,
+        );
 
-        let dispatch_text = postprocessed.as_deref().unwrap_or(trimmed_session);
-        pipeline.dispatch_text(dispatch_text, mode, target_str);
-    }
+        Some(postprocessed.unwrap_or_else(|| trimmed_session.to_string()))
+    } else {
+        None
+    };
 
-    if mode.should_press_enter() {
-        is_typing.store(true, Ordering::SeqCst);
-        output::press_enter_key(mode, target_str);
-        is_typing.store(false, Ordering::SeqCst);
-    }
-
-    sound::play_delivered_sound();
+    finalize_session(
+        mode,
+        target_str,
+        dispatch_text.as_deref(),
+        is_typing,
+        pipeline,
+    );
 }
 
 fn effective_log_file(
@@ -328,17 +333,13 @@ fn streaming_commit(
     let effective_target = resolve_delivery_target(&target_override, active_target);
     let target_str = effective_target.as_deref();
 
-    is_typing.store(true, Ordering::SeqCst);
-    output::deliver_text_with_options(
-        &deliver_text,
-        mode.without_btw(),
-        true,
-        target_str,
-        effective_log.as_deref(),
-        false,
-        true,
+    emit_segment(
+        output::DeliveryRequest::new(&deliver_text, mode.without_btw())
+            .target(target_str)
+            .log_file(effective_log.as_deref())
+            .skip_postprocess(true),
+        is_typing,
     );
-    is_typing.store(false, Ordering::SeqCst);
     *stream_delivered_any = true;
 
     crate::log_info!("[voicy] [worker] Streaming commit delivered: \"{}\"", trimmed);
@@ -371,58 +372,24 @@ fn streaming_finalize(
     session_transcript.clear();
     *stream_delivered_any = false;
     let trimmed_session = full_session_text.trim().to_string();
-    let (audio_enabled, audio_dir, embed_transcript) = {
-        let d = dataset_settings.lock_recover();
-        (
-            d.audio_enabled,
-            d.audio_dir.clone(),
-            d.embed_transcript,
-        )
-    };
     let effective_target = resolve_delivery_target(&target_override, active_target);
     let target_str = effective_target.as_deref();
 
-    if !trimmed_session.is_empty() {
+    let dispatch_text = if !trimmed_session.is_empty() {
         crate::log_info!(
             "[voicy] [worker] Streaming session finished ({} chars): \"{}\"",
             trimmed_session.len(),
             trimmed_session
         );
 
-        if audio_enabled && !audio_dir.as_os_str().is_empty() && !samples.is_empty() {
-            match output::save_audio_sample_with_metadata(
-                &samples,
-                16000,
-                &trimmed_session,
-                &audio_dir,
-                embed_transcript,
-            ) {
-                Ok(saved_path) => {
-                    crate::log_info!(
-                        "[voicy] [worker] Saved audio dataset sample to: {}",
-                        saved_path.display()
-                    );
-                }
-                Err(e) => {
-                    crate::log_error!(
-                        "[voicy] [worker] Failed to save dataset audio sample: {}",
-                        e
-                    );
-                }
-            }
-        }
-
+        maybe_save_dataset_audio(&samples, &trimmed_session, dataset_settings);
         output::copy_to_clipboard(&trimmed_session);
-        pipeline.dispatch_text(&trimmed_session, mode, target_str);
-    }
+        Some(trimmed_session.as_str())
+    } else {
+        None
+    };
 
-    if mode.should_press_enter() {
-        is_typing.store(true, Ordering::SeqCst);
-        output::press_enter_key(mode, target_str);
-        is_typing.store(false, Ordering::SeqCst);
-    }
-
-    sound::play_delivered_sound();
+    finalize_session(mode, target_str, dispatch_text, is_typing, pipeline);
 }
 
 pub(super) fn start_stt_worker(
