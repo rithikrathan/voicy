@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use crate::host::target::TargetState;
+use crate::utils::mutex::MutexExt;
 
 use super::panes::{list_tmux_panes, pane_names_for_targets, resolve_pane_names};
 use super::protocol::{
@@ -35,7 +36,7 @@ fn current_snapshot(
     state: &SharedDaemonState,
 ) -> (Option<String>, HashMap<u8, String>) {
     let ts = TargetState::load();
-    let primary = state.active_target.lock().ok().and_then(|t| t.clone());
+    let primary = state.active_target.lock_recover().clone();
     (primary, ts.slots)
 }
 

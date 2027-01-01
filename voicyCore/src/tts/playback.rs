@@ -2,6 +2,7 @@
 
 use crate::host::sink::{pause_media, resume_media};
 use crate::utils::audio_out::ValidatedOutputStream;
+use crate::utils::mutex::MutexExt;
 use rodio::Sink;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -250,7 +251,7 @@ impl PlaybackService {
                                     }
                                     {
                                         let mut guard =
-                                            cs_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                            cs_clone.lock_recover();
                                         *guard = Some(Arc::clone(&sink));
                                     }
                                     if !media_is_paused {
@@ -391,8 +392,7 @@ impl PlaybackService {
                                             }
                                             {
                                                 let mut guard = cs_clone
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
+                                                    .lock_recover();
                                                 *guard = Some(Arc::clone(&new_sink));
                                             }
                                             sink = Some(new_sink);
@@ -469,7 +469,7 @@ impl PlaybackService {
                     }
 
                     {
-                        let mut guard = cs_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = cs_clone.lock_recover();
                         *guard = None;
                     }
                     active_clone.store(0, Ordering::SeqCst);
@@ -543,8 +543,7 @@ impl PlaybackService {
         let guard = self
             .inner
             .current_sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_recover();
         if let Some(ref sink) = *guard {
             sink.pause();
         }
@@ -555,8 +554,7 @@ impl PlaybackService {
         let guard = self
             .inner
             .current_sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_recover();
         if let Some(ref sink) = *guard {
             sink.play();
         }
@@ -568,8 +566,7 @@ impl PlaybackService {
         let mut guard = self
             .inner
             .current_sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_recover();
         if let Some(sink) = guard.take() {
             sink.stop();
         }
@@ -589,8 +586,7 @@ impl PlaybackService {
         let mut guard = self
             .inner
             .current_sink
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_recover();
         if let Some(sink) = guard.take() {
             sink.stop();
         }

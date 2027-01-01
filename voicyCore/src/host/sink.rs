@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::process::Command;
 use std::sync::Mutex;
 
+use crate::utils::mutex::MutexExt;
+
 struct MediaPauseState {
     ref_count: usize,
     paused_players: HashSet<String>,
@@ -19,10 +21,7 @@ lazy_static::lazy_static! {
 /// or prematurely resume paused players.
 pub fn pause_media() {
     let should_pause = {
-        let mut state = match MEDIA_STATE.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut state = MEDIA_STATE.lock_recover();
         state.ref_count += 1;
         state.ref_count == 1
     };
@@ -70,10 +69,7 @@ pub fn pause_media() {
 
     // Re-check ref_count under lock so a concurrent resume doesn't leave players stuck paused
     let rollback = {
-        let mut state = match MEDIA_STATE.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut state = MEDIA_STATE.lock_recover();
         if state.ref_count > 0 {
             for p in newly_paused {
                 state.paused_players.insert(p);
@@ -95,10 +91,7 @@ pub fn pause_media() {
 /// all MPRIS media players that were paused by `pause_media`.
 pub fn resume_media() {
     let players_to_resume = {
-        let mut state = match MEDIA_STATE.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut state = MEDIA_STATE.lock_recover();
 
         if state.ref_count > 0 {
             state.ref_count -= 1;
@@ -124,10 +117,7 @@ pub fn resume_media() {
 /// Useful on daemon exit, error unwinding, or full cancellation.
 pub fn force_resume_media() {
     let players_to_resume = {
-        let mut state = match MEDIA_STATE.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut state = MEDIA_STATE.lock_recover();
         state.ref_count = 0;
         std::mem::take(&mut state.paused_players)
     };

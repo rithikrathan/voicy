@@ -7,6 +7,7 @@ use crate::adapters::pipeline::PipelineRouter;
 use crate::config;
 use crate::host::output;
 use crate::stt::preprocess;
+use crate::utils::mutex::MutexExt;
 use crate::utils::sound;
 use voicy_protocol::AdapterStage;
 
@@ -158,7 +159,7 @@ fn commit_session(
     session_transcript.clear();
 
     let (audio_enabled, audio_dir, embed_transcript, text_enabled, text_log) = {
-        let d = dataset_settings.lock().unwrap();
+        let d = dataset_settings.lock_recover();
         (
             d.audio_enabled,
             d.audio_dir.clone(),
@@ -176,7 +177,7 @@ fn commit_session(
 
     let effective_target = match target_override.as_deref() {
         Some(t) => Some(t.to_string()),
-        None => active_target.lock().ok().and_then(|t| t.clone()),
+        None => active_target.lock_recover().clone(),
     };
     let target_str = effective_target.as_deref();
 
@@ -257,7 +258,7 @@ fn effective_log_file(
     log_file: &Option<PathBuf>,
 ) -> Option<PathBuf> {
     let (text_enabled, text_log) = {
-        let d = dataset_settings.lock().unwrap();
+        let d = dataset_settings.lock_recover();
         (d.text_enabled, d.log_file.clone())
     };
     if text_enabled {
@@ -273,7 +274,7 @@ fn resolve_delivery_target(
 ) -> Option<String> {
     match target_override.as_deref() {
         Some(t) => Some(t.to_string()),
-        None => active_target.lock().ok().and_then(|t| t.clone()),
+        None => active_target.lock_recover().clone(),
     }
 }
 
@@ -377,7 +378,7 @@ fn streaming_finalize(
     *stream_delivered_any = false;
     let trimmed_session = full_session_text.trim().to_string();
     let (audio_enabled, audio_dir, embed_transcript) = {
-        let d = dataset_settings.lock().unwrap();
+        let d = dataset_settings.lock_recover();
         (
             d.audio_enabled,
             d.audio_dir.clone(),

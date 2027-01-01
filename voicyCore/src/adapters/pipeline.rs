@@ -5,6 +5,7 @@ use crate::adapters::manager::{AdapterManager, HaltAfter, ResponseEvent, SpawnMo
 use crate::stt;
 use crate::tts;
 use crate::tts::playback::{PlaybackService, StreamPlaybackHandle};
+use crate::utils::mutex::MutexExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,8 +124,7 @@ impl ActiveTtsGuard {
         req_id: u64,
     ) -> Self {
         active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recover()
             .push((job_id, id.clone(), req_id));
         Self {
             active,
@@ -137,7 +137,7 @@ impl ActiveTtsGuard {
 
 impl Drop for ActiveTtsGuard {
     fn drop(&mut self) {
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self.active.lock_recover();
         active.retain(|(job_id, id, req_id)| {
             !(*job_id == self.job_id && id == &self.id && *req_id == self.req_id)
         });
@@ -165,14 +165,14 @@ struct ActiveSttGuard {
 
 impl ActiveSttGuard {
     fn new(active: Arc<Mutex<Option<(String, u64)>>>, id: String, req_id: u64) -> Self {
-        *active.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), req_id));
+        *active.lock_recover() = Some((id.clone(), req_id));
         Self { active, id, req_id }
     }
 }
 
 impl Drop for ActiveSttGuard {
     fn drop(&mut self) {
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = self.active.lock_recover();
         let matches = active
             .as_ref()
             .map(|(id, req_id)| id == &self.id && *req_id == self.req_id)
@@ -604,7 +604,7 @@ impl PipelineRouter {
         ) {
             Ok((processed, _)) => processed,
             Err(e) => {
-                println!(
+                crate::log_warn!(
                     "[voicy] [pipeline] AudioPreprocess adapter '{}' failed: {}; falling back to built-in",
                     id, e
                 );
@@ -778,7 +778,7 @@ impl PipelineRouter {
         match request_text_adapter(&self.manager, &id, &input, meta, timeout_for_entry(&entry)) {
             Ok(result) => Some(result),
             Err(e) => {
-                println!(
+                crate::log_warn!(
                     "[voicy] [pipeline] TextPostprocess adapter '{}' failed: {}; falling back to built-in",
                     id, e
                 );
@@ -804,14 +804,14 @@ impl PipelineRouter {
             .name("dispatch-adapter".to_string())
             .spawn(move || {
                 if let Err(e) = request_json_adapter(&manager, &dispatch_id, payload, timeout) {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] [pipeline] Dispatch adapter '{}' failed: {}",
                         dispatch_id, e
                     );
                 }
             })
         {
-            println!(
+            crate::log_warn!(
                 "[voicy] [pipeline] Failed to spawn Dispatch adapter '{}' thread: {}",
                 id, e
             );
@@ -836,7 +836,7 @@ impl PipelineRouter {
         match request_text_adapter(&self.manager, &id, &input, meta, timeout_for_entry(&entry)) {
             Ok(result) => result,
             Err(e) => {
-                println!(
+                crate::log_warn!(
                     "[voicy] [pipeline] TextPreprocess adapter '{}' failed: {}; falling back to built-in",
                     id, e
                 );
@@ -961,12 +961,11 @@ impl PipelineRouter {
     pub fn cancel_stt(&self) {
         let active = self
             .active_stt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recover()
             .take();
         if let Some((id, req_id)) = active {
             if let Err(e) = self.manager.cancel_request(&id, req_id) {
-                println!(
+                crate::log_warn!(
                     "[voicy] [pipeline] Failed to cancel STT request {} on '{}': {}",
                     req_id, id, e
                 );
@@ -977,12 +976,12 @@ impl PipelineRouter {
     pub fn cancel_tts_current(&self) {
         let active_job_id = self.playback.active_job_id();
         let selected = {
-            let active = self.active_tts.lock().unwrap_or_else(|e| e.into_inner());
+            let active = self.active_tts.lock_recover();
             select_active_tts_request(&active, active_job_id)
         };
         if let Some((id, req_id)) = selected {
             if let Err(e) = self.manager.cancel_request(&id, req_id) {
-                println!(
+                crate::log_warn!(
                     "[voicy] [pipeline] Failed to cancel TTS request {} on '{}': {}",
                     req_id, id, e
                 );
@@ -993,12 +992,11 @@ impl PipelineRouter {
     pub fn cancel_tts_all(&self) {
         let active: Vec<(u64, String, u64)> = self
             .active_tts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_recover()
             .clone();
         for (_, id, req_id) in active {
             if let Err(e) = self.manager.cancel_request(&id, req_id) {
-                println!(
+                crate::log_warn!(
                     "[voicy] [pipeline] Failed to cancel TTS request {} on '{}': {}",
                     req_id, id, e
                 );
@@ -1031,7 +1029,7 @@ fn apply_audio_postprocess(
     ) {
         Ok((processed, _)) => processed,
         Err(e) => {
-            println!(
+            crate::log_warn!(
                 "[voicy] [pipeline] AudioPostprocess adapter '{}' failed: {}; passing audio through",
                 id, e
             );
@@ -1063,7 +1061,7 @@ fn forward_tts_audio(
             handle.push_chunk(samples, audio.sample_rate);
         }
         Err(e) => {
-            println!(
+            crate::log_warn!(
                 "[voicy] [pipeline] Failed to decode TTS chunk from '{}' (req {}): {}",
                 adapter_id, req_id, e
             );
@@ -1121,21 +1119,21 @@ fn run_tts_stream(
                 break;
             }
             Ok(ResponseEvent::Err(e)) => {
-                println!(
+                crate::log_warn!(
                     "[voicy] [pipeline] TTS adapter '{}' error for request {}: {}",
                     adapter_id, req_id, e
                 );
                 break;
             }
             Ok(ResponseEvent::Done(other)) => {
-                println!(
+                crate::log_warn!(
                     "[voicy] [pipeline] Unexpected TTS response from '{}' (req {}): {:?}",
                     adapter_id, req_id, other
                 );
                 break;
             }
             Ok(ResponseEvent::Chunk(other)) => {
-                println!(
+                crate::log_warn!(
                     "[voicy] [pipeline] Unexpected TTS stream chunk from '{}' (req {}): {:?}",
                     adapter_id, req_id, other
                 );
@@ -1151,7 +1149,7 @@ fn run_tts_stream(
 
     if let Some((name, instance_id)) = halt_instance {
         if let Err(e) = manager.halt_adapter_instance(&name, instance_id) {
-            println!(
+            crate::log_warn!(
                 "[voicy] [pipeline] Failed to halt one-shot TTS adapter '{}' (instance {}): {}",
                 name, instance_id, e
             );
@@ -1267,9 +1265,9 @@ mod tests {
         let active = Arc::new(Mutex::new(vec![(7, "a".to_string(), 2)]));
         {
             let _guard = ActiveTtsGuard::new(Arc::clone(&active), 3, "a".to_string(), 1);
-            assert_eq!(active.lock().unwrap().len(), 2);
+            assert_eq!(active.lock_recover().len(), 2);
         }
-        assert_eq!(*active.lock().unwrap(), vec![(7, "a".to_string(), 2)]);
+        assert_eq!(*active.lock_recover(), vec![(7, "a".to_string(), 2)]);
     }
 
     #[test]

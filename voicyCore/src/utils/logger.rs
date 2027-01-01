@@ -6,6 +6,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::utils::mutex::MutexExt;
+
 static SUBSCRIBERS: Mutex<Vec<Sender<String>>> = Mutex::new(Vec::new());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -50,9 +52,7 @@ fn max_level() -> Level {
 /// Registers a live log subscriber and returns the receiving end of its channel.
 pub fn subscribe() -> Receiver<String> {
     let (tx, rx) = channel();
-    let mut subscribers = SUBSCRIBERS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut subscribers = SUBSCRIBERS.lock_recover();
     subscribers.push(tx);
     rx
 }
@@ -70,9 +70,7 @@ pub fn log(level: Level, message: &str) {
         message
     );
 
-    let mut subscribers = SUBSCRIBERS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut subscribers = SUBSCRIBERS.lock_recover();
     subscribers.retain(|subscriber| subscriber.send(line.clone()).is_ok());
 }
 

@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::SyncSender;
 
 use crate::host::target::TargetState;
+use crate::utils::mutex::MutexExt;
 use voicy_protocol::AdapterStage;
 
 use super::actions::dispatch_action;
@@ -40,7 +41,7 @@ fn resolve_target(
         };
     }
 
-    let active = state.active_target.lock().ok().and_then(|t| t.clone());
+    let active = state.active_target.lock_recover().clone();
     ResolvedTarget::Target(active)
 }
 
@@ -73,7 +74,7 @@ pub(super) fn handle_client_message(
                     is_dictate,
                     slot
                 );
-                let _lock = state.input_lock.lock();
+                let _lock = state.input_lock.lock_recover();
 
                 // Resolve `__VOICY_RESEND__` here so the placeholder is never handed
                 // to delivery modes (dictate / slot / none) that would type it literally.
@@ -118,17 +119,13 @@ pub(super) fn handle_client_message(
                                     request_id,
                                 },
                             );
-                            if let Ok(mut st) = state.client_active_state.lock() {
-                                *st = "idle".to_string();
-                            }
+                            *state.client_active_state.lock_recover() = "idle".to_string();
                             state.is_typing.store(false, Ordering::SeqCst);
                             return;
                         }
                     };
 
-                if let Ok(mut st) = state.client_active_state.lock() {
-                    *st = "typing".to_string();
-                }
+                *state.client_active_state.lock_recover() = "typing".to_string();
                 state.is_typing.store(true, Ordering::SeqCst);
                 broadcast_msg(
                     clients,
@@ -222,9 +219,7 @@ pub(super) fn handle_client_message(
                 }
 
                 state.is_typing.store(false, Ordering::SeqCst);
-                if let Ok(mut st) = state.client_active_state.lock() {
-                    *st = "idle".to_string();
-                }
+                *state.client_active_state.lock_recover() = "idle".to_string();
                 broadcast_msg(
                     clients,
                     &DaemonOutMessage::StateUpdate {
@@ -239,7 +234,7 @@ pub(super) fn handle_client_message(
                 target,
             } => {
                 crate::log_info!("[voicy] [ws] Received key press: {}", key);
-                let _lock = state.input_lock.lock();
+                let _lock = state.input_lock.lock_recover();
 
                 let target_owned =
                     match resolve_target(is_dictate, target.as_deref(), slot, state) {
@@ -289,9 +284,7 @@ pub(super) fn handle_client_message(
             ClientInMessage::ClientState { state: client_st } => {
                 crate::log_info!("[voicy] [ws] Client state update: {}", client_st);
                 let lower = client_st.trim().to_lowercase();
-                if let Ok(mut st) = state.client_active_state.lock() {
-                    *st = lower.clone();
-                }
+                *state.client_active_state.lock_recover() = lower.clone();
                 let mapped = match lower.as_str() {
                     "listening" => "client_listening",
                     "transmitting" => "client_transmitting",

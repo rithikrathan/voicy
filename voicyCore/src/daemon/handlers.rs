@@ -3,8 +3,8 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::comms::remote::ws_server;
-use crate::config;
 use crate::stt::state::SttState;
+use crate::utils::mutex::MutexExt;
 use voicy_protocol::AdapterStage;
 
 use super::commands::ParsedCommand;
@@ -219,7 +219,7 @@ pub(super) fn handle_dataset_command(
 ) {
     match parsed.base_cmd.as_str() {
         "DATASET:STATUS" => {
-            let d = ctx.dataset_settings.lock().unwrap();
+            let d = ctx.dataset_settings.lock_recover();
             let resp = format!(
                 "Audio Dataset: {} (Dir: {})\nText Dataset:  {} (Log: {})\nMetadata Embed: {}\n",
                 if d.audio_enabled {
@@ -248,7 +248,7 @@ pub(super) fn handle_dataset_command(
 
         "DATASET:AUDIO:ON" => {
             {
-                let mut d = ctx.dataset_settings.lock().unwrap();
+                let mut d = ctx.dataset_settings.lock_recover();
                 d.audio_enabled = true;
             }
             ctx.voicy_cfg.dataset.audio_enabled = true;
@@ -258,7 +258,7 @@ pub(super) fn handle_dataset_command(
 
         "DATASET:AUDIO:OFF" => {
             {
-                let mut d = ctx.dataset_settings.lock().unwrap();
+                let mut d = ctx.dataset_settings.lock_recover();
                 d.audio_enabled = false;
             }
             ctx.voicy_cfg.dataset.audio_enabled = false;
@@ -267,7 +267,7 @@ pub(super) fn handle_dataset_command(
         }
 
         "DATASET:AUDIO:STATUS" => {
-            let d = ctx.dataset_settings.lock().unwrap();
+            let d = ctx.dataset_settings.lock_recover();
             let resp = format!(
                 "Audio Dataset: {} (Dir: {})\n",
                 if d.audio_enabled {
@@ -282,7 +282,7 @@ pub(super) fn handle_dataset_command(
 
         "DATASET:TEXT:ON" => {
             {
-                let mut d = ctx.dataset_settings.lock().unwrap();
+                let mut d = ctx.dataset_settings.lock_recover();
                 d.text_enabled = true;
             }
             ctx.voicy_cfg.dataset.text_enabled = true;
@@ -292,7 +292,7 @@ pub(super) fn handle_dataset_command(
 
         "DATASET:TEXT:OFF" => {
             {
-                let mut d = ctx.dataset_settings.lock().unwrap();
+                let mut d = ctx.dataset_settings.lock_recover();
                 d.text_enabled = false;
             }
             ctx.voicy_cfg.dataset.text_enabled = false;
@@ -301,7 +301,7 @@ pub(super) fn handle_dataset_command(
         }
 
         "DATASET:TEXT:STATUS" => {
-            let d = ctx.dataset_settings.lock().unwrap();
+            let d = ctx.dataset_settings.lock_recover();
             let resp = format!(
                 "Text Dataset: {} (Log: {})\n",
                 if d.text_enabled {

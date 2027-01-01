@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::adapters::adapter_config::AdapterEntry;
+use crate::utils::mutex::MutexExt;
 use voicy_protocol::{
     recv_adapter_msg, send_core_msg, Adapter, AdapterMsg, AdapterStage, AdapterState, AudioFrame,
     CoreMsg, FLAG_STREAM_CHUNK, FLAG_STREAM_END,
@@ -94,7 +95,7 @@ fn validate_hello_stage(
             id, reported, configured
         ))
     } else {
-        println!(
+        crate::log_warn!(
             "[voicy] Warning: Adapter '{}' reported stage {:?}, expected {:?}; allowing non-primary adapter",
             id, reported, configured
         );
@@ -131,7 +132,7 @@ impl AdapterHandle {
     /// Fails all pending request and pong waiters, dropping their senders.
     pub fn fail_waiters(&mut self, reason: &str) {
         let waiters: Vec<mpsc::SyncSender<ResponseEvent>> = {
-            let mut pending = self.pending.lock().unwrap();
+            let mut pending = self.pending.lock_recover();
             pending.drain().map(|(_, tx)| tx).collect()
         };
         self.pong_waiters.clear();
@@ -194,7 +195,7 @@ impl AdapterManager {
         spec: AdapterSpec,
         consecutive_failures: u32,
     ) -> io::Result<String> {
-        let _spawn_guard = self.spawn_lock.lock().unwrap();
+        let _spawn_guard = self.spawn_lock.lock_recover();
         self.spawn_adapter_with_failures_locked(spec, consecutive_failures)
     }
 
@@ -212,7 +213,7 @@ impl AdapterManager {
             }
         }
 
-        println!(
+        crate::log_info!(
             "[voicy] Spawning adapter binary: {}",
             spec.bin_path.display()
         );
@@ -235,7 +236,7 @@ impl AdapterManager {
         let id = match spec.name {
             Some(ref expected) => {
                 if reported_id != *expected {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] Warning: Adapter reported id '{}' but expected '{}'; using '{}'",
                         reported_id, expected, expected
                     );
@@ -306,15 +307,15 @@ impl AdapterManager {
         };
 
         {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             adapters.insert(id.clone(), handle);
         }
 
         if let Err(e) = send_via_writer(&writer, &init_msg) {
-            println!("[voicy] Failed to send Init to adapter '{}': {}", id, e);
+            crate::log_error!("[voicy] Failed to send Init to adapter '{}': {}", id, e);
         }
 
-        println!(
+        crate::log_info!(
             "[voicy] Adapter '{}' registered for stage {:?} (primary={})",
             id, stage, spec.is_primary
         );
@@ -359,7 +360,7 @@ impl AdapterManager {
 
     /// Accepts a single incoming adapter socket connection within the given timeout.
     fn accept_with_timeout(&self, timeout: Duration) -> io::Result<UnixStream> {
-        let listener = self.listener.lock().unwrap();
+        let listener = self.listener.lock_recover();
         listener.set_nonblocking(true)?;
         let deadline = Instant::now() + timeout;
         let result = loop {
@@ -394,14 +395,14 @@ impl AdapterManager {
             let msg: Option<AdapterMsg> = match recv_adapter_msg(&mut reader) {
                 Ok(m) => m,
                 Err(e) => {
-                    println!("[voicy] Adapter '{}' read error: {}", id, e);
+                    crate::log_warn!("[voicy] Adapter '{}' read error: {}", id, e);
                     manager.handle_adapter_dead(&id, instance_id);
                     break;
                 }
             };
 
             let Some(msg) = msg else {
-                println!("[voicy] Adapter '{}' closed connection (EOF)", id);
+                crate::log_warn!("[voicy] Adapter '{}' closed connection (EOF)", id);
                 manager.handle_adapter_dead(&id, instance_id);
                 break;
             };
@@ -419,10 +420,10 @@ impl AdapterManager {
 
             match msg {
                 AdapterMsg::Hello { .. } => {
-                    println!("[voicy] Unexpected duplicate Hello from '{}'", id);
+                    crate::log_warn!("[voicy] Unexpected duplicate Hello from '{}'", id);
                 }
                 AdapterMsg::Capabilities { capabilities } => {
-                    let mut adapters = manager.adapters.lock().unwrap();
+                    let mut adapters = manager.adapters.lock_recover();
                     if let Some(handle) = adapters.get_mut(&id) {
                         if handle.instance_id == instance_id {
                             handle.capabilities = capabilities.into_iter().collect();
@@ -433,12 +434,12 @@ impl AdapterManager {
                     manager.handle_state_changed(&id, instance_id, state);
                 }
                 AdapterMsg::Pong { name } => {
-                    println!(
+                    crate::log_debug!(
                         "[voicy] Pong from adapter '{}' (reported name='{}')",
                         id, name
                     );
                     let waiters = {
-                        let mut adapters = manager.adapters.lock().unwrap();
+                        let mut adapters = manager.adapters.lock_recover();
                         match adapters.get_mut(&id) {
                             Some(handle) if handle.instance_id == instance_id => {
                                 std::mem::take(&mut handle.pong_waiters)
@@ -455,12 +456,12 @@ impl AdapterManager {
                     message,
                     ..
                 } => {
-                    println!(
+                    crate::log_error!(
                         "[voicy] Adapter '{}' error (req {:?}): {}",
                         id, req_id, message
                     );
                     let tx = {
-                        let mut pending = pending.lock().unwrap();
+                        let mut pending = pending.lock_recover();
                         req_id.and_then(|rid| pending.remove(&rid))
                     };
                     if let Some(tx) = tx {
@@ -479,7 +480,7 @@ impl AdapterManager {
         let mut to_send: Option<(Arc<Mutex<UnixStream>>, Vec<CoreMsg>)> = None;
 
         {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             let Some(handle) = adapters.get_mut(id) else {
                 return;
             };
@@ -489,7 +490,7 @@ impl AdapterManager {
 
             match handle.adapter.state.try_transition(next) {
                 Ok(prev) => {
-                    println!("[voicy] Adapter '{}' state: {:?} -> {:?}", id, prev, next);
+                    crate::log_info!("[voicy] Adapter '{}' state: {:?} -> {:?}", id, prev, next);
                     if next != AdapterState::SUSPEND {
                         handle.resume_sent = false;
                     }
@@ -513,7 +514,7 @@ impl AdapterManager {
                     }
                 }
                 Err(err) => {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] Rejected invalid state transition for '{}': {}",
                         id, err
                     );
@@ -524,7 +525,7 @@ impl AdapterManager {
         if let Some((writer, msgs)) = to_send {
             for msg in msgs {
                 if let Err(e) = send_via_writer(&writer, &msg) {
-                    println!("[voicy] Failed to drain queued message to '{}': {}", id, e);
+                    crate::log_warn!("[voicy] Failed to drain queued message to '{}': {}", id, e);
                 }
             }
         }
@@ -536,7 +537,7 @@ impl AdapterManager {
         let crash_tail: Vec<String>;
 
         {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             let Some(handle) = adapters.get_mut(id) else {
                 return;
             };
@@ -548,7 +549,7 @@ impl AdapterManager {
             let mut child_still_running = false;
             match handle.child.try_wait() {
                 Ok(Some(status)) => {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] Adapter '{}' exited with code {:?}, signal {:?}",
                         id,
                         status.code(),
@@ -556,17 +557,16 @@ impl AdapterManager {
                     );
                 }
                 Ok(None) => {
-                    println!("[voicy] Adapter '{}' child is still running", id);
+                    crate::log_warn!("[voicy] Adapter '{}' child is still running", id);
                     child_still_running = true;
                 }
                 Err(e) => {
-                    println!("[voicy] Adapter '{}' try_wait error: {}", id, e);
+                    crate::log_warn!("[voicy] Adapter '{}' try_wait error: {}", id, e);
                 }
             }
             crash_tail = handle
                 .output_tail
-                .lock()
-                .unwrap()
+                .lock_recover()
                 .iter()
                 .cloned()
                 .collect();
@@ -588,7 +588,7 @@ impl AdapterManager {
 
                 if handle.consecutive_failures >= handle.spec.max_failures {
                     handle.permanently_failed = true;
-                    println!(
+                    crate::log_error!(
                         "[voicy] Adapter '{}' permanently failed after {} consecutive failures (primary={})",
                         id,
                         handle.consecutive_failures,
@@ -617,19 +617,19 @@ impl AdapterManager {
         }
 
         if !crash_tail.is_empty() {
-            println!("[voicy] Buffered output for adapter '{}':", id);
+            crate::log_warn!("[voicy] Buffered output for adapter '{}':", id);
             for line in crash_tail {
-                println!("[voicy]   {}", line);
+                crate::log_info!("[voicy]   {}", line);
             }
         }
 
         if let Some((spec, failures, max_failures)) = restart_info {
-            println!(
+            crate::log_info!(
                 "[voicy] Restarting adapter '{}' (attempt {}/{})",
                 id, failures, max_failures
             );
             if let Err(e) = self.spawn_adapter_with_failures(spec, failures) {
-                println!("[voicy] Restart failed for adapter '{}': {}", id, e);
+                crate::log_error!("[voicy] Restart failed for adapter '{}': {}", id, e);
             }
         }
     }
@@ -637,7 +637,7 @@ impl AdapterManager {
     /// Routes a message directly to an adapter by unique ID, queuing or auto-resuming as needed.
     pub fn send_to_id(&self, id: &str, msg: CoreMsg) -> io::Result<()> {
         let action = {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             let handle = adapters.get_mut(id).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -647,7 +647,7 @@ impl AdapterManager {
 
             if handle.permanently_failed {
                 if handle.adapter.is_primary {
-                    println!(
+                    crate::log_error!(
                         "[voicy] Ignoring message for permanently failed primary adapter '{}'",
                         id
                     );
@@ -682,7 +682,7 @@ impl AdapterManager {
             Ok(()) => Ok(()),
             Err(e) => {
                 if is_resume {
-                    let mut adapters = self.adapters.lock().unwrap();
+                    let mut adapters = self.adapters.lock_recover();
                     if let Some(handle) = adapters.get_mut(id) {
                         if handle.instance_id == instance_id {
                             handle.resume_sent = false;
@@ -708,8 +708,7 @@ impl AdapterManager {
     /// Returns true when the adapter has registered the given capability.
     pub fn has_capability_for_id(&self, id: &str, cap: &str) -> bool {
         self.adapters
-            .lock()
-            .unwrap()
+            .lock_recover()
             .get(id)
             .map(|handle| handle.is_alive() && handle.capabilities.contains(cap))
             .unwrap_or(false)
@@ -755,7 +754,7 @@ impl AdapterManager {
         flags: u8,
     ) -> io::Result<()> {
         let writer = {
-            let adapters = self.adapters.lock().unwrap();
+            let adapters = self.adapters.lock_recover();
             let handle = adapters.get(id).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -774,7 +773,7 @@ impl AdapterManager {
                     format!("Adapter '{}' is not running", id),
                 ));
             }
-            if !handle.pending.lock().unwrap().contains_key(&req_id) {
+            if !handle.pending.lock_recover().contains_key(&req_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("Stream request {} is not active on adapter '{}'", req_id, id),
@@ -808,7 +807,7 @@ impl AdapterManager {
         }
 
         let (req_id, rx, pending, action) = {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             let handle = adapters.get_mut(id).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -834,11 +833,11 @@ impl AdapterManager {
             msg.set_req_id(req_id);
             let (tx, rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
             let pending = Arc::clone(&handle.pending);
-            pending.lock().unwrap().insert(req_id, tx);
+            pending.lock_recover().insert(req_id, tx);
             let planned = match plan_send_locked(id, handle, msg) {
                 Ok(planned) => planned,
                 Err(e) => {
-                    pending.lock().unwrap().remove(&req_id);
+                    pending.lock_recover().remove(&req_id);
                     return Err(e);
                 }
             };
@@ -848,7 +847,7 @@ impl AdapterManager {
 
         if let Some((writer, instance_id, msg)) = action {
             if let Err(e) = self.write_planned(id, instance_id, &writer, msg) {
-                pending.lock().unwrap().remove(&req_id);
+                pending.lock_recover().remove(&req_id);
                 return Err(e);
             }
         }
@@ -907,11 +906,11 @@ impl AdapterManager {
 
     pub(crate) fn remove_pending(&self, id: &str, req_id: u64) {
         let pending = {
-            let adapters = self.adapters.lock().unwrap();
+            let adapters = self.adapters.lock_recover();
             adapters.get(id).map(|handle| Arc::clone(&handle.pending))
         };
         if let Some(pending) = pending {
-            pending.lock().unwrap().remove(&req_id);
+            pending.lock_recover().remove(&req_id);
         }
     }
 
@@ -999,7 +998,7 @@ impl AdapterManager {
     /// Sends Cancel directly to an adapter without queuing behind a BUSY request.
     pub fn cancel_request(&self, id: &str, req_id: u64) -> io::Result<()> {
         let (action, cancelled_tx) = {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             let handle = adapters.get_mut(id).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -1009,7 +1008,7 @@ impl AdapterManager {
 
             if handle.permanently_failed {
                 if handle.adapter.is_primary {
-                    println!(
+                    crate::log_error!(
                         "[voicy] Ignoring message for permanently failed primary adapter '{}'",
                         id
                     );
@@ -1029,7 +1028,7 @@ impl AdapterManager {
                 (Arc::clone(&handle.writer), handle.instance_id, msg)
             });
             let cancelled_tx = if was_queued {
-                handle.pending.lock().unwrap().remove(&req_id)
+                handle.pending.lock_recover().remove(&req_id)
             } else {
                 None
             };
@@ -1058,7 +1057,7 @@ impl AdapterManager {
     /// Manually reloads an adapter by halting it and spawning a fresh instance with reset failures.
     pub fn reload_adapter(&self, id: &str) -> io::Result<()> {
         let spec = {
-            let adapters = self.adapters.lock().unwrap();
+            let adapters = self.adapters.lock_recover();
             let handle = adapters.get(id).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -1075,7 +1074,7 @@ impl AdapterManager {
     /// Reloads an adapter by halting it and spawning a fresh instance from a freshly loaded spec.
     pub fn reload_adapter_with_spec(&self, id: &str, spec: AdapterSpec) -> io::Result<()> {
         {
-            let adapters = self.adapters.lock().unwrap();
+            let adapters = self.adapters.lock_recover();
             if !adapters.contains_key(id) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -1100,13 +1099,13 @@ impl AdapterManager {
 
     fn halt_checked(&self, id: &str, expected_instance: Option<u64>) -> io::Result<()> {
         let writer = {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             let Some(handle) = adapters.get_mut(id) else {
                 return Ok(());
             };
             if let Some(expected) = expected_instance {
                 if handle.instance_id != expected {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] Skipping halt for adapter '{}' (instance {} is no longer active)",
                         id, expected
                     );
@@ -1123,7 +1122,7 @@ impl AdapterManager {
         let deadline = Instant::now() + DEFAULT_HALT_TIMEOUT;
         loop {
             let exited = {
-                let mut adapters = self.adapters.lock().unwrap();
+                let mut adapters = self.adapters.lock_recover();
                 let Some(handle) = adapters.get_mut(id) else {
                     return Ok(());
                 };
@@ -1146,7 +1145,7 @@ impl AdapterManager {
                 break;
             }
             if Instant::now() >= deadline {
-                let mut adapters = self.adapters.lock().unwrap();
+                let mut adapters = self.adapters.lock_recover();
                 if let Some(handle) = adapters.get_mut(id) {
                     if expected_instance
                         .map(|expected| handle.instance_id == expected)
@@ -1164,7 +1163,7 @@ impl AdapterManager {
         }
 
         {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             if let Some(handle) = adapters.get_mut(id) {
                 if expected_instance
                     .map(|expected| handle.instance_id == expected)
@@ -1180,10 +1179,10 @@ impl AdapterManager {
     /// Signals shutdown and halts every registered adapter subprocess.
     pub fn halt_all(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        let ids: Vec<String> = self.adapters.lock().unwrap().keys().cloned().collect();
+        let ids: Vec<String> = self.adapters.lock_recover().keys().cloned().collect();
         for id in ids {
             if let Err(e) = self.halt(&id) {
-                println!("[voicy] Error halting adapter '{}': {}", id, e);
+                crate::log_error!("[voicy] Error halting adapter '{}': {}", id, e);
             }
         }
     }
@@ -1192,7 +1191,7 @@ impl AdapterManager {
     pub fn tick_idle_timeouts(&self) {
         let mut to_suspend: Vec<(String, Arc<Mutex<UnixStream>>)> = Vec::new();
         {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             let now = Instant::now();
             for (id, handle) in adapters.iter_mut() {
                 if handle.adapter.state == AdapterState::IDLE && handle.queue.is_empty() {
@@ -1207,9 +1206,9 @@ impl AdapterManager {
         }
 
         for (id, writer) in to_suspend {
-            println!("[voicy] Adapter '{}' idle timeout reached, suspending", id);
+            crate::log_info!("[voicy] Adapter '{}' idle timeout reached, suspending", id);
             if let Err(e) = send_via_writer(&writer, &CoreMsg::Suspend) {
-                println!("[voicy] Failed to suspend adapter '{}': {}", id, e);
+                crate::log_warn!("[voicy] Failed to suspend adapter '{}': {}", id, e);
             }
         }
     }
@@ -1217,8 +1216,7 @@ impl AdapterManager {
     /// Returns the manager's canonical state for an adapter ID, if registered.
     pub fn state(&self, id: &str) -> Option<AdapterState> {
         self.adapters
-            .lock()
-            .unwrap()
+            .lock_recover()
             .get(id)
             .map(|h| h.adapter.state)
     }
@@ -1226,8 +1224,7 @@ impl AdapterManager {
     /// Returns the primary adapter ID registered for the given stage, if any.
     pub fn primary_id_for_stage(&self, stage: AdapterStage) -> Option<String> {
         self.adapters
-            .lock()
-            .unwrap()
+            .lock_recover()
             .iter()
             .filter(|(_, h)| h.adapter.stage == stage && h.adapter.is_primary)
             .map(|(id, _)| id.clone())
@@ -1239,8 +1236,7 @@ impl AdapterManager {
         let primary_id = self.primary_id_for_stage(stage)?;
         let alive = self
             .adapters
-            .lock()
-            .unwrap()
+            .lock_recover()
             .get(&primary_id)
             .map(|h| h.is_alive())
             .unwrap_or(false);
@@ -1254,15 +1250,14 @@ impl AdapterManager {
     /// Returns the registered adapter entry for the given name.
     pub fn entry_by_name(&self, name: &str) -> Option<AdapterEntry> {
         self.registry
-            .lock()
-            .unwrap()
+            .lock_recover()
             .get(name.trim())
             .cloned()
     }
 
     /// Registers configured adapter entries for on-demand spawn and lookup by name.
     pub fn register_entries(&self, entries: Vec<AdapterEntry>) {
-        let mut registry = self.registry.lock().unwrap();
+        let mut registry = self.registry.lock_recover();
         for entry in entries {
             let name = entry.name.trim().to_string();
             if name.is_empty() {
@@ -1276,7 +1271,7 @@ impl AdapterManager {
 
     /// Replaces the registered adapter entries with a freshly loaded configuration.
     pub fn replace_entries(&self, entries: Vec<AdapterEntry>) {
-        self.registry.lock().unwrap().clear();
+        self.registry.lock_recover().clear();
         self.register_entries(entries);
     }
 
@@ -1284,15 +1279,14 @@ impl AdapterManager {
     pub fn spawn_primaries(&self) {
         let entries: Vec<AdapterEntry> = self
             .registry
-            .lock()
-            .unwrap()
+            .lock_recover()
             .values()
             .filter(|e| e.enabled && e.is_primary)
             .cloned()
             .collect();
         for entry in entries {
             if let Err(e) = self.spawn_by_name(&entry.name, SpawnMode::Primary) {
-                println!(
+                crate::log_error!(
                     "[voicy] Failed to spawn primary adapter '{}': {}",
                     entry.name, e
                 );
@@ -1302,7 +1296,7 @@ impl AdapterManager {
 
     /// Spawns a registered adapter by name with the given spawn mode.
     pub fn spawn_by_name(&self, name: &str, mode: SpawnMode) -> io::Result<String> {
-        let _spawn_guard = self.spawn_lock.lock().unwrap();
+        let _spawn_guard = self.spawn_lock.lock_recover();
         self.spawn_by_name_locked(name, mode)
     }
 
@@ -1316,7 +1310,7 @@ impl AdapterManager {
         }
 
         {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             match adapters.get(name) {
                 Some(handle) if handle.is_alive() => {
                     return Ok(name.to_string());
@@ -1330,8 +1324,7 @@ impl AdapterManager {
 
         let entry = self
             .registry
-            .lock()
-            .unwrap()
+            .lock_recover()
             .get(name)
             .cloned()
             .ok_or_else(|| {
@@ -1350,31 +1343,31 @@ impl AdapterManager {
     /// Ensures an adapter is running, spawning it on demand if it is dead or halted.
     pub fn ensure_running(&self, name: &str, mode: SpawnMode) -> io::Result<String> {
         let name = name.trim();
-        let _spawn_guard = self.spawn_lock.lock().unwrap();
+        let _spawn_guard = self.spawn_lock.lock_recover();
         self.spawn_by_name_locked(name, mode)
     }
 
     /// Halts a named adapter and removes it from the active and stage registries.
     pub fn halt_adapter(&self, name: &str) -> io::Result<()> {
         let name = name.trim();
-        let exists = self.adapters.lock().unwrap().contains_key(name);
+        let exists = self.adapters.lock_recover().contains_key(name);
         if exists {
             self.halt(name)?;
         }
-        self.adapters.lock().unwrap().remove(name);
+        self.adapters.lock_recover().remove(name);
         Ok(())
     }
 
     /// Returns all adapters known from the configuration registry.
     pub fn list_registered(&self) -> Vec<AdapterEntry> {
-        let mut list: Vec<AdapterEntry> = self.registry.lock().unwrap().values().cloned().collect();
+        let mut list: Vec<AdapterEntry> = self.registry.lock_recover().values().cloned().collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
         list
     }
 
     /// Returns active adapter runtime metadata.
     pub fn list_active(&self) -> Vec<(String, AdapterStage, AdapterState, bool, SpawnMode)> {
-        let adapters = self.adapters.lock().unwrap();
+        let adapters = self.adapters.lock_recover();
         let mut list: Vec<(String, AdapterStage, AdapterState, bool, SpawnMode)> = adapters
             .iter()
             .map(|(id, h)| {
@@ -1392,7 +1385,7 @@ impl AdapterManager {
     }
 
     fn remove_pong_waiter(&self, id: &str, waiter_id: u64) {
-        let mut adapters = self.adapters.lock().unwrap();
+        let mut adapters = self.adapters.lock_recover();
         if let Some(handle) = adapters.get_mut(id) {
             handle.pong_waiters.retain(|(wid, _)| *wid != waiter_id);
         }
@@ -1403,7 +1396,7 @@ impl AdapterManager {
         let waiter_id = self.next_waiter_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         {
-            let mut adapters = self.adapters.lock().unwrap();
+            let mut adapters = self.adapters.lock_recover();
             let handle = adapters.get_mut(id).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -1483,9 +1476,9 @@ impl AdapterManager {
         let name = name.trim();
         let _ = halt_after;
         let instance_id = {
-            let _spawn_guard = self.spawn_lock.lock().unwrap();
+            let _spawn_guard = self.spawn_lock.lock_recover();
             let already_running = {
-                let adapters = self.adapters.lock().unwrap();
+                let adapters = self.adapters.lock_recover();
                 adapters.get(name).map(|h| h.is_alive()).unwrap_or(false)
             };
             if already_running {
@@ -1495,7 +1488,7 @@ impl AdapterManager {
                 ));
             }
             self.spawn_by_name_locked(name, SpawnMode::OneShot)?;
-            let adapters = self.adapters.lock().unwrap();
+            let adapters = self.adapters.lock_recover();
             adapters
                 .get(name)
                 .map(|h| h.instance_id)
@@ -1511,7 +1504,7 @@ impl AdapterManager {
             Ok((req_id, rx)) => Ok((req_id, instance_id, rx)),
             Err(e) => {
                 if let Err(he) = self.halt_adapter_instance(name, instance_id) {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] Failed to halt one-shot adapter '{}' (instance {}) after stream error: {}",
                         name, instance_id, he
                     );
@@ -1533,9 +1526,9 @@ impl AdapterManager {
     ) -> io::Result<(AdapterMsg, u64)> {
         let name = name.trim();
         let instance_id = {
-            let _spawn_guard = self.spawn_lock.lock().unwrap();
+            let _spawn_guard = self.spawn_lock.lock_recover();
             let already_running = {
-                let adapters = self.adapters.lock().unwrap();
+                let adapters = self.adapters.lock_recover();
                 adapters.get(name).map(|h| h.is_alive()).unwrap_or(false)
             };
             if already_running {
@@ -1545,7 +1538,7 @@ impl AdapterManager {
                 ));
             }
             self.spawn_by_name_locked(name, SpawnMode::OneShot)?;
-            let adapters = self.adapters.lock().unwrap();
+            let adapters = self.adapters.lock_recover();
             adapters
                 .get(name)
                 .map(|h| h.instance_id)
@@ -1561,7 +1554,7 @@ impl AdapterManager {
             Ok(final_msg) => {
                 if halt_after == HaltAfter::AfterStream {
                     if let Err(e) = self.halt_adapter_instance(name, instance_id) {
-                        println!(
+                        crate::log_warn!(
                             "[voicy] Failed to halt one-shot adapter '{}' (instance {}): {}",
                             name, instance_id, e
                         );
@@ -1571,7 +1564,7 @@ impl AdapterManager {
             }
             Err(e) => {
                 if let Err(he) = self.halt_adapter_instance(name, instance_id) {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] Failed to halt one-shot adapter '{}' (instance {}) after error: {}",
                         name, instance_id, he
                     );
@@ -1705,8 +1698,8 @@ fn spawn_output_logger<R: std::io::Read + Send + 'static>(
         for line in BufReader::new(pipe).lines() {
             match line {
                 Ok(line) => {
-                    println!("[adapter:{}][{}] {}", id, label, line);
-                    let mut tail = tail.lock().unwrap();
+                    crate::log_info!("[adapter:{}][{}] {}", id, label, line);
+                    let mut tail = tail.lock_recover();
                     if tail.len() >= 20 {
                         tail.pop_front();
                     }
@@ -1726,7 +1719,7 @@ fn deliver_response(
 ) {
     let is_chunk = flags & FLAG_STREAM_CHUNK != 0 && flags & FLAG_STREAM_END == 0;
     let (tx, event) = {
-        let mut map = pending.lock().unwrap();
+        let mut map = pending.lock_recover();
         let tx = if is_chunk {
             map.get(&req_id).cloned()
         } else {
@@ -1741,13 +1734,13 @@ fn deliver_response(
     };
     if let Some(tx) = tx {
         if tx.send(event).is_err() && is_chunk {
-            pending.lock().unwrap().remove(&req_id);
+            pending.lock_recover().remove(&req_id);
         }
     }
 }
 
 fn send_via_writer(writer: &Arc<Mutex<UnixStream>>, msg: &CoreMsg) -> io::Result<()> {
-    let mut guard = writer.lock().unwrap();
+    let mut guard = writer.lock_recover();
     send_core_msg(&mut *guard, msg)
 }
 
@@ -1807,8 +1800,7 @@ mod tests {
         };
         manager
             .adapters
-            .lock()
-            .unwrap()
+            .lock_recover()
             .insert("test".to_string(), handle);
         (manager, peer)
     }
@@ -1818,7 +1810,7 @@ mod tests {
         let pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (tx, rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
-        pending.lock().unwrap().insert(7, tx);
+        pending.lock_recover().insert(7, tx);
 
         let (manager, mut peer) = new_test_manager(
             AdapterState::BUSY,
@@ -1829,11 +1821,11 @@ mod tests {
         manager.cancel_request("test", 7).unwrap();
 
         {
-            let adapters = manager.adapters.lock().unwrap();
+            let adapters = manager.adapters.lock_recover();
             let handle = adapters.get("test").unwrap();
             let queued: Vec<CoreMsg> = handle.queue.iter().cloned().collect();
             assert_eq!(queued, vec![request_json(8), CoreMsg::Ping]);
-            assert!(!handle.pending.lock().unwrap().contains_key(&7));
+            assert!(!handle.pending.lock_recover().contains_key(&7));
         }
         assert_eq!(
             rx.try_recv().unwrap(),
@@ -1854,7 +1846,7 @@ mod tests {
         let pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (tx, _rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
-        pending.lock().unwrap().insert(7, tx);
+        pending.lock_recover().insert(7, tx);
 
         let (manager, mut peer) =
             new_test_manager(AdapterState::BUSY, Vec::new(), Arc::clone(&pending));
@@ -1868,17 +1860,15 @@ mod tests {
         );
         assert!(manager
             .adapters
-            .lock()
-            .unwrap()
+            .lock_recover()
             .get("test")
             .unwrap()
             .pending
-            .lock()
-            .unwrap()
+            .lock_recover()
             .contains_key(&7));
 
         let planned = {
-            let mut adapters = manager.adapters.lock().unwrap();
+            let mut adapters = manager.adapters.lock_recover();
             let handle = adapters.get_mut("test").unwrap();
             plan_send_locked("test", handle, CoreMsg::Cancel { req_id: 7 }).unwrap()
         };
@@ -1910,20 +1900,17 @@ mod tests {
         let (manager, mut peer) = new_test_manager(AdapterState::IDLE, Vec::new(), pending);
         let reader_stream = manager
             .adapters
-            .lock()
-            .unwrap()
+            .lock_recover()
             .get("test")
             .unwrap()
             .writer
-            .lock()
-            .unwrap()
+            .lock_recover()
             .try_clone()
             .unwrap();
         let reader_pending = Arc::clone(
             &manager
                 .adapters
-                .lock()
-                .unwrap()
+                .lock_recover()
                 .get("test")
                 .unwrap()
                 .pending,
@@ -1960,13 +1947,11 @@ mod tests {
             new_test_manager(AdapterState::IDLE, Vec::new(), Arc::clone(&pending));
         let reader_stream = manager
             .adapters
-            .lock()
-            .unwrap()
+            .lock_recover()
             .get("test")
             .unwrap()
             .writer
-            .lock()
-            .unwrap()
+            .lock_recover()
             .try_clone()
             .unwrap();
         manager.spawn_reader_thread(

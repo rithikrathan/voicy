@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::host::wav_meta::{
     bytes_to_lower_hex, validate_client_wav, validate_safe_id, ALLOWED_CLIENT_SAMPLE_RATES,
 };
+use crate::utils::mutex::MutexExt;
 
 use super::protocol::{DaemonOutMessage, DatasetFailedEntry, DatasetVerifiedEntry};
 use super::ClientSender;
@@ -866,7 +867,7 @@ impl DatasetUploadSession {
             let _ = fs::remove_file(&s.part_path);
         }
 
-        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.commit_lock.lock_recover();
         let manifest_path = self.base_dir.join("manifest.jsonl");
         let mut manifest = load_manifest_index(&manifest_path);
 

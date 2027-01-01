@@ -1,4 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,6 +22,7 @@ mod worker;
 use commands::{
     handle_adapter_command, handle_calibrate_command, handle_recording_command,
     handle_status_command, handle_target_command, handle_test_command, parse_command,
+    ParsedCommand,
 };
 use handlers::{
     handle_client_command, handle_dataset_command, handle_model_command, handle_stt_command,
@@ -43,6 +45,94 @@ pub(super) struct DaemonContext {
     pub(super) playback: PlaybackService,
     pub(super) adapter_manager: crate::adapters::manager::AdapterManager,
     pub(super) pipeline: Arc<PipelineRouter>,
+}
+
+/// Commands that cannot run directly on the daemon accept loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerCommand {
+    Test,
+    Speak,
+    Adapter,
+    Stt,
+}
+
+/// Scheduling policy for a daemon client command.
+///
+/// Inline commands are local control/state operations handled in order on the
+/// accept loop; capture/session handlers stay inline because they own
+/// `AudioRecorder` and `RecordingState`. Commands that wait on adapters or
+/// external processes run on a worker thread. `LOG_STREAM` owns a dedicated
+/// thread because it keeps its connection open for subscribed log lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchLane {
+    Inline,
+    Worker(WorkerCommand),
+    LogStream,
+}
+
+fn classify_command(raw_line: &str, parsed: &ParsedCommand) -> DispatchLane {
+    if raw_line.trim() == "LOG_STREAM" {
+        return DispatchLane::LogStream;
+    }
+    if raw_line.starts_with("TEST:") {
+        return DispatchLane::Worker(WorkerCommand::Test);
+    }
+
+    let base_cmd = parsed.base_cmd.as_str();
+    if base_cmd.starts_with("SPEAK:") {
+        return DispatchLane::Worker(WorkerCommand::Speak);
+    }
+    let upper = base_cmd.to_ascii_uppercase();
+    if upper.starts_with("ADAPTER:") {
+        return DispatchLane::Worker(WorkerCommand::Adapter);
+    }
+    if upper.starts_with("STT:") {
+        return DispatchLane::Worker(WorkerCommand::Stt);
+    }
+    DispatchLane::Inline
+}
+
+fn spawn_log_stream(stream: UnixStream) {
+    let rx = crate::utils::logger::subscribe();
+    std::thread::spawn(move || {
+        let mut stream = stream;
+        for message in rx {
+            if stream.write_all(message.as_bytes()).is_err()
+                || stream.write_all(b"\n").is_err()
+                || stream.flush().is_err()
+            {
+                break;
+            }
+        }
+    });
+}
+
+fn run_worker_command(
+    command: WorkerCommand,
+    raw_line: &str,
+    parsed: &ParsedCommand,
+    ctx: &DaemonContext,
+    stream: &mut UnixStream,
+) {
+    match command {
+        WorkerCommand::Test => handle_test_command(raw_line, &ctx.adapter_manager, stream),
+        WorkerCommand::Speak => handle_tts_command(parsed, ctx, stream),
+        WorkerCommand::Adapter => handle_adapter_command(parsed, &ctx.adapter_manager, stream),
+        WorkerCommand::Stt => handle_stt_command(parsed, ctx, stream),
+    }
+}
+
+fn spawn_worker_command(
+    command: WorkerCommand,
+    raw_line: String,
+    parsed: ParsedCommand,
+    ctx: DaemonContext,
+    stream: UnixStream,
+) {
+    std::thread::spawn(move || {
+        let mut stream = stream;
+        run_worker_command(command, &raw_line, &parsed, &ctx, &mut stream);
+    });
 }
 
 // =============================================================================
@@ -217,31 +307,18 @@ pub fn run_daemon(
         }
 
         // <question:20> this is a test
-        if line.starts_with("TEST:") {
-            let manager = adapter_manager.clone();
-            std::thread::spawn(move || {
-                let mut stream = stream;
-                handle_test_command(&line, &manager, &mut stream);
-            });
-            continue;
-        }
-
-        if line.trim() == "LOG_STREAM" {
-            let rx = crate::utils::logger::subscribe();
-            std::thread::spawn(move || {
-                for message in rx {
-                    if stream.write_all(message.as_bytes()).is_err()
-                        || stream.write_all(b"\n").is_err()
-                        || stream.flush().is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            continue;
-        }
-
         let parsed = parse_command(&line);
+        match classify_command(&line, &parsed) {
+            DispatchLane::LogStream => {
+                spawn_log_stream(stream);
+                continue;
+            }
+            DispatchLane::Worker(command) => {
+                spawn_worker_command(command, line, parsed, ctx.clone(), stream);
+                continue;
+            }
+            DispatchLane::Inline => {}
+        }
         let base_cmd = parsed.base_cmd.as_str();
 
         if base_cmd.starts_with("TARGET") {
@@ -278,16 +355,6 @@ pub fn run_daemon(
             continue;
         }
 
-        if base_cmd.starts_with("SPEAK:") {
-            let ctx_clone = ctx.clone();
-            let parsed_clone = parsed.clone();
-            std::thread::spawn(move || {
-                let mut stream = stream;
-                handle_tts_command(&parsed_clone, &ctx_clone, &mut stream);
-            });
-            continue;
-        }
-
         if matches!(base_cmd, "STOP_TTS" | "TTS_CLEAR_AND_STOP" | "LIST_VOICES") {
             handle_tts_command(&parsed, &ctx, &mut stream);
             continue;
@@ -308,27 +375,6 @@ pub fn run_daemon(
             continue;
         }
 
-        // ADAPTER:* - inspect and control adapters through the manager
-        if parsed.base_cmd.to_ascii_uppercase().starts_with("ADAPTER:") {
-            let manager = adapter_manager.clone();
-            std::thread::spawn(move || {
-                let mut stream = stream;
-                handle_adapter_command(&parsed, &manager, &mut stream);
-            });
-            continue;
-        }
-
-        // STT:* - language pack control on the active streaming STT adapter
-        if parsed.base_cmd.to_ascii_uppercase().starts_with("STT:") {
-            let ctx_clone = ctx.clone();
-            let parsed_clone = parsed.clone();
-            std::thread::spawn(move || {
-                let mut stream = stream;
-                handle_stt_command(&parsed_clone, &ctx_clone, &mut stream);
-            });
-            continue;
-        }
-
         crate::log_warn!("[voicy] Unknown command received: {}", base_cmd);
         let _ = stream.write_all(b"unknown command\n");
         let _ = stream.flush();
@@ -339,4 +385,43 @@ pub fn run_daemon(
     let _ = std::fs::remove_file(&voicy_socket_path);
     let _ = std::fs::remove_file(&adapter_socket_path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lane(raw: &str) -> DispatchLane {
+        let parsed = parse_command(raw);
+        classify_command(raw, &parsed)
+    }
+
+    #[test]
+    fn blocking_commands_use_worker_lane() {
+        assert_eq!(lane("TEST:PING\n"), DispatchLane::Worker(WorkerCommand::Test));
+        assert_eq!(
+            lane("SPEAK:{\"text\":\"hi\"}\n"),
+            DispatchLane::Worker(WorkerCommand::Speak)
+        );
+        assert_eq!(
+            lane("adapter:list\n"),
+            DispatchLane::Worker(WorkerCommand::Adapter)
+        );
+        assert_eq!(
+            lane("stt:status\n"),
+            DispatchLane::Worker(WorkerCommand::Stt)
+        );
+    }
+
+    #[test]
+    fn local_commands_use_inline_lane() {
+        assert_eq!(lane("START:SLOT:2:BTW\n"), DispatchLane::Inline);
+        assert_eq!(lane("STATUS_FULL\n"), DispatchLane::Inline);
+        assert_eq!(lane("TARGET:set:dev\n"), DispatchLane::Inline);
+    }
+
+    #[test]
+    fn log_stream_uses_dedicated_lane() {
+        assert_eq!(lane("LOG_STREAM\n"), DispatchLane::LogStream);
+    }
 }

@@ -21,6 +21,7 @@ use tungstenite::{accept_hdr, Message};
 
 use crate::adapters::pipeline::PipelineRouter;
 use crate::host::target::TargetState;
+use crate::utils::mutex::MutexExt;
 
 use dataset::{spawn_upload_worker, UploadCmd};
 use messages::handle_client_message;
@@ -80,7 +81,7 @@ fn extract_query_token(query: Option<&str>) -> Option<String> {
 }
 
 fn send_initial_snapshot(tx: &ClientSender, state: &SharedDaemonState) {
-    let initial_target = state.active_target.lock().ok().and_then(|t| t.clone());
+    let initial_target = state.active_target.lock_recover().clone();
     let resolved_panes = resolve_pane_names();
     let initial_target_name = initial_target
         .as_ref()
@@ -99,12 +100,7 @@ fn send_initial_snapshot(tx: &ClientSender, state: &SharedDaemonState) {
         slots: initial_slots.clone(),
         pane_names: pane_names_for_targets(&resolved_panes, &initial_target, &initial_slots),
     };
-    let initial_client_state = state
-        .client_active_state
-        .lock()
-        .ok()
-        .map(|s| s.clone())
-        .unwrap_or_else(|| "idle".to_string());
+    let initial_client_state = state.client_active_state.lock_recover().clone();
     let state_msg = DaemonOutMessage::StateUpdate {
         state: initial_client_state,
     };
@@ -173,9 +169,9 @@ impl WsServer {
                                     crate::log_info!("[voicy] [ws] New client #{} connected", id);
                                     state.client_connected.store(true, Ordering::SeqCst);
                                     send_initial_snapshot(&out_tx, &state);
-                                    if let Ok(mut clients) = clients_map.lock() {
-                                        clients.insert(id, out_tx.clone());
-                                    }
+                                    clients_map
+                                        .lock_recover()
+                                        .insert(id, out_tx.clone());
                                 } else {
                                     crate::log_info!(
                                         "[voicy] [ws] Client #{} connected (awaiting AUTH)",
@@ -252,11 +248,9 @@ impl WsServer {
                                                         state_clone
                                                             .client_connected
                                                             .store(true, Ordering::SeqCst);
-                                                        if let Ok(mut map) =
-                                                            clients_for_worker.lock()
-                                                        {
-                                                            map.insert(id, out_tx.clone());
-                                                        }
+                                                        clients_for_worker
+                                                            .lock_recover()
+                                                            .insert(id, out_tx.clone());
                                                         send_initial_snapshot(
                                                             &out_tx,
                                                             &state_clone,
@@ -307,17 +301,16 @@ impl WsServer {
                                     }
 
                                     crate::log_info!("[voicy] [ws] Client #{} disconnected", id);
-                                    if let Ok(mut map) = clients_for_worker.lock() {
+                                    {
+                                        let mut map = clients_for_worker.lock_recover();
                                         map.remove(&id);
                                         if map.is_empty() {
                                             state_clone
                                                 .client_connected
                                                 .store(false, Ordering::SeqCst);
-                                            if let Ok(mut st) =
-                                                state_clone.client_active_state.lock()
-                                            {
-                                                *st = "idle".to_string();
-                                            }
+                                            *state_clone
+                                                .client_active_state
+                                                .lock_recover() = "idle".to_string();
                                         }
                                     }
                                 });
@@ -346,11 +339,10 @@ impl WsServer {
 
 fn send_to_client(clients: &ClientMap, client_id: usize, msg: &DaemonOutMessage) {
     if let Ok(json) = serde_json::to_string(msg) {
-        if let Ok(mut map) = clients.lock() {
-            if let Some(tx) = map.get(&client_id) {
-                if tx.send(json).is_err() {
-                    map.remove(&client_id);
-                }
+        let mut map = clients.lock_recover();
+        if let Some(tx) = map.get(&client_id) {
+            if tx.send(json).is_err() {
+                map.remove(&client_id);
             }
         }
     }
@@ -358,9 +350,9 @@ fn send_to_client(clients: &ClientMap, client_id: usize, msg: &DaemonOutMessage)
 
 fn broadcast_msg(clients: &ClientMap, msg: &DaemonOutMessage) {
     if let Ok(json) = serde_json::to_string(msg) {
-        if let Ok(mut map) = clients.lock() {
-            map.retain(|_id, tx| tx.send(json.clone()).is_ok());
-        }
+        clients
+            .lock_recover()
+            .retain(|_id, tx| tx.send(json.clone()).is_ok());
     }
 }
 

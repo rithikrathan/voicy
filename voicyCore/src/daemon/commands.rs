@@ -9,6 +9,7 @@ use crate::comms::remote::ws_server;
 use crate::config;
 use crate::host::TargetState;
 use crate::stt::audio;
+use crate::utils::mutex::MutexExt;
 
 use super::recording::{
     cancel_recording, resolve_recording_slot, start_recording, stop_recording, RecordingState,
@@ -89,7 +90,7 @@ pub(super) fn handle_target_command(
         let mut state = TargetState::load();
         state.clear_all();
         {
-            let mut lock = ctx.active_target.lock().unwrap();
+            let mut lock = ctx.active_target.lock_recover();
             *lock = None;
         }
         ctx.ws_server
@@ -112,7 +113,7 @@ pub(super) fn handle_target_command(
         let mut state = TargetState::load();
         state.clear_primary();
         {
-            let mut lock = ctx.active_target.lock().unwrap();
+            let mut lock = ctx.active_target.lock_recover();
             *lock = None;
         }
         ctx.ws_server
@@ -167,7 +168,7 @@ pub(super) fn handle_target_command(
     let _ = parts.next();
     if let Some(new_target) = parts.next() {
         let trimmed = new_target.trim();
-        let mut lock = ctx.active_target.lock().unwrap();
+        let mut lock = ctx.active_target.lock_recover();
         if let Some(slot) = parsed.slot_opt {
             if trimmed == "none" || trimmed.is_empty() {
                 state.set_slot(slot, None);
@@ -216,7 +217,7 @@ pub(super) fn handle_target_command(
                 }
             }
         } else {
-            let lock = ctx.active_target.lock().unwrap();
+            let lock = ctx.active_target.lock_recover();
             match lock.as_deref() {
                 Some(t) => {
                     let _ = stream.write_all(format!("Target: {}\n", t).as_bytes());
@@ -298,12 +299,7 @@ pub(super) fn get_daemon_status(
     let client_state = if ctx.shared_state.client_mode_enabled.load(Ordering::SeqCst)
         && ctx.shared_state.client_connected.load(Ordering::SeqCst)
     {
-        ctx.shared_state
-            .client_active_state
-            .lock()
-            .ok()
-            .map(|s| s.clone())
-            .unwrap_or_else(|| "idle".to_string())
+        ctx.shared_state.client_active_state.lock_recover().clone()
     } else {
         "idle".to_string()
     };
@@ -353,8 +349,7 @@ pub(super) fn handle_status_command(
             "idle"
         };
 
-        let target_lock = ctx.active_target.lock().ok();
-        let target_val = target_lock.as_deref().and_then(|t| t.clone());
+        let target_val = ctx.active_target.lock_recover().clone();
         let is_speaking = ctx.playback.is_speaking();
         let primary_stt = ctx
             .adapter_manager
@@ -365,7 +360,7 @@ pub(super) fn handle_status_command(
 
         let target_state = TargetState::load();
 
-        let d = ctx.dataset_settings.lock().unwrap();
+        let d = ctx.dataset_settings.lock_recover();
         let status_obj = serde_json::json!({
             "state": state,
             "target": target_val,
@@ -447,7 +442,7 @@ pub(super) fn handle_test_command(
 ) {
     let test_cmd = line.strip_prefix("TEST:").unwrap_or(line).trim();
     if test_cmd == "PING" {
-        println!("[voicy] Received TEST:PING command.");
+        crate::log_info!("[voicy] Received TEST:PING command.");
         let reply = match adapter_manager.primary_id_for_stage(interface::AdapterStage::Test) {
             Some(id) => match adapter_manager.ping_id(&id, Duration::from_secs(30)) {
                 Ok(name) => format!("pong: {}\n", name),
@@ -459,7 +454,7 @@ pub(super) fn handle_test_command(
         let _ = stream.flush();
     } else if let Some(raw_name) = test_cmd.strip_prefix("PING:") {
         let name = raw_name.trim();
-        println!("[voicy] Received TEST:PING:{} command.", name);
+        crate::log_info!("[voicy] Received TEST:PING:{} command.", name);
         let reply = if name.is_empty() {
             "error: missing adapter name\n".to_string()
         } else {
@@ -474,11 +469,11 @@ pub(super) fn handle_test_command(
         let _ = stream.write_all(reply.as_bytes());
         let _ = stream.flush();
     } else if test_cmd == "CLOSE" {
-        println!("[voicy] Received TEST:CLOSE command.");
+        crate::log_info!("[voicy] Received TEST:CLOSE command.");
         let _ = stream.write_all(b"closing\n");
         let _ = stream.flush();
     } else {
-        println!("[voicy] Unknown TEST command received: {}", test_cmd);
+        crate::log_warn!("[voicy] Unknown TEST command received: {}", test_cmd);
         let _ = stream.write_all(b"you good bro?\n");
     }
 }
@@ -520,7 +515,7 @@ pub(super) fn handle_adapter_command(
     } else if action == "START" {
         let name = parts.get(1).copied().unwrap_or("").trim();
         if name.is_empty() {
-            println!("[voicy] ADAPTER:START received without an adapter name");
+            crate::log_warn!("[voicy] ADAPTER:START received without an adapter name");
             let _ = stream.write_all(b"error: missing adapter name\n");
         } else {
             let mode_arg = parts
@@ -537,16 +532,16 @@ pub(super) fn handle_adapter_command(
             match mode {
                 Some(mode) => match adapter_manager.spawn_by_name(name, mode) {
                     Ok(_) => {
-                        println!("[voicy] Adapter '{}' started ({:?})", name, mode);
+                        crate::log_info!("[voicy] Adapter '{}' started ({:?})", name, mode);
                         let _ = stream.write_all(b"ok\n");
                     }
                     Err(e) => {
-                        println!("[voicy] Failed to start adapter '{}': {}", name, e);
+                        crate::log_error!("[voicy] Failed to start adapter '{}': {}", name, e);
                         let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
                     }
                 },
                 None => {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] ADAPTER:START unknown spawn mode '{}' for '{}'",
                         mode_arg, name
                     );
@@ -557,16 +552,16 @@ pub(super) fn handle_adapter_command(
     } else if action == "STOP" {
         let name = parts.get(1).copied().unwrap_or("").trim();
         if name.is_empty() {
-            println!("[voicy] ADAPTER:STOP received without an adapter name");
+            crate::log_warn!("[voicy] ADAPTER:STOP received without an adapter name");
             let _ = stream.write_all(b"error: missing adapter name\n");
         } else {
             match adapter_manager.halt_adapter(name) {
                 Ok(_) => {
-                    println!("[voicy] Adapter '{}' stopped", name);
+                    crate::log_info!("[voicy] Adapter '{}' stopped", name);
                     let _ = stream.write_all(b"ok\n");
                 }
                 Err(e) => {
-                    println!("[voicy] Failed to stop adapter '{}': {}", name, e);
+                    crate::log_error!("[voicy] Failed to stop adapter '{}': {}", name, e);
                     let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
                 }
             }
@@ -575,19 +570,19 @@ pub(super) fn handle_adapter_command(
         let cfg = crate::adapters::adapter_config::AdaptersConfig::load();
         let count = cfg.adapters.len();
         adapter_manager.replace_entries(cfg.adapters);
-        println!("[voicy] ADAPTER:RELOAD_CONFIG loaded {} adapter entries", count);
+        crate::log_info!("[voicy] ADAPTER:RELOAD_CONFIG loaded {} adapter entries", count);
         let _ = stream.write_all(b"ok\n");
     } else if action == "RELOAD" {
         let name = parts.get(1).copied().unwrap_or("").trim();
         if name.is_empty() {
-            println!("[voicy] ADAPTER:RELOAD received without an adapter name");
+            crate::log_warn!("[voicy] ADAPTER:RELOAD received without an adapter name");
             let _ = stream.write_all(b"error: missing adapter name\n");
         } else {
             let cfg = crate::adapters::adapter_config::AdaptersConfig::load();
             let spec = match cfg.find_by_name(name) {
                 Some(entry) if entry.enabled => Some(entry.to_spec()),
                 Some(_) => {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] Adapter '{}' is disabled in adapters.toml; skipping reload",
                         name
                     );
@@ -595,7 +590,7 @@ pub(super) fn handle_adapter_command(
                     None
                 }
                 None => {
-                    println!(
+                    crate::log_warn!(
                         "[voicy] Adapter '{}' not found in adapters.toml; skipping reload",
                         name
                     );
@@ -607,18 +602,18 @@ pub(super) fn handle_adapter_command(
                 adapter_manager.replace_entries(cfg.adapters);
                 match adapter_manager.reload_adapter_with_spec(name, spec) {
                     Ok(_) => {
-                        println!("[voicy] Adapter '{}' reloaded successfully", name);
+                        crate::log_info!("[voicy] Adapter '{}' reloaded successfully", name);
                         let _ = stream.write_all(b"ok\n");
                     }
                     Err(e) => {
-                        println!("[voicy] Failed to reload adapter '{}': {}", name, e);
+                        crate::log_error!("[voicy] Failed to reload adapter '{}': {}", name, e);
                         let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
                     }
                 }
             }
         }
     } else {
-        println!(
+        crate::log_warn!(
             "[voicy] Unknown ADAPTER action received: {}",
             parsed.base_cmd
         );

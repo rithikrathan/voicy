@@ -3,6 +3,7 @@
 
 use super::tmux;
 use crate::stt::postprocess;
+use crate::utils::mutex::MutexExt;
 use crate::utils::prompts;
 use lazy_static::lazy_static;
 use std::fs::OpenOptions;
@@ -17,14 +18,12 @@ lazy_static! {
 
 /// Needed for repeat/inspection commands or avoiding duplicate deliveries.
 pub fn get_last_delivered() -> Option<String> {
-    LAST_DELIVERED.lock().ok().and_then(|guard| guard.clone())
+    LAST_DELIVERED.lock_recover().clone()
 }
 
 /// Needed so later actions can reference or replay the last output.
 pub fn set_last_delivered(text: &str) {
-    if let Ok(mut guard) = LAST_DELIVERED.lock() {
-        *guard = Some(text.to_string());
-    }
+    *LAST_DELIVERED.lock_recover() = Some(text.to_string());
 }
 
 /// Resolves the active Wayland display socket name from env or XDG_RUNTIME_DIR.

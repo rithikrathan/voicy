@@ -1,3 +1,4 @@
+use crate::utils::mutex::MutexExt;
 use crate::utils::prompts::{self, VOICY_SUFFIX};
 use lazy_static::lazy_static;
 use serde::Deserialize;
@@ -55,7 +56,7 @@ pub fn load_rules() -> Option<RulesConfig> {
         return None;
     };
 
-    let mut cache = RULES_CACHE.lock().ok()?;
+    let mut cache = RULES_CACHE.lock_recover();
 
     if cache.last_modified == Some(mtime) {
         return cache.config.clone();

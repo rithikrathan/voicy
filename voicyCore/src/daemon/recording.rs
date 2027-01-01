@@ -11,6 +11,7 @@ use crate::adapters::pipeline::{parse_stt_stream_event, PipelineRouter, SttStrea
 use crate::host::{sink, TargetState};
 use crate::stt::audio;
 use crate::tts::playback::PlaybackService;
+use crate::utils::mutex::MutexExt;
 use crate::utils::sound;
 
 use super::worker::{SttWorkerTask, WorkerState};
@@ -185,13 +186,14 @@ pub(super) fn start_recording(
                 if reader_cancel.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Ok(deadline) = reader_deadline.lock() {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        crate::log_error!(
-                            "[voicy] [stream-stt] Timed out waiting for stream completion"
-                        );
-                        break;
-                    }
+                if reader_deadline
+                    .lock_recover()
+                    .is_some_and(|d| Instant::now() >= d)
+                {
+                    crate::log_error!(
+                        "[voicy] [stream-stt] Timed out waiting for stream completion"
+                    );
+                    break;
                 }
                 let event = match handle.rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(event) => event,
@@ -307,9 +309,8 @@ pub(super) fn stop_recording(
             if let Some(h) = session.writer_thread {
                 let _ = h.join();
             }
-            if let Ok(mut deadline) = session.finish_deadline.lock() {
-                *deadline = Some(Instant::now() + Duration::from_secs(10));
-            }
+            *session.finish_deadline.lock_recover() =
+                Some(Instant::now() + Duration::from_secs(10));
             if let Err(e) = session.sender.finish() {
                 crate::log_error!("[voicy] [stream-stt] Failed to send stream end: {}", e);
             }

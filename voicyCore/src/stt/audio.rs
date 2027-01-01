@@ -14,6 +14,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::utils::mutex::MutexExt;
+
 pub struct AudioRecorder {
     is_recording: Arc<AtomicBool>,
     is_canceled: Arc<AtomicBool>,
@@ -55,9 +57,7 @@ impl AudioRecorder {
             return Ok(());
         }
 
-        if let Ok(mut buf) = self.raw_session_buffer.lock() {
-            buf.clear();
-        }
+        self.raw_session_buffer.lock_recover().clear();
 
         let host = cpal::default_host();
         let device = host
@@ -114,9 +114,9 @@ impl AudioRecorder {
                 }
 
                 // Append to raw session recorder
-                if let Ok(mut buf) = raw_session_clone.lock() {
-                    buf.extend_from_slice(&samples_16k);
-                }
+                raw_session_clone
+                    .lock_recover()
+                    .extend_from_slice(&samples_16k);
 
                 // Process in 30ms frames for silence detection
                 for &s in &samples_16k {
@@ -213,9 +213,7 @@ impl AudioRecorder {
             return Ok(());
         }
 
-        if let Ok(mut buf) = self.raw_session_buffer.lock() {
-            buf.clear();
-        }
+        self.raw_session_buffer.lock_recover().clear();
 
         let host = cpal::default_host();
         let device = host
@@ -254,9 +252,9 @@ impl AudioRecorder {
                 if samples_16k.is_empty() {
                     continue;
                 }
-                if let Ok(mut buf) = raw_session_clone.lock() {
-                    buf.extend_from_slice(&samples_16k);
-                }
+                raw_session_clone
+                    .lock_recover()
+                    .extend_from_slice(&samples_16k);
                 for &sample in &samples_16k {
                     frame_buf.push(sample);
                     if frame_buf.len() == 480 {
@@ -293,10 +291,7 @@ impl AudioRecorder {
             let _ = handle.join();
         }
 
-        self.raw_session_buffer
-            .lock()
-            .map(|mut b| std::mem::take(&mut *b))
-            .unwrap_or_default()
+        std::mem::take(&mut *self.raw_session_buffer.lock_recover())
     }
 
     pub fn cancel(&mut self) {
@@ -307,9 +302,7 @@ impl AudioRecorder {
         if let Some(handle) = self.chunker_handle.take() {
             let _ = handle.join();
         }
-        if let Ok(mut buf) = self.raw_session_buffer.lock() {
-            buf.clear();
-        }
+        self.raw_session_buffer.lock_recover().clear();
     }
 
     pub fn is_recording(&self) -> bool {
@@ -462,10 +455,9 @@ pub fn calibrate_ambient_threshold(
         cpal::SampleFormat::F32 => device.build_input_stream(
             &stream_config,
             move |data: &[f32], _| {
-                if let Ok(mut buf) = samples_f32.lock() {
-                    for chunk in data.chunks(channels) {
-                        buf.push(chunk.iter().sum::<f32>() / channels as f32);
-                    }
+                let mut buf = samples_f32.lock_recover();
+                for chunk in data.chunks(channels) {
+                    buf.push(chunk.iter().sum::<f32>() / channels as f32);
                 }
             },
             err_fn,
@@ -474,11 +466,10 @@ pub fn calibrate_ambient_threshold(
         cpal::SampleFormat::I16 => device.build_input_stream(
             &stream_config,
             move |data: &[i16], _| {
-                if let Ok(mut buf) = samples_i16.lock() {
-                    for chunk in data.chunks(channels) {
-                        let mono = chunk.iter().map(|&x| x as f32).sum::<f32>() / channels as f32;
-                        buf.push(mono / 32768.0);
-                    }
+                let mut buf = samples_i16.lock_recover();
+                for chunk in data.chunks(channels) {
+                    let mono = chunk.iter().map(|&x| x as f32).sum::<f32>() / channels as f32;
+                    buf.push(mono / 32768.0);
                 }
             },
             err_fn,
@@ -487,15 +478,14 @@ pub fn calibrate_ambient_threshold(
         cpal::SampleFormat::U16 => device.build_input_stream(
             &stream_config,
             move |data: &[u16], _| {
-                if let Ok(mut buf) = samples_u16.lock() {
-                    for chunk in data.chunks(channels) {
-                        let mono = chunk
-                            .iter()
-                            .map(|&x| x as f32 - 32768.0)
-                            .sum::<f32>()
-                            / channels as f32;
-                        buf.push(mono / 32768.0);
-                    }
+                let mut buf = samples_u16.lock_recover();
+                for chunk in data.chunks(channels) {
+                    let mono = chunk
+                        .iter()
+                        .map(|&x| x as f32 - 32768.0)
+                        .sum::<f32>()
+                        / channels as f32;
+                    buf.push(mono / 32768.0);
                 }
             },
             err_fn,
@@ -509,10 +499,7 @@ pub fn calibrate_ambient_threshold(
     let _ = stream.pause();
     drop(stream);
 
-    let raw = collected
-        .lock()
-        .map(|mut buf| std::mem::take(&mut *buf))
-        .unwrap_or_default();
+    let raw = std::mem::take(&mut *collected.lock_recover());
 
     if raw.is_empty() {
         return Err("Calibration captured no audio".into());
