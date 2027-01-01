@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::SyncSender;
 
 use crate::host::target::TargetState;
+use crate::mode::RecordingMode;
 use crate::utils::mutex::MutexExt;
 use voicy_protocol::AdapterStage;
 
@@ -18,12 +19,12 @@ enum ResolvedTarget {
 }
 
 fn resolve_target(
-    is_dictate: bool,
+    mode: RecordingMode,
     target: Option<&str>,
     slot: Option<u8>,
     state: &SharedDaemonState,
 ) -> ResolvedTarget {
-    if is_dictate {
+    if mode.is_dictate() {
         return ResolvedTarget::Dictate;
     }
 
@@ -79,9 +80,10 @@ pub(super) fn handle_client_message(
                 // Resolve `__VOICY_RESEND__` here so the placeholder is never handed
                 // to delivery modes (dictate / slot / none) that would type it literally.
                 let is_resend = text.trim() == "__VOICY_RESEND__";
-                let (effective_text, run_postprocess, effective_btw) = if is_resend {
+                let requested_mode = RecordingMode::from_flags(is_dictate, is_btw);
+                let (effective_text, run_postprocess, mode) = if is_resend {
                     match crate::host::output::get_last_delivered() {
-                        Some(prev) => (prev, false, false),
+                        Some(prev) => (prev, false, requested_mode.without_btw()),
                         None => {
                             send_to_client(
                                 clients,
@@ -97,33 +99,32 @@ pub(super) fn handle_client_message(
                         }
                     }
                 } else {
-                    (text, true, is_btw)
+                    (text, true, requested_mode)
                 };
 
-                let (is_dictate_eff, target_str) =
-                    match resolve_target(is_dictate, target.as_deref(), slot, state) {
-                        ResolvedTarget::Dictate => (true, None),
-                        ResolvedTarget::Target(t) => (false, t),
-                        ResolvedTarget::InvalidSlot(s) => {
-                            crate::utils::sound::play_rejected_sound();
-                            send_to_client(
-                                clients,
-                                client_id,
-                                &DaemonOutMessage::ActionResult {
-                                    action: "deliver_text".to_string(),
-                                    success: false,
-                                    message: format!(
-                                        "There are no targets attached to target {}.",
-                                        s
-                                    ),
-                                    request_id,
-                                },
-                            );
-                            *state.client_active_state.lock_recover() = "idle".to_string();
-                            state.is_typing.store(false, Ordering::SeqCst);
-                            return;
-                        }
-                    };
+                let target_str = match resolve_target(mode, target.as_deref(), slot, state) {
+                    ResolvedTarget::Dictate => None,
+                    ResolvedTarget::Target(t) => t,
+                    ResolvedTarget::InvalidSlot(s) => {
+                        crate::utils::sound::play_rejected_sound();
+                        send_to_client(
+                            clients,
+                            client_id,
+                            &DaemonOutMessage::ActionResult {
+                                action: "deliver_text".to_string(),
+                                success: false,
+                                message: format!(
+                                    "There are no targets attached to target {}.",
+                                    s
+                                ),
+                                request_id,
+                            },
+                        );
+                        *state.client_active_state.lock_recover() = "idle".to_string();
+                        state.is_typing.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                };
 
                 *state.client_active_state.lock_recover() = "typing".to_string();
                 state.is_typing.store(true, Ordering::SeqCst);
@@ -138,18 +139,13 @@ pub(super) fn handle_client_message(
                 if run_postprocess {
                     if let Some(pipeline) = state.pipeline.get() {
                         let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
-                        let postprocessed = pipeline.postprocess_text(
-                            &effective_text,
-                            effective_btw,
-                            true,
-                            &skip_stages,
-                        );
+                        let postprocessed =
+                            pipeline.postprocess_text(&effective_text, mode, true, &skip_stages);
                         if let Some(ref processed) = postprocessed {
                             final_delivered_text = processed.clone();
                             crate::host::output::deliver_text_with_options(
                                 processed,
-                                is_dictate_eff,
-                                effective_btw,
+                                mode,
                                 true,
                                 target_str.as_deref(),
                                 state.log_file.as_deref(),
@@ -159,8 +155,7 @@ pub(super) fn handle_client_message(
                         } else {
                             crate::host::output::deliver_text_with_mode(
                                 &effective_text,
-                                is_dictate_eff,
-                                effective_btw,
+                                mode,
                                 true,
                                 target_str.as_deref(),
                                 state.log_file.as_deref(),
@@ -169,15 +164,13 @@ pub(super) fn handle_client_message(
                         }
                         pipeline.dispatch_text(
                             postprocessed.as_deref().unwrap_or(&effective_text),
-                            is_dictate_eff,
-                            effective_btw,
+                            mode,
                             target_str.as_deref(),
                         );
                     } else {
                         crate::host::output::deliver_text_with_mode(
                             &effective_text,
-                            is_dictate_eff,
-                            effective_btw,
+                            mode,
                             true,
                             target_str.as_deref(),
                             state.log_file.as_deref(),
@@ -187,8 +180,7 @@ pub(super) fn handle_client_message(
                 } else {
                     crate::host::output::deliver_text_with_mode(
                         &effective_text,
-                        is_dictate_eff,
-                        effective_btw,
+                        mode,
                         false,
                         target_str.as_deref(),
                         state.log_file.as_deref(),
@@ -197,10 +189,7 @@ pub(super) fn handle_client_message(
                 }
 
                 if press_enter {
-                    crate::host::output::press_enter_key(
-                        is_dictate_eff,
-                        target_str.as_deref(),
-                    );
+                    crate::host::output::press_enter_key(mode, target_str.as_deref());
                 }
 
                 crate::utils::sound::play_delivered_sound();
@@ -236,8 +225,9 @@ pub(super) fn handle_client_message(
                 crate::log_info!("[voicy] [ws] Received key press: {}", key);
                 let _lock = state.input_lock.lock_recover();
 
+                let mode = RecordingMode::from_flags(is_dictate, false);
                 let target_owned =
-                    match resolve_target(is_dictate, target.as_deref(), slot, state) {
+                    match resolve_target(mode, target.as_deref(), slot, state) {
                         ResolvedTarget::Dictate => None,
                         ResolvedTarget::Target(t) => t,
                         ResolvedTarget::InvalidSlot(s) => {

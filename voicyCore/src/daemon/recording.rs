@@ -9,6 +9,7 @@ use voicy_protocol::AdapterMsg;
 use crate::adapters::interface::ResponseEvent;
 use crate::adapters::pipeline::{parse_stt_stream_event, PipelineRouter, SttStreamSender};
 use crate::host::{sink, TargetState};
+use crate::mode::RecordingMode;
 use crate::stt::audio;
 use crate::tts::playback::PlaybackService;
 use crate::utils::mutex::MutexExt;
@@ -28,14 +29,12 @@ pub(super) struct StreamingRecording {
     pub(super) reader_thread: Option<std::thread::JoinHandle<()>>,
     pub(super) canceled: Arc<AtomicBool>,
     pub(super) finish_deadline: Arc<Mutex<Option<Instant>>>,
-    pub(super) is_dictate: bool,
-    pub(super) is_btw: bool,
+    pub(super) mode: RecordingMode,
     pub(super) target_override: Option<String>,
 }
 
 pub(super) struct RecordingState {
-    pub(super) is_dictate: bool,
-    pub(super) is_btw: bool,
+    pub(super) mode: RecordingMode,
     pub(super) target_override: Option<String>,
     // <c1:1>
     pub(super) chunk_forwarder_thread: Option<std::thread::JoinHandle<()>>,
@@ -47,8 +46,7 @@ pub(super) struct RecordingState {
 impl RecordingState {
     pub(super) fn new() -> Self {
         Self {
-            is_dictate: false,
-            is_btw: false,
+            mode: RecordingMode::default(),
             target_override: None,
             chunk_forwarder_thread: None,
             streaming: None,
@@ -60,8 +58,7 @@ fn forward_stream_payload(
     payload: &serde_json::Value,
     tx_worker: &mpsc::Sender<SttWorkerTask>,
     task_counter: &AtomicU64,
-    is_dictate: bool,
-    is_btw: bool,
+    mode: RecordingMode,
     target_override: &Option<String>,
 ) {
     let event = match parse_stt_stream_event(payload) {
@@ -78,8 +75,7 @@ fn forward_stream_payload(
                 let task_id = task_counter.fetch_add(1, Ordering::SeqCst) + 1;
                 let _ = tx_worker.send(SttWorkerTask::StreamingCommit {
                     text,
-                    is_dictate,
-                    is_btw,
+                    mode,
                     target_override: target_override.clone(),
                     task_id,
                 });
@@ -112,8 +108,8 @@ pub(super) fn start_recording(
     }
 
     crate::log_info!(
-        "[voicy] Start live dictation recording (dictate={}, btw={}, target={:?})...",
-        recording_state.is_dictate, recording_state.is_btw, recording_state.target_override
+        "[voicy] Start live dictation recording (mode={:?}, target={:?})...",
+        recording_state.mode, recording_state.target_override
     );
     playback.pause_playback();
     sink::pause_media();
@@ -148,8 +144,7 @@ pub(super) fn start_recording(
         let adapter_id = handle.adapter_id.clone();
         let req_id = handle.req_id;
         let sender = handle.sender();
-        let is_dictate = recording_state.is_dictate;
-        let is_btw = recording_state.is_btw;
+        let mode = recording_state.mode;
         let target_override = recording_state.target_override.take();
         let canceled = Arc::new(AtomicBool::new(false));
         let finish_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -206,8 +201,7 @@ pub(super) fn start_recording(
                             &payload,
                             &tx_worker,
                             &tc,
-                            is_dictate,
-                            is_btw,
+                            mode,
                             &reader_target,
                         );
                     }
@@ -216,8 +210,7 @@ pub(super) fn start_recording(
                             &payload,
                             &tx_worker,
                             &tc,
-                            is_dictate,
-                            is_btw,
+                            mode,
                             &reader_target,
                         );
                         break;
@@ -245,8 +238,7 @@ pub(super) fn start_recording(
             reader_thread: Some(reader_thread),
             canceled,
             finish_deadline,
-            is_dictate,
-            is_btw,
+            mode,
             target_override,
         });
 
@@ -320,8 +312,7 @@ pub(super) fn stop_recording(
             if !session.canceled.load(Ordering::SeqCst) {
                 let tid = worker.task_counter.fetch_add(1, Ordering::SeqCst) + 1;
                 let _ = worker.tx.send(SttWorkerTask::StreamingFinalize {
-                    is_dictate: session.is_dictate,
-                    is_btw: session.is_btw,
+                    mode: session.mode,
                     target_override: session.target_override,
                     samples,
                     task_id: tid,
@@ -338,8 +329,7 @@ pub(super) fn stop_recording(
 
         let tid = worker.task_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = worker.tx.send(SttWorkerTask::CommitSession {
-            is_dictate: recording_state.is_dictate,
-            is_btw: recording_state.is_btw,
+            mode: recording_state.mode,
             target_override: recording_state.target_override.take(),
             task_id: tid,
         });

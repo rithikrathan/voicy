@@ -1,4 +1,6 @@
 use serde_json::Value;
+
+use crate::mode::RecordingMode;
 use std::collections::BTreeMap;
 // need better status stats
 
@@ -8,8 +10,10 @@ pub fn print_status(val: &Value) {
     let target = val["target"]
         .as_str()
         .unwrap_or("none (dictation fallback)");
-    let is_btw = val["is_btw"].as_bool().unwrap_or(false);
-    let is_dictate = val["is_dictate"].as_bool().unwrap_or(false);
+    let mode = RecordingMode::from_flags(
+        val["is_dictate"].as_bool().unwrap_or(false),
+        val["is_btw"].as_bool().unwrap_or(false),
+    );
     let whisper_model = val["whisper_model"].as_str().unwrap_or("default");
     let tts_model = val["tts_model"].as_str().unwrap_or("phonon");
     let tts_enabled = val["tts_enabled"].as_bool().unwrap_or(false);
@@ -19,13 +23,7 @@ pub fn print_status(val: &Value) {
         .or_else(|| val["default_voice"].as_str())
         .unwrap_or("Alba");
 
-    let mode_str = if is_btw {
-        "Agent Mode (/btw enabled)"
-    } else if is_dictate {
-        "Desktop Dictation"
-    } else {
-        "Standard Targeted"
-    };
+    let mode_str = mode.label();
 
     println!("Voicy Status");
     println!("  State       : {}", state);

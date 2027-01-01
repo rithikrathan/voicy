@@ -2,6 +2,7 @@
 
 use crate::adapters::adapter_config::AdapterEntry;
 use crate::adapters::manager::{AdapterManager, HaltAfter, ResponseEvent, SpawnMode};
+use crate::mode::RecordingMode;
 use crate::stt;
 use crate::tts;
 use crate::tts::playback::{PlaybackService, StreamPlaybackHandle};
@@ -757,11 +758,11 @@ impl PipelineRouter {
     pub fn postprocess_text(
         &self,
         text: &str,
-        is_btw: bool,
+        mode: RecordingMode,
         is_first: bool,
         skip_stages: &[AdapterStage],
     ) -> Option<String> {
-        if is_btw || !is_first {
+        if !mode.should_postprocess() || !is_first {
             return None;
         }
         let (id, entry) = self.stage_primary(AdapterStage::TextPostprocess, skip_stages)?;
@@ -787,14 +788,14 @@ impl PipelineRouter {
         }
     }
 
-    pub fn dispatch_text(&self, text: &str, is_dictate: bool, is_btw: bool, target: Option<&str>) {
+    pub fn dispatch_text(&self, text: &str, mode: RecordingMode, target: Option<&str>) {
         let Some((id, entry)) = self.stage_primary(AdapterStage::Dispatch, &[]) else {
             return;
         };
         let payload = serde_json::json!({
             "text": text,
-            "is_dictate": is_dictate,
-            "is_btw": is_btw,
+            "is_dictate": mode.is_dictate(),
+            "is_btw": mode.is_btw(),
             "target": target,
         });
         let manager = self.manager.clone();

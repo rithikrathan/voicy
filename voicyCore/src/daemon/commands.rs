@@ -8,6 +8,7 @@ use crate::comms::rain::RainMessage;
 use crate::comms::remote::ws_server;
 use crate::config;
 use crate::host::TargetState;
+use crate::mode::RecordingMode;
 use crate::stt::audio;
 use crate::utils::mutex::MutexExt;
 
@@ -25,8 +26,7 @@ use super::DaemonContext;
 pub(super) struct ParsedCommand {
     pub(super) base_cmd: String,
     pub(super) slot_opt: Option<u8>,
-    pub(super) is_btw: bool,
-    pub(super) is_dictate: bool,
+    pub(super) mode: RecordingMode,
 }
 
 pub(super) fn parse_command(raw_line: &str) -> ParsedCommand {
@@ -54,8 +54,7 @@ pub(super) fn parse_command(raw_line: &str) -> ParsedCommand {
     ParsedCommand {
         base_cmd: clean_cmd,
         slot_opt,
-        is_btw,
-        is_dictate,
+        mode: RecordingMode::from_flags(is_dictate, is_btw),
     }
 }
 
@@ -247,8 +246,7 @@ pub(super) fn handle_recording_command(
                 return;
             }
 
-            recording_state.is_dictate = parsed.is_dictate;
-            recording_state.is_btw = parsed.is_btw;
+            recording_state.mode = parsed.mode;
             start_recording(recorder, recording_state, worker, &ctx.playback, &ctx.pipeline, stream);
             let _ = stream.flush();
         }
@@ -268,8 +266,7 @@ pub(super) fn handle_recording_command(
                     return;
                 }
 
-                recording_state.is_dictate = parsed.is_dictate;
-                recording_state.is_btw = parsed.is_btw;
+                recording_state.mode = parsed.mode;
                 start_recording(recorder, recording_state, worker, &ctx.playback, &ctx.pipeline, stream);
             }
             let _ = stream.flush();
@@ -365,8 +362,8 @@ pub(super) fn handle_status_command(
             "state": state,
             "target": target_val,
             "slots": target_state.slots,
-            "is_dictate": recording_state.is_dictate,
-            "is_btw": recording_state.is_btw,
+            "is_dictate": recording_state.mode.is_dictate(),
+            "is_btw": recording_state.mode.is_btw(),
             "whisper_model": primary_stt.as_deref().unwrap_or("none"),
             "tts_model": primary_tts.as_deref().unwrap_or("none"),
             "tts_enabled": primary_tts.is_some(),
@@ -620,4 +617,33 @@ pub(super) fn handle_adapter_command(
         let _ = stream.write_all(b"unknown command\n");
     }
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_command_extracts_recording_mode_and_slot() {
+        let parsed = parse_command("START:BTW:SLOT:2\n");
+        assert_eq!(parsed.base_cmd, "START");
+        assert_eq!(parsed.slot_opt, Some(2));
+        assert_eq!(parsed.mode, RecordingMode::Btw);
+
+        let parsed = parse_command("TOGGLE:DICTATE\n");
+        assert_eq!(parsed.base_cmd, "TOGGLE");
+        assert_eq!(parsed.slot_opt, None);
+        assert_eq!(parsed.mode, RecordingMode::Dictate);
+
+        let parsed = parse_command("STATUS\n");
+        assert_eq!(parsed.base_cmd, "STATUS");
+        assert_eq!(parsed.mode, RecordingMode::Targeted);
+    }
+
+    #[test]
+    fn parse_command_preserves_legacy_both_flags_order() {
+        let parsed = parse_command("START:DICTATE:BTW\n");
+        assert_eq!(parsed.base_cmd, "START");
+        assert_eq!(parsed.mode, RecordingMode::DictateBtw);
+    }
 }

@@ -2,6 +2,7 @@
 // Prone to Prompt Injection and command Injection
 
 use super::tmux;
+use crate::mode::RecordingMode;
 use crate::stt::postprocess;
 use crate::utils::mutex::MutexExt;
 use crate::utils::prompts;
@@ -105,8 +106,8 @@ pub fn format_btw_instruction(raw_text: &str) -> String {
 }
 
 /// Sends an Enter keystroke to the tmux target (if active) or the focused window.
-pub fn press_enter_key(is_dictate: bool, target: Option<&str>) {
-    if !is_dictate
+pub fn press_enter_key(mode: RecordingMode, target: Option<&str>) {
+    if !mode.is_dictate()
         && target
             .filter(|t| *t != "none" && !t.is_empty())
             .is_some_and(|t| tmux::push_text(t, "", true).is_ok())
@@ -241,11 +242,11 @@ pub fn append_to_dataset_log(text: &str, log_file: Option<&Path>) {
 /// Unified multi-channel delivery router
 fn format_delivered_text(
     text: &str,
-    is_btw: bool,
+    mode: RecordingMode,
     is_first: bool,
     skip_postprocess: bool,
 ) -> String {
-    if is_btw {
+    if mode.is_btw() {
         format_btw_instruction(text)
     } else if is_first && !skip_postprocess {
         postprocess::post_process(text)
@@ -256,27 +257,18 @@ fn format_delivered_text(
 
 pub fn deliver_text(
     text: &str,
-    is_dictate: bool,
+    mode: RecordingMode,
     target: Option<&str>,
     log_file: Option<&Path>,
     is_first: bool,
     press_enter: bool,
 ) {
-    deliver_text_with_mode(
-        text,
-        is_dictate,
-        false,
-        is_first,
-        target,
-        log_file,
-        press_enter,
-    );
+    deliver_text_with_mode(text, mode, is_first, target, log_file, press_enter);
 }
 
 pub fn deliver_text_with_mode(
     text: &str,
-    is_dictate: bool,
-    is_btw: bool,
+    mode: RecordingMode,
     is_first: bool,
     target: Option<&str>,
     log_file: Option<&Path>,
@@ -284,8 +276,7 @@ pub fn deliver_text_with_mode(
 ) {
     deliver_text_with_options(
         text,
-        is_dictate,
-        is_btw,
+        mode,
         is_first,
         target,
         log_file,
@@ -296,8 +287,7 @@ pub fn deliver_text_with_mode(
 
 pub fn deliver_text_with_options(
     text: &str,
-    is_dictate: bool,
-    is_btw: bool,
+    mode: RecordingMode,
     is_first: bool,
     target: Option<&str>,
     log_file: Option<&Path>,
@@ -311,9 +301,9 @@ pub fn deliver_text_with_options(
     append_to_dataset_log(text, log_file);
 
     // Channel 1: Dictation Mode (Active GUI Window typing)
-    if is_dictate {
+    if mode.is_dictate() {
         crate::log_info!("[voicy] [output] Delivering via desktop dictation (wtype/ydotool)...");
-        let delivered_text = format_delivered_text(text, is_btw, is_first, skip_postprocess);
+        let delivered_text = format_delivered_text(text, mode, is_first, skip_postprocess);
         type_text(&delivered_text, press_enter);
         return;
     }
@@ -322,7 +312,7 @@ pub fn deliver_text_with_options(
     if let Some(t) = target {
         if t != "none" && !t.is_empty() {
             crate::log_info!("[voicy] [output] Delivering to tmux target '{}'...", t);
-            let processed_text = format_delivered_text(text, is_btw, is_first, skip_postprocess);
+            let processed_text = format_delivered_text(text, mode, is_first, skip_postprocess);
 
             // Check for resend command
             let text_to_send = if processed_text.trim() == "__VOICY_RESEND__" {
@@ -354,7 +344,7 @@ pub fn deliver_text_with_options(
 
     // Target is None or Tmux failed -> Clean Fallback to Desktop Dictation
     crate::log_info!("[voicy] [output] No active target set; falling back to desktop dictation...");
-    let delivered_text = if is_btw {
+    let delivered_text = if mode.is_btw() {
         format_btw_instruction(text)
     } else {
         text.to_string()

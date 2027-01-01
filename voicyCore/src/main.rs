@@ -4,6 +4,7 @@ pub mod config;
 pub mod daemon;
 pub mod host;
 pub mod mcp;
+pub mod mode;
 pub mod paths;
 pub mod stt;
 pub mod tts;

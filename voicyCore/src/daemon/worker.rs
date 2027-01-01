@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::adapters::pipeline::PipelineRouter;
 use crate::config;
 use crate::host::output;
+use crate::mode::RecordingMode;
 use crate::stt::preprocess;
 use crate::utils::mutex::MutexExt;
 use crate::utils::sound;
@@ -21,22 +22,19 @@ pub(super) enum SttWorkerTask {
         task_id: u64,
     },
     CommitSession {
-        is_dictate: bool,
-        is_btw: bool,
+        mode: RecordingMode,
         target_override: Option<String>,
         task_id: u64,
     },
     ResetSession,
     StreamingCommit {
         text: String,
-        is_dictate: bool,
-        is_btw: bool,
+        mode: RecordingMode,
         target_override: Option<String>,
         task_id: u64,
     },
     StreamingFinalize {
-        is_dictate: bool,
-        is_btw: bool,
+        mode: RecordingMode,
         target_override: Option<String>,
         samples: Vec<f32>,
         task_id: u64,
@@ -131,8 +129,7 @@ fn transcribe_chunk(
 }
 
 fn commit_session(
-    is_dictate: bool,
-    is_btw: bool,
+    mode: RecordingMode,
     target_override: Option<String>,
     task_id: u64,
     canceled_task_id: &Arc<AtomicU64>,
@@ -216,14 +213,13 @@ fn commit_session(
 
         let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
         let postprocessed =
-            pipeline.postprocess_text(trimmed_session, is_btw, true, &skip_stages);
+            pipeline.postprocess_text(trimmed_session, mode, true, &skip_stages);
 
         is_typing.store(true, Ordering::SeqCst);
         match postprocessed.as_deref() {
             Some(processed) => output::deliver_text_with_options(
                 processed,
-                is_dictate,
-                is_btw,
+                mode,
                 true,
                 target_str,
                 effective_log.as_deref(),
@@ -232,8 +228,7 @@ fn commit_session(
             ),
             None => output::deliver_text_with_mode(
                 trimmed_session,
-                is_dictate,
-                is_btw,
+                mode,
                 true,
                 target_str,
                 effective_log.as_deref(),
@@ -243,12 +238,14 @@ fn commit_session(
         is_typing.store(false, Ordering::SeqCst);
 
         let dispatch_text = postprocessed.as_deref().unwrap_or(trimmed_session);
-        pipeline.dispatch_text(dispatch_text, is_dictate, is_btw, target_str);
+        pipeline.dispatch_text(dispatch_text, mode, target_str);
     }
 
-    is_typing.store(true, Ordering::SeqCst);
-    output::press_enter_key(is_dictate, target_str);
-    is_typing.store(false, Ordering::SeqCst);
+    if mode.should_press_enter() {
+        is_typing.store(true, Ordering::SeqCst);
+        output::press_enter_key(mode, target_str);
+        is_typing.store(false, Ordering::SeqCst);
+    }
 
     sound::play_delivered_sound();
 }
@@ -280,8 +277,7 @@ fn resolve_delivery_target(
 
 fn streaming_commit(
     text: String,
-    is_dictate: bool,
-    is_btw: bool,
+    mode: RecordingMode,
     target_override: Option<String>,
     task_id: u64,
     canceled_task_id: &Arc<AtomicU64>,
@@ -309,10 +305,10 @@ fn streaming_commit(
 
     let is_first = !*stream_delivered_any;
     let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
-    let postprocessed = pipeline.postprocess_text(trimmed, is_btw, is_first, &skip_stages);
-    let base_text = if is_btw {
+    let postprocessed = pipeline.postprocess_text(trimmed, mode, is_first, &skip_stages);
+    let base_text = if mode.is_btw() {
         if is_first {
-            format!("/btw {}", trimmed)
+            format!("{}{}", mode.format_prefix(), trimmed)
         } else {
             trimmed.to_string()
         }
@@ -335,8 +331,7 @@ fn streaming_commit(
     is_typing.store(true, Ordering::SeqCst);
     output::deliver_text_with_options(
         &deliver_text,
-        is_dictate,
-        false,
+        mode.without_btw(),
         true,
         target_str,
         effective_log.as_deref(),
@@ -350,8 +345,7 @@ fn streaming_commit(
 }
 
 fn streaming_finalize(
-    is_dictate: bool,
-    is_btw: bool,
+    mode: RecordingMode,
     target_override: Option<String>,
     samples: Vec<f32>,
     task_id: u64,
@@ -419,12 +413,14 @@ fn streaming_finalize(
         }
 
         output::copy_to_clipboard(&trimmed_session);
-        pipeline.dispatch_text(&trimmed_session, is_dictate, is_btw, target_str);
+        pipeline.dispatch_text(&trimmed_session, mode, target_str);
     }
 
-    is_typing.store(true, Ordering::SeqCst);
-    output::press_enter_key(is_dictate, target_str);
-    is_typing.store(false, Ordering::SeqCst);
+    if mode.should_press_enter() {
+        is_typing.store(true, Ordering::SeqCst);
+        output::press_enter_key(mode, target_str);
+        is_typing.store(false, Ordering::SeqCst);
+    }
 
     sound::play_delivered_sound();
 }
@@ -464,14 +460,12 @@ pub(super) fn start_stt_worker(
                 }
 
                 SttWorkerTask::CommitSession {
-                    is_dictate,
-                    is_btw,
+                    mode,
                     target_override,
                     task_id,
                 } => {
                     commit_session(
-                        is_dictate,
-                        is_btw,
+                        mode,
                         target_override,
                         task_id,
                         &canceled_task_id,
@@ -493,15 +487,13 @@ pub(super) fn start_stt_worker(
 
                 SttWorkerTask::StreamingCommit {
                     text,
-                    is_dictate,
-                    is_btw,
+                    mode,
                     target_override,
                     task_id,
                 } => {
                     streaming_commit(
                         text,
-                        is_dictate,
-                        is_btw,
+                        mode,
                         target_override,
                         task_id,
                         &canceled_task_id,
@@ -516,15 +508,13 @@ pub(super) fn start_stt_worker(
                 }
 
                 SttWorkerTask::StreamingFinalize {
-                    is_dictate,
-                    is_btw,
+                    mode,
                     target_override,
                     samples,
                     task_id,
                 } => {
                     streaming_finalize(
-                        is_dictate,
-                        is_btw,
+                        mode,
                         target_override,
                         samples,
                         task_id,
