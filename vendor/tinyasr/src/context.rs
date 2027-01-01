@@ -19,6 +19,9 @@ pub const DEFAULT_CONTEXT_SCORE: f32 = 1.3;
 /// Maximum number of extracted phrases kept in a context graph.
 const MAX_PHRASES: usize = 32;
 
+/// Maximum number of explicit phrases accepted by `ContextGraph::from_phrases`.
+pub const MAX_EXPLICIT_PHRASES: usize = 256;
+
 #[derive(Clone, Debug)]
 struct Node {
     edges: Vec<(u32, u16)>, // sorted by token id
@@ -53,7 +56,7 @@ impl ContextGraph {
         let score = if score > 0.0 && score.is_finite() { score } else { DEFAULT_CONTEXT_SCORE };
         let bpe = BpeEncoder::new(pieces, allowed_ids);
         let mut seqs: Vec<Vec<u32>> = Vec::new();
-        for &raw in phrases.iter().take(MAX_PHRASES * 2) {
+        for &raw in phrases.iter().take(MAX_EXPLICIT_PHRASES) {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
@@ -593,5 +596,46 @@ mod tests {
         let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
         let bpe = BpeEncoder::new(&pieces, &allowed);
         assert_eq!(bpe.encode_word("Aviasales"), Some(vec![2, 3]));
+    }
+
+    #[test]
+    fn explicit_phrases_cap_is_256() {
+        let pieces: Vec<String> = vec!["<blk>", "▁p", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "<eou>"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let allowed: Vec<u32> = (1..pieces.len() as u32).collect();
+
+        // Generate 260 distinct 3-letter words encoded as 4 pieces ("▁p" + 3 letters).
+        let chars = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
+        let mut owned = Vec::with_capacity(MAX_EXPLICIT_PHRASES + 4);
+        for i in 0..(MAX_EXPLICIT_PHRASES + 4) {
+            let c0 = chars[(i / 100) % 10];
+            let c1 = chars[(i / 10) % 10];
+            let c2 = chars[i % 10];
+            owned.push(format!("p{c0}{c1}{c2}"));
+        }
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let cg = ContextGraph::from_phrases(&pieces, &allowed, &refs, 1.3).expect("graph should build");
+
+        let bpe = BpeEncoder::new(&pieces, &allowed);
+        let match_score = |word: &str| {
+            let ids = bpe.encode_word(word).expect("word encodes");
+            let mut state = 0u16;
+            let mut total = 0.0f32;
+            for id in ids {
+                let (ns, d) = cg.step(state, id);
+                state = ns;
+                total += d;
+            }
+            total + cg.finalize(state)
+        };
+
+        // Entry 0, entry 100 (past old 64 cap), and entry 255 (last kept) must match completely.
+        assert!(match_score(&owned[0]) > 4.0, "first phrase should match");
+        assert!(match_score(&owned[100]) > 4.0, "phrase 100 (past old 64 cap) should match");
+        assert!(match_score(&owned[MAX_EXPLICIT_PHRASES - 1]) > 4.0, "phrase 255 should match");
+        // Entry 256 (past new 256 cap) must NOT match.
+        assert!(match_score(&owned[MAX_EXPLICIT_PHRASES]).abs() < 1e-5, "phrase 256 should be capped out");
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -78,6 +78,7 @@ struct TinyAsrSettings {
     context_title: Option<String>,
     context_description: Option<String>,
     context_caption: Option<String>,
+    vocab_path: Option<String>,
     context_phrases: Vec<String>,
     context_score: Option<f32>,
     preload: bool,
@@ -96,6 +97,7 @@ impl Default for TinyAsrSettings {
             context_title: None,
             context_description: None,
             context_caption: None,
+            vocab_path: None,
             context_phrases: Vec::new(),
             context_score: None,
             preload: true,
@@ -104,14 +106,143 @@ impl Default for TinyAsrSettings {
 }
 
 fn normalize_context_phrases(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
     let mut phrases = Vec::new();
     for phrase in raw {
         let phrase = phrase.trim();
-        if !phrase.is_empty() && !phrases.iter().any(|existing| existing == phrase) {
+        if phrase.is_empty() {
+            continue;
+        }
+        if seen.insert(phrase.to_lowercase()) {
             phrases.push(phrase.to_string());
         }
     }
     phrases
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct VocabFile {
+    score: Option<f32>,
+    phrases: Vec<String>,
+    groups: BTreeMap<String, Vec<String>>,
+}
+
+fn parse_vocab_toml(raw: &str) -> Result<(Vec<String>, Option<f32>), String> {
+    let parsed: VocabFile = toml::from_str(raw).map_err(|e| format!("TOML parse error: {}", e))?;
+    let mut merged = parsed.phrases;
+    for group_phrases in parsed.groups.into_values() {
+        merged.extend(group_phrases);
+    }
+    let phrases = normalize_context_phrases(merged);
+    if phrases.len() > tinyasr::MAX_EXPLICIT_PHRASES {
+        eprintln!(
+            "[tinyasr] warning: vocab contains {} phrases, exceeding MAX_EXPLICIT_PHRASES ({}); trailing entries will be ignored by tinyasr",
+            phrases.len(),
+            tinyasr::MAX_EXPLICIT_PHRASES
+        );
+    }
+    let score = match parsed.score {
+        Some(score) if score.is_finite() && score > 0.0 => Some(score),
+        Some(score) => {
+            eprintln!(
+                "[tinyasr] warning: ignoring invalid vocab score {} (must be positive and finite)",
+                score
+            );
+            None
+        }
+        None => None,
+    };
+    Ok((phrases, score))
+}
+
+#[derive(Debug, Default)]
+struct VocabCache {
+    path: Option<PathBuf>,
+    last_mtime: Option<SystemTime>,
+    last_len: Option<u64>,
+    phrases: Vec<String>,
+    score: Option<f32>,
+    loaded_once: bool,
+}
+
+impl VocabCache {
+    fn set_path(&mut self, path: Option<PathBuf>) {
+        if self.path != path {
+            self.path = path;
+            self.last_mtime = None;
+            self.last_len = None;
+            self.phrases.clear();
+            self.score = None;
+            self.loaded_once = false;
+        }
+    }
+
+    fn reload_if_needed(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                eprintln!(
+                    "[tinyasr] warning: failed to stat vocab file '{}': {}",
+                    path.display(),
+                    e
+                );
+                return;
+            }
+        };
+        let mtime = metadata.modified().ok();
+        let len = Some(metadata.len());
+        if self.loaded_once && mtime == self.last_mtime && len == self.last_len {
+            return;
+        }
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) => {
+                eprintln!(
+                    "[tinyasr] warning: failed to read vocab file '{}': {}",
+                    path.display(),
+                    e
+                );
+                return;
+            }
+        };
+        match parse_vocab_toml(&raw) {
+            Ok((phrases, score)) => {
+                self.phrases = phrases;
+                self.score = score;
+                self.last_mtime = mtime;
+                self.last_len = len;
+                self.loaded_once = true;
+                eprintln!(
+                    "[tinyasr] loaded {} vocab phrases from '{}'",
+                    self.phrases.len(),
+                    path.display()
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[tinyasr] warning: failed to parse vocab file '{}': {}; keeping {} cached phrases",
+                    path.display(),
+                    e,
+                    self.phrases.len()
+                );
+                self.last_mtime = mtime;
+                self.last_len = len;
+                self.loaded_once = true;
+            }
+        }
+    }
+
+    fn as_override(&self) -> Option<(&[String], Option<f32>)> {
+        if self.path.is_none() || self.phrases.is_empty() {
+            None
+        } else {
+            Some((&self.phrases, self.score))
+        }
+    }
 }
 
 impl TinyAsrSettings {
@@ -134,6 +265,7 @@ impl TinyAsrSettings {
         self.context_description =
             normalize_optional_string("context_description", self.context_description)?;
         self.context_caption = normalize_optional_string("context_caption", self.context_caption)?;
+        self.vocab_path = normalize_optional_string("vocab_path", self.vocab_path)?;
         self.context_phrases = normalize_context_phrases(self.context_phrases);
         if let Some(score) = self.context_score {
             if !score.is_finite() {
@@ -397,12 +529,25 @@ fn meta_phrases(meta: Option<&Value>, key: &str) -> Option<Vec<String>> {
     if phrases.is_empty() { None } else { Some(phrases) }
 }
 
-fn resolve_context(settings: &TinyAsrSettings, meta: Option<&Value>) -> ResolvedContext {
+fn resolve_context(
+    settings: &TinyAsrSettings,
+    vocab: Option<(&[String], Option<f32>)>,
+    meta: Option<&Value>,
+) -> ResolvedContext {
     let title = meta_string(meta, "context_title").or_else(|| settings.context_title.clone());
     let description =
         meta_string(meta, "context_description").or_else(|| settings.context_description.clone());
     let caption = meta_string(meta, "context_caption").or_else(|| settings.context_caption.clone());
+    let vocab_phrases = vocab.and_then(|(phrases, _)| {
+        if phrases.is_empty() {
+            None
+        } else {
+            Some(phrases.to_vec())
+        }
+    });
+    let vocab_score = vocab.and_then(|(_, score)| score);
     let phrases = meta_phrases(meta, "context_phrases")
+        .or(vocab_phrases)
         .or_else(|| {
             if settings.context_phrases.is_empty() {
                 None
@@ -416,6 +561,7 @@ fn resolve_context(settings: &TinyAsrSettings, meta: Option<&Value>) -> Resolved
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite())
         .map(|value| value as f32)
+        .or(vocab_score)
         .or(settings.context_score)
         .unwrap_or(tinyasr::DEFAULT_CONTEXT_SCORE);
     ResolvedContext {
@@ -490,6 +636,7 @@ struct AdapterRuntime {
     active_language: String,
     loaded_languages: Vec<String>,
     handles: HashMap<usize, Arc<tinyasr::Models>>,
+    vocab_cache: VocabCache,
 }
 
 impl AdapterRuntime {
@@ -499,7 +646,13 @@ impl AdapterRuntime {
             active_language: String::new(),
             loaded_languages: Vec::new(),
             handles: HashMap::new(),
+            vocab_cache: VocabCache::default(),
         }
+    }
+
+    fn resolve_context(&mut self, settings: &TinyAsrSettings, meta: Option<&Value>) -> ResolvedContext {
+        self.vocab_cache.reload_if_needed();
+        resolve_context(settings, self.vocab_cache.as_override(), meta)
     }
 
     fn configure(&mut self, config: TinyAsrConfig) -> Vec<String> {
@@ -507,10 +660,13 @@ impl AdapterRuntime {
         let loaded = config.loaded_languages.clone();
         let active = config.active_language.clone();
         let lid_configured = config.settings.lid_path.clone();
+        let vocab_path = config.settings.vocab_path.as_deref().map(PathBuf::from);
         self.config = Some(config);
         self.active_language = active;
         self.loaded_languages = loaded;
         self.handles.clear();
+        self.vocab_cache.set_path(vocab_path);
+        self.vocab_cache.reload_if_needed();
         if let Some(lid_path) = lid_configured {
             eprintln!(
                 "[tinyasr] settings.lid_path '{}' is configured; spoken-language detection is not used by streaming recognition (session language comes from stt_state/meta)",
@@ -1104,7 +1260,7 @@ fn execute_request_audio(
         .as_ref()
         .map(|config| config.settings.clone())
         .ok_or_else(|| RequestFailure::Message("TinyASR adapter is not initialized".to_string()))?;
-    let context = resolve_context(&settings, meta);
+    let context = runtime.resolve_context(&settings, meta);
     let mut session = Session::new(models.as_ref(), &lang, session_options(&settings))
         .map_err(RequestFailure::Message)?;
     apply_context(&mut session, &context);
@@ -1300,7 +1456,7 @@ fn run_stream(
             return false;
         }
     };
-    let context = resolve_context(&settings, meta.as_ref());
+    let context = runtime.resolve_context(&settings, meta.as_ref());
 
     let mut session = match Session::new(models.as_ref(), &lang, session_options(&settings)) {
         Ok(session) => session,
@@ -1907,6 +2063,7 @@ mod tests {
             context_title: Some("  Voicy  ".to_string()),
             context_description: None,
             context_caption: Some(" caption ".to_string()),
+            vocab_path: None,
             context_phrases: vec![
                 " nvim ".to_string(),
                 "".to_string(),
@@ -1942,21 +2099,121 @@ mod tests {
             ..Default::default()
         };
 
-        let resolved = resolve_context(&settings, None);
+        let resolved = resolve_context(&settings, None, None);
         assert_eq!(resolved.phrases, vec!["nvim", "tmux"]);
         assert_eq!(resolved.score, 1.4);
 
+        let vocab_phrases = vec!["voicy".to_string(), "tinyasr".to_string()];
+        let resolved = resolve_context(&settings, Some((&vocab_phrases, Some(1.3))), None);
+        assert_eq!(resolved.phrases, vec!["voicy", "tinyasr"]);
+        assert_eq!(resolved.score, 1.3);
+
         let meta = json!({
-            "context_phrases": [" quaternions ", "nvim", "nvim"],
+            "context_phrases": [" quaternions ", "nvim", "NVIM"],
             "context_score": 1.8,
         });
-        let resolved = resolve_context(&settings, Some(&meta));
+        let resolved = resolve_context(&settings, Some((&vocab_phrases, Some(1.3))), Some(&meta));
         assert_eq!(resolved.phrases, vec!["quaternions", "nvim"]);
         assert_eq!(resolved.score, 1.8);
 
         let empty_meta = json!({ "context_phrases": [] });
-        let resolved = resolve_context(&settings, Some(&empty_meta));
+        let resolved = resolve_context(&settings, None, Some(&empty_meta));
         assert_eq!(resolved.phrases, vec!["nvim", "tmux"]);
+    }
+
+    #[test]
+    fn normalize_context_phrases_deduplicates_case_insensitively() {
+        let deduped = normalize_context_phrases(vec![
+            " Voicy ".to_string(),
+            "voicy".to_string(),
+            "VOICY".to_string(),
+            "".to_string(),
+            "hyprctl".to_string(),
+            "Hyprctl".to_string(),
+        ]);
+        assert_eq!(deduped, vec!["Voicy", "hyprctl"]);
+    }
+
+    #[test]
+    fn parse_vocab_toml_supports_groups_flat_phrases_and_comments() {
+        let grouped = r#"
+# comment line
+score = 1.3
+
+[groups]
+core = ["voicy", "tinyasr", "VOICY"]
+empty = []
+linux = ["hyprctl", "pacman"]
+"#;
+        let (phrases, score) = parse_vocab_toml(grouped).unwrap();
+        assert_eq!(score, Some(1.3));
+        assert_eq!(phrases, vec!["voicy", "tinyasr", "hyprctl", "pacman"]);
+
+        let flat = r#"
+phrases = ["toml", "YAML", "yaml"]
+"#;
+        let (phrases, score) = parse_vocab_toml(flat).unwrap();
+        assert_eq!(score, None);
+        assert_eq!(phrases, vec!["toml", "YAML"]);
+
+        let invalid_score = r#"
+score = -1.0
+phrases = ["voicy"]
+"#;
+        let (phrases, score) = parse_vocab_toml(invalid_score).unwrap();
+        assert_eq!(score, None);
+        assert_eq!(phrases, vec!["voicy"]);
+    }
+
+    #[test]
+    fn vocab_cache_handles_missing_invalid_and_hot_reload() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_path = std::env::temp_dir().join(format!("voicy_tinyasr_vocab_{}.toml", nanos));
+
+        let mut cache = VocabCache::default();
+        cache.set_path(Some(temp_path.clone()));
+        cache.reload_if_needed();
+        assert!(cache.as_override().is_none());
+
+        fs::write(&temp_path, "score = 1.25\n[groups]\ncore = [\"voicy\", \"tinyasr\"]\n")
+            .unwrap();
+        cache.reload_if_needed();
+        assert_eq!(
+            cache.as_override().map(|(p, s)| (p.to_vec(), s)),
+            Some((vec!["voicy".to_string(), "tinyasr".to_string()], Some(1.25)))
+        );
+
+        // Invalid TOML keeps previous valid cached phrases without panicking.
+        fs::write(&temp_path, "not valid = [toml").unwrap();
+        cache.reload_if_needed();
+        assert_eq!(
+            cache.as_override().map(|(p, s)| (p.to_vec(), s)),
+            Some((vec!["voicy".to_string(), "tinyasr".to_string()], Some(1.25)))
+        );
+
+        // Valid update reloads automatically.
+        fs::write(
+            &temp_path,
+            "score = 1.3\n[groups]\ncore = [\"voicy\", \"sculta\", \"hyprpicker\"]\n",
+        )
+        .unwrap();
+        cache.reload_if_needed();
+        assert_eq!(
+            cache.as_override().map(|(p, s)| (p.to_vec(), s)),
+            Some((
+                vec![
+                    "voicy".to_string(),
+                    "sculta".to_string(),
+                    "hyprpicker".to_string()
+                ],
+                Some(1.3)
+            ))
+        );
+
+        let _ = fs::remove_file(&temp_path);
     }
 
     #[test]

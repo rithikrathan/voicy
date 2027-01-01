@@ -8,4 +8,5 @@ license = "GPL-3.0-only"
 voicy_protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+toml = { workspace = true }
 tinyasr = { path = "../../vendor/tinyasr" }
