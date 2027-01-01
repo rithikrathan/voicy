@@ -16,6 +16,203 @@ use std::time::Duration;
 
 use crate::utils::mutex::MutexExt;
 
+/// Turns a continuous 16 kHz mono PCM stream into chunks/frames for STT.
+pub(crate) trait AudioSegmenter: Send {
+    fn push(&mut self, samples_16k: &[f32], out: &mut Vec<Vec<f32>>);
+    fn finish(&mut self, canceled: bool, out: &mut Vec<Vec<f32>>);
+}
+
+/// Zero-slicing passthrough that emits fixed-size frames (default 30 ms / 480 samples).
+pub(crate) struct FramePassthroughSegmenter {
+    frame_size: usize,
+    frame_buf: Vec<f32>,
+}
+
+impl FramePassthroughSegmenter {
+    pub(crate) fn new(frame_size: usize) -> Self {
+        Self {
+            frame_size: frame_size.max(1),
+            frame_buf: Vec::with_capacity(frame_size.max(1)),
+        }
+    }
+}
+
+impl AudioSegmenter for FramePassthroughSegmenter {
+    fn push(&mut self, samples_16k: &[f32], out: &mut Vec<Vec<f32>>) {
+        for &sample in samples_16k {
+            self.frame_buf.push(sample);
+            if self.frame_buf.len() == self.frame_size {
+                let frame =
+                    std::mem::replace(&mut self.frame_buf, Vec::with_capacity(self.frame_size));
+                out.push(frame);
+            }
+        }
+    }
+
+    fn finish(&mut self, canceled: bool, out: &mut Vec<Vec<f32>>) {
+        if !canceled && !self.frame_buf.is_empty() {
+            out.push(std::mem::take(&mut self.frame_buf));
+        } else {
+            self.frame_buf.clear();
+        }
+    }
+}
+
+/// Tunable parameters for the energy-valley chunker.
+///
+/// Defaults match the legacy hardcoded constants in `start_streaming()`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SegmenterConfig {
+    pub(crate) frame_size: usize,
+    pub(crate) silence_pad_frames: usize,
+    pub(crate) min_chunk_dispatch_samples: usize,
+    pub(crate) max_chunk_samples: usize,
+    pub(crate) min_flush_samples: usize,
+    pub(crate) pause_frames_to_dispatch: usize,
+    pub(crate) enable_high_pass: bool,
+    pub(crate) pre_emphasis_alpha: f32,
+    pub(crate) enable_peak_norm: bool,
+}
+
+impl Default for SegmenterConfig {
+    fn default() -> Self {
+        Self {
+            // Frame size for RMS calculation: 30ms @ 16kHz = 480 samples
+            frame_size: 480,
+            // Pad silence allowance around words: 200ms = ~6-7 frames
+            silence_pad_frames: 7,
+            // Dispatch target: between 12s and max 24s
+            min_chunk_dispatch_samples: 16000 * 12,
+            max_chunk_samples: 16000 * 24,
+            min_flush_samples: 4000,
+            // Natural pause slice: silence lasting >= 600ms (20 frames)
+            pause_frames_to_dispatch: 20,
+            enable_high_pass: true,
+            pre_emphasis_alpha: 0.97,
+            enable_peak_norm: false,
+        }
+    }
+}
+
+/// RMS energy-valley chunker with optional 80 Hz high-pass, pre-emphasis, and peak normalization.
+pub(crate) struct EnergyValleySegmenter {
+    cfg: SegmenterConfig,
+    silence_threshold: Arc<AtomicU32>,
+    active_chunk: Vec<f32>,
+    trailing_silence_count: usize,
+    frame_acc: Vec<f32>,
+    filtered_frame: Vec<f32>,
+    high_pass_alpha: f32,
+    hp_prev_x: f32,
+    hp_prev_y: f32,
+    pre_prev_x: f32,
+}
+
+impl EnergyValleySegmenter {
+    pub(crate) fn new(cfg: SegmenterConfig, silence_threshold: Arc<AtomicU32>) -> Self {
+        let dt = 1.0f32 / 16000.0;
+        let rc = 1.0f32 / (2.0 * std::f32::consts::PI * 80.0);
+        Self {
+            cfg,
+            silence_threshold,
+            active_chunk: Vec::with_capacity(cfg.max_chunk_samples + 16000),
+            trailing_silence_count: 0,
+            frame_acc: Vec::with_capacity(cfg.frame_size),
+            filtered_frame: Vec::with_capacity(cfg.frame_size),
+            high_pass_alpha: rc / (rc + dt),
+            hp_prev_x: 0.0,
+            hp_prev_y: 0.0,
+            pre_prev_x: 0.0,
+        }
+    }
+
+    fn finalize_chunk(&self, mut chunk: Vec<f32>) -> Vec<f32> {
+        if self.cfg.enable_peak_norm {
+            let peak = chunk
+                .iter()
+                .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+            if peak > 1e-6 {
+                let gain = 0.95 / peak;
+                for s in &mut chunk {
+                    *s *= gain;
+                }
+            }
+        }
+        chunk
+    }
+}
+
+impl AudioSegmenter for EnergyValleySegmenter {
+    fn push(&mut self, samples_16k: &[f32], out: &mut Vec<Vec<f32>>) {
+        for &s in samples_16k {
+            self.frame_acc.push(s);
+
+            let hp = if self.cfg.enable_high_pass {
+                let y = self.high_pass_alpha * (self.hp_prev_y + s - self.hp_prev_x);
+                self.hp_prev_x = s;
+                self.hp_prev_y = y;
+                y
+            } else {
+                s
+            };
+            let emphasized = hp - self.cfg.pre_emphasis_alpha * self.pre_prev_x;
+            self.pre_prev_x = hp;
+            self.filtered_frame.push(emphasized);
+
+            if self.frame_acc.len() == self.cfg.frame_size {
+                let sum_sq: f32 = self.filtered_frame.iter().map(|&x| x * x).sum();
+                let rms = (sum_sq / self.cfg.frame_size as f32).sqrt();
+                let threshold = f32::from_bits(self.silence_threshold.load(Ordering::SeqCst));
+                let is_speech = rms >= threshold;
+
+                if is_speech {
+                    self.trailing_silence_count = 0;
+                    self.active_chunk.extend_from_slice(&self.frame_acc);
+                } else if !self.active_chunk.is_empty() {
+                    self.trailing_silence_count += 1;
+                    if self.trailing_silence_count <= self.cfg.silence_pad_frames {
+                        self.active_chunk.extend_from_slice(&self.frame_acc);
+                    }
+                }
+
+                let natural_pause = self.active_chunk.len() >= self.cfg.min_chunk_dispatch_samples
+                    && self.trailing_silence_count >= self.cfg.pause_frames_to_dispatch;
+                let hard_ceiling = self.active_chunk.len() >= self.cfg.max_chunk_samples;
+
+                if natural_pause || hard_ceiling {
+                    let chunk_to_send = std::mem::replace(
+                        &mut self.active_chunk,
+                        Vec::with_capacity(self.cfg.max_chunk_samples + 16000),
+                    );
+                    if chunk_to_send.len() >= 16000 {
+                        out.push(self.finalize_chunk(chunk_to_send));
+                    }
+                    self.trailing_silence_count = 0;
+                }
+
+                self.frame_acc.clear();
+                self.filtered_frame.clear();
+            }
+        }
+    }
+
+    fn finish(&mut self, canceled: bool, out: &mut Vec<Vec<f32>>) {
+        if !self.frame_acc.is_empty() && !self.active_chunk.is_empty() {
+            self.active_chunk.extend_from_slice(&self.frame_acc);
+        }
+        self.frame_acc.clear();
+        self.filtered_frame.clear();
+
+        if !canceled && self.active_chunk.len() >= self.cfg.min_flush_samples {
+            let chunk = std::mem::take(&mut self.active_chunk);
+            out.push(self.finalize_chunk(chunk));
+        } else {
+            self.active_chunk.clear();
+        }
+        self.trailing_silence_count = 0;
+    }
+}
+
 pub struct AudioRecorder {
     is_recording: Arc<AtomicBool>,
     is_canceled: Arc<AtomicBool>,
@@ -53,161 +250,25 @@ impl AudioRecorder {
         &mut self,
         chunk_sender: Sender<Vec<f32>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if self.is_recording.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-
-        self.raw_session_buffer.lock_recover().clear();
-
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or("No audio input device found")?;
-        let config = device.default_input_config()?;
-        let source_rate = self.sample_rate;
-        let silence_threshold = Arc::clone(&self.silence_threshold);
-
-        let (pcm_tx, pcm_rx) = std::sync::mpsc::channel::<Vec<f32>>();
-        self.pcm_sender = Some(pcm_tx.clone());
-
-        self.is_recording.store(true, Ordering::SeqCst);
-        self.is_canceled.store(false, Ordering::SeqCst);
-        let is_canceled_chunker = Arc::clone(&self.is_canceled);
-
-        let raw_session_clone = Arc::clone(&self.raw_session_buffer);
-
-        // Arithmetic Deterministic Chunker thread
-        let handle = std::thread::spawn(move || {
-            let mut resampler = StreamResampler::new(source_rate);
-            let mut active_chunk: Vec<f32> = Vec::with_capacity(16000 * 25);
-            let mut trailing_silence_count: usize = 0;
-
-            // Frame size for RMS calculation: 30ms @ 16kHz = 480 samples
-            const FRAME_SIZE: usize = 480;
-            // Pad silence allowance around words: 200ms = ~6-7 frames
-            const SILENCE_PAD_FRAMES: usize = 7;
-            // Dispatch target: between 15s (240k samples) and max 24s (384k samples)
-            const MIN_CHUNK_DISPATCH_SAMPLES: usize = 16000 * 12; // 12 seconds
-            const MAX_CHUNK_SAMPLES: usize = 16000 * 24; // 24 seconds cap
-
-            let mut frame_acc: Vec<f32> = Vec::with_capacity(FRAME_SIZE);
-
-            // Filtered copy of the current frame used only for RMS detection.
-            // Raw audio still flows into `frame_acc` / `active_chunk` unchanged.
-            let mut filtered_frame: Vec<f32> = Vec::with_capacity(FRAME_SIZE);
-            // 80 Hz single-pole high-pass state, carried across frames and blocks.
-            let dt = 1.0f32 / 16000.0;
-            let rc = 1.0f32 / (2.0 * std::f32::consts::PI * 80.0);
-            let high_pass_alpha = rc / (rc + dt);
-            let mut hp_prev_x = 0.0f32;
-            let mut hp_prev_y = 0.0f32;
-            // Pre-emphasis state, carried across frames and blocks.
-            const PRE_EMPHASIS_ALPHA: f32 = 0.97;
-            let mut pre_prev_x = 0.0f32;
-
-            while let Ok(raw_block) = pcm_rx.recv() {
-                // Resample block to 16kHz
-                let samples_16k = resampler.process_block(raw_block);
-
-                if samples_16k.is_empty() {
-                    continue;
-                }
-
-                // Append to raw session recorder
-                raw_session_clone
-                    .lock_recover()
-                    .extend_from_slice(&samples_16k);
-
-                // Process in 30ms frames for silence detection
-                for &s in &samples_16k {
-                    frame_acc.push(s);
-
-                    // High-pass + pre-emphasis a copy so DC offset and low-frequency
-                    // room hum do not count as speech energy. Filter state carries
-                    // across frames so there are no per-frame edge transients.
-                    let hp = high_pass_alpha * (hp_prev_y + s - hp_prev_x);
-                    hp_prev_x = s;
-                    hp_prev_y = hp;
-                    let emphasized = hp - PRE_EMPHASIS_ALPHA * pre_prev_x;
-                    pre_prev_x = hp;
-                    filtered_frame.push(emphasized);
-
-                    if frame_acc.len() == FRAME_SIZE {
-                        // Calculate RMS energy of this 30ms frame on the filtered copy
-                        let sum_sq: f32 = filtered_frame.iter().map(|&x| x * x).sum();
-                        let rms = (sum_sq / FRAME_SIZE as f32).sqrt();
-
-                        let threshold = f32::from_bits(silence_threshold.load(Ordering::SeqCst));
-                        let is_speech = rms >= threshold;
-
-                        if is_speech {
-                            trailing_silence_count = 0;
-                            active_chunk.extend_from_slice(&frame_acc);
-                        } else {
-                            // Silence frame
-                            if !active_chunk.is_empty() {
-                                trailing_silence_count += 1;
-                                // Keep up to 200ms trailing padding to avoid clipping word decay
-                                if trailing_silence_count <= SILENCE_PAD_FRAMES {
-                                    active_chunk.extend_from_slice(&frame_acc);
-                                }
-                            }
-                        }
-
-                        // Check if we should dispatch the chunk
-                        // 1. Natural pause slice: chunk has >= 12s of speech AND silence lasting >= 600ms (20 frames)
-                        let natural_pause = active_chunk.len() >= MIN_CHUNK_DISPATCH_SAMPLES
-                            && trailing_silence_count >= 20;
-
-                        // 2. Hard safety ceiling: reached 24 seconds of accumulated speech
-                        let hard_ceiling = active_chunk.len() >= MAX_CHUNK_SAMPLES;
-
-                        if natural_pause || hard_ceiling {
-                            let chunk_to_send = std::mem::replace(
-                                &mut active_chunk,
-                                Vec::with_capacity(16000 * 25),
-                            );
-                            if chunk_to_send.len() >= 16000 {
-                                // >= 1.0 second of audio
-                                let _ = chunk_sender.send(chunk_to_send);
-                            }
-                            trailing_silence_count = 0;
-                        }
-
-                        frame_acc.clear();
-                        filtered_frame.clear();
-                    }
-                }
-            }
-
-            // Flush remaining frame
-            if !frame_acc.is_empty() && !active_chunk.is_empty() {
-                active_chunk.extend_from_slice(&frame_acc);
-            }
-
-            // Flush final accumulated chunk only when stopped normally
-            if !is_canceled_chunker.load(Ordering::SeqCst) && active_chunk.len() >= 4000 {
-                let _ = chunk_sender.send(active_chunk);
-            }
-        });
-
-        self.chunker_handle = Some(handle);
-
-        let stream = build_input_capture_stream(
-            &device,
-            &config,
-            Arc::clone(&self.is_recording),
-            pcm_tx,
-        )?;
-        stream.play()?;
-        self.stream = Some(stream);
-        Ok(())
+        let segmenter = EnergyValleySegmenter::new(
+            SegmenterConfig::default(),
+            Arc::clone(&self.silence_threshold),
+        );
+        self.start_with_segmenter(chunk_sender, Box::new(segmenter))
     }
 
     /// Starts raw 16 kHz mono capture with no VAD/RMS slicing, emitting fixed 30 ms frames.
     pub fn start_raw_streaming(
         &mut self,
         chunk_sender: Sender<Vec<f32>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.start_with_segmenter(chunk_sender, Box::new(FramePassthroughSegmenter::new(480)))
+    }
+
+    fn start_with_segmenter(
+        &mut self,
+        chunk_sender: Sender<Vec<f32>>,
+        mut segmenter: Box<dyn AudioSegmenter>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if self.is_recording.load(Ordering::SeqCst) {
             return Ok(());
@@ -227,11 +288,10 @@ impl AudioRecorder {
         self.is_recording.store(true, Ordering::SeqCst);
         self.is_canceled.store(false, Ordering::SeqCst);
 
-        let is_recording_capture = Arc::clone(&self.is_recording);
         let stream = match build_input_capture_stream(
             &device,
             &config,
-            is_recording_capture,
+            Arc::clone(&self.is_recording),
             pcm_tx,
         ) {
             Ok(stream) => stream,
@@ -246,7 +306,7 @@ impl AudioRecorder {
         let raw_session_clone = Arc::clone(&self.raw_session_buffer);
         let handle = std::thread::spawn(move || {
             let mut resampler = StreamResampler::new(source_rate);
-            let mut frame_buf: Vec<f32> = Vec::with_capacity(480);
+            let mut emitted: Vec<Vec<f32>> = Vec::new();
             while let Ok(raw_block) = pcm_rx.recv() {
                 let samples_16k = resampler.process_block(raw_block);
                 if samples_16k.is_empty() {
@@ -255,16 +315,14 @@ impl AudioRecorder {
                 raw_session_clone
                     .lock_recover()
                     .extend_from_slice(&samples_16k);
-                for &sample in &samples_16k {
-                    frame_buf.push(sample);
-                    if frame_buf.len() == 480 {
-                        let frame = std::mem::replace(&mut frame_buf, Vec::with_capacity(480));
-                        let _ = chunk_sender.send(frame);
-                    }
+                segmenter.push(&samples_16k, &mut emitted);
+                for chunk in emitted.drain(..) {
+                    let _ = chunk_sender.send(chunk);
                 }
             }
-            if !is_canceled_worker.load(Ordering::SeqCst) && !frame_buf.is_empty() {
-                let _ = chunk_sender.send(frame_buf);
+            segmenter.finish(is_canceled_worker.load(Ordering::SeqCst), &mut emitted);
+            for chunk in emitted.drain(..) {
+                let _ = chunk_sender.send(chunk);
             }
         });
         self.chunker_handle = Some(handle);
@@ -577,5 +635,99 @@ fn resample_to_16k(input: Vec<f32>, source_rate: u32) -> Vec<f32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_tone(samples: usize, amplitude: f32) -> Vec<f32> {
+        (0..samples)
+            .map(|i| {
+                let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32 / 16000.0);
+                amplitude * phase.sin()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn frame_passthrough_emits_fixed_480_sample_frames_and_flushes() {
+        let mut seg = FramePassthroughSegmenter::new(480);
+        let mut out = Vec::new();
+
+        seg.push(&vec![0.1; 1000], &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].len(), 480);
+        assert_eq!(out[1].len(), 480);
+
+        seg.finish(false, &mut out);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2].len(), 40);
+    }
+
+    #[test]
+    fn frame_passthrough_discards_remainder_when_canceled() {
+        let mut seg = FramePassthroughSegmenter::new(480);
+        let mut out = Vec::new();
+
+        seg.push(&vec![0.2; 500], &mut out);
+        assert_eq!(out.len(), 1);
+        seg.finish(true, &mut out);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn energy_valley_dispatches_on_natural_pause_and_hard_ceiling() {
+        let threshold = Arc::new(AtomicU32::new(0.01f32.to_bits()));
+        let cfg = SegmenterConfig {
+            frame_size: 480,
+            silence_pad_frames: 2,
+            min_chunk_dispatch_samples: 16000,
+            max_chunk_samples: 16000 * 2,
+            min_flush_samples: 480,
+            pause_frames_to_dispatch: 4,
+            enable_high_pass: true,
+            pre_emphasis_alpha: 0.97,
+            enable_peak_norm: false,
+        };
+        let mut seg = EnergyValleySegmenter::new(cfg, threshold);
+        let mut out = Vec::new();
+
+        // 1.1 s of speech (>= min_chunk_dispatch_samples) followed by 5 silence frames (>= 4).
+        seg.push(&make_tone(16000 + 1600, 0.2), &mut out);
+        assert!(out.is_empty());
+        seg.push(&vec![0.0; 480 * 5], &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].len() >= 16000);
+
+        // Continuous speech exceeding hard ceiling (2 s).
+        seg.push(&make_tone(16000 * 2 + 480, 0.2), &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out[1].len() >= 16000 * 2);
+
+        // Cancel drops remaining buffer.
+        seg.finish(true, &mut out);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn energy_valley_flushes_on_stop_and_applies_optional_peak_norm() {
+        let threshold = Arc::new(AtomicU32::new(0.01f32.to_bits()));
+        let cfg = SegmenterConfig {
+            enable_high_pass: false,
+            enable_peak_norm: true,
+            min_flush_samples: 480,
+            ..SegmenterConfig::default()
+        };
+        let mut seg = EnergyValleySegmenter::new(cfg, threshold);
+        let mut out = Vec::new();
+
+        seg.push(&make_tone(4800, 0.1), &mut out);
+        assert!(out.is_empty());
+        seg.finish(false, &mut out);
+        assert_eq!(out.len(), 1);
+        let peak = out[0].iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!((peak - 0.95).abs() < 1e-3, "expected peak ~0.95, got {}", peak);
+    }
 }
 
