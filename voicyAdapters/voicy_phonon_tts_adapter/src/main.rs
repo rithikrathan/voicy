@@ -29,7 +29,16 @@ const PCM_SAMPLE_BYTES: usize = 4;
 const DEFAULT_PREBUFFER_MS: u64 = 0;
 const MAX_PREBUFFER_MS: u64 = 120_000;
 const DEFAULT_AUTO_FALLBACK_RTF: f32 = 0.95;
-const MIN_AUTO_RTF_AUDIO_SECS: f64 = 0.5;
+const DEFAULT_REBUFFER_MULTIPLIER: f32 = 2.0;
+const MIN_REBUFFER_MULTIPLIER: f32 = 1.0;
+const MAX_REBUFFER_MULTIPLIER: f32 = 100.0;
+const DEFAULT_MAX_REBUFFERS: u32 = 0;
+const DEFAULT_ADAPTIVE_MAX_PREBUFFER_MS: u64 = 15_000;
+const DEFAULT_ADAPTIVE_DECAY_AFTER_CLEAN: u32 = 3;
+const DEFAULT_ADAPTIVE_IDLE_RESET_SECS: u64 = 300;
+const ADAPTIVE_MIN_GROWTH_FLOOR_MS: u64 = 200;
+const PLATFORM_PROFILE_PATH: &str = "/sys/firmware/acpi/platform_profile";
+const EPP_PROFILE_PATH: &str = "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -54,6 +63,90 @@ enum MissingVoicePolicy {
     Error,
 }
 
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PowerProfilePolicy {
+    streaming_mode: Option<StreamingMode>,
+    prebuffer_ms: Option<u64>,
+    rebuffer_multiplier: Option<f32>,
+    max_rebuffers: Option<u32>,
+    adaptive_max_prebuffer_ms: Option<u64>,
+}
+
+impl PowerProfilePolicy {
+    fn from_value(value: &Value) -> Option<Self> {
+        let map = value.as_object()?;
+        let mut policy = Self::default();
+        if let Some(mode) = parse_setting::<StreamingMode>(map, "streaming_mode") {
+            policy.streaming_mode = Some(mode);
+        }
+        if let Some(ms) = parse_setting::<u64>(map, "prebuffer_ms") {
+            policy.prebuffer_ms = Some(normalize_prebuffer_ms(ms));
+        }
+        if let Some(mult) = parse_setting::<f32>(map, "rebuffer_multiplier") {
+            policy.rebuffer_multiplier = Some(normalize_rebuffer_multiplier(mult));
+        }
+        if let Some(max_reb) = parse_setting::<u32>(map, "max_rebuffers") {
+            policy.max_rebuffers = Some(max_reb);
+        }
+        if let Some(max_ms) = parse_setting::<u64>(map, "adaptive_max_prebuffer_ms") {
+            policy.adaptive_max_prebuffer_ms = Some(normalize_prebuffer_ms(max_ms));
+        }
+        Some(policy)
+    }
+
+    fn normalized(mut self) -> Self {
+        self.prebuffer_ms = self.prebuffer_ms.map(normalize_prebuffer_ms);
+        self.rebuffer_multiplier = self.rebuffer_multiplier.map(normalize_rebuffer_multiplier);
+        self.adaptive_max_prebuffer_ms = self.adaptive_max_prebuffer_ms.map(normalize_prebuffer_ms);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct EffectiveStreamSettings {
+    streaming_mode: StreamingMode,
+    prebuffer_ms: u64,
+    auto_fallback_rtf: f32,
+    rebuffer_multiplier: f32,
+    max_rebuffers: u32,
+    max_prebuffer_ms: u64,
+    adaptive_decay_after_clean: u32,
+    adaptive_idle_reset_secs: u64,
+}
+
+fn normalize_platform_profile(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low-power" | "quiet" | "power-saver" | "power_saver" => Some("power-saver"),
+        "balanced" | "balance" => Some("balanced"),
+        "performance" => Some("performance"),
+        _ => None,
+    }
+}
+
+fn normalize_epp_profile(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "power" | "balance_power" => Some("power-saver"),
+        "balance_performance" => Some("balanced"),
+        "performance" => Some("performance"),
+        _ => None,
+    }
+}
+
+fn detect_power_profile() -> Option<&'static str> {
+    if let Ok(raw) = fs::read_to_string(PLATFORM_PROFILE_PATH) {
+        if let Some(profile) = normalize_platform_profile(&raw) {
+            return Some(profile);
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(EPP_PROFILE_PATH) {
+        if let Some(profile) = normalize_epp_profile(&raw) {
+            return Some(profile);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct PhononSettings {
@@ -63,6 +156,12 @@ struct PhononSettings {
     streaming_mode: StreamingMode,
     prebuffer_ms: u64,
     auto_fallback_rtf: f32,
+    rebuffer_multiplier: f32,
+    max_rebuffers: u32,
+    adaptive_max_prebuffer_ms: u64,
+    adaptive_decay_after_clean: u32,
+    adaptive_idle_reset_secs: u64,
+    power_profiles: BTreeMap<String, PowerProfilePolicy>,
     temperature: Option<f32>,
     seed: Option<u64>,
     cfg_coef: Option<f32>,
@@ -80,6 +179,12 @@ impl Default for PhononSettings {
             streaming_mode: StreamingMode::default(),
             prebuffer_ms: DEFAULT_PREBUFFER_MS,
             auto_fallback_rtf: DEFAULT_AUTO_FALLBACK_RTF,
+            rebuffer_multiplier: DEFAULT_REBUFFER_MULTIPLIER,
+            max_rebuffers: DEFAULT_MAX_REBUFFERS,
+            adaptive_max_prebuffer_ms: DEFAULT_ADAPTIVE_MAX_PREBUFFER_MS,
+            adaptive_decay_after_clean: DEFAULT_ADAPTIVE_DECAY_AFTER_CLEAN,
+            adaptive_idle_reset_secs: DEFAULT_ADAPTIVE_IDLE_RESET_SECS,
+            power_profiles: BTreeMap::new(),
             temperature: None,
             seed: None,
             cfg_coef: None,
@@ -113,6 +218,31 @@ impl PhononSettings {
             if let Some(value) = parse_setting::<f32>(values, "auto_fallback_rtf") {
                 settings.auto_fallback_rtf = value;
             }
+            if let Some(value) = parse_setting::<f32>(values, "rebuffer_multiplier") {
+                settings.rebuffer_multiplier = value;
+            }
+            if let Some(value) = parse_setting::<u32>(values, "max_rebuffers") {
+                settings.max_rebuffers = value;
+            }
+            if let Some(value) = parse_setting::<u64>(values, "adaptive_max_prebuffer_ms") {
+                settings.adaptive_max_prebuffer_ms = value;
+            }
+            if let Some(value) = parse_setting::<u32>(values, "adaptive_decay_after_clean") {
+                settings.adaptive_decay_after_clean = value;
+            }
+            if let Some(value) = parse_setting::<u64>(values, "adaptive_idle_reset_secs") {
+                settings.adaptive_idle_reset_secs = value;
+            }
+            if let Some(profiles) = values.get("power_profiles").and_then(Value::as_object) {
+                for (raw_key, raw_value) in profiles {
+                    let Some(norm_key) = normalize_platform_profile(raw_key) else {
+                        continue;
+                    };
+                    if let Some(policy) = PowerProfilePolicy::from_value(raw_value) {
+                        settings.power_profiles.insert(norm_key.to_string(), policy);
+                    }
+                }
+            }
             if let Some(value) = parse_setting::<f32>(values, "temperature") {
                 settings.temperature = Some(value);
             }
@@ -143,9 +273,129 @@ impl PhononSettings {
         }
         self.prebuffer_ms = normalize_prebuffer_ms(self.prebuffer_ms);
         self.auto_fallback_rtf = normalize_auto_fallback_rtf(self.auto_fallback_rtf);
+        self.rebuffer_multiplier = normalize_rebuffer_multiplier(self.rebuffer_multiplier);
+        self.adaptive_max_prebuffer_ms = normalize_prebuffer_ms(self.adaptive_max_prebuffer_ms);
+        self.power_profiles = self
+            .power_profiles
+            .into_iter()
+            .filter_map(|(key, policy)| {
+                let norm_key = normalize_platform_profile(&key)?;
+                Some((norm_key.to_string(), policy.normalized()))
+            })
+            .collect();
         self.default_model = self.default_model.and_then(trim_non_empty);
         self.default_voice = self.default_voice.and_then(trim_non_empty);
         self
+    }
+
+    fn resolve_effective_settings(&self, profile: Option<&str>) -> EffectiveStreamSettings {
+        let override_policy = profile.and_then(|name| self.power_profiles.get(name));
+        let streaming_mode = override_policy
+            .and_then(|p| p.streaming_mode)
+            .unwrap_or(self.streaming_mode);
+        let prebuffer_ms = override_policy
+            .and_then(|p| p.prebuffer_ms)
+            .unwrap_or(self.prebuffer_ms);
+        let rebuffer_multiplier = override_policy
+            .and_then(|p| p.rebuffer_multiplier)
+            .unwrap_or(self.rebuffer_multiplier);
+        let max_rebuffers = override_policy
+            .and_then(|p| p.max_rebuffers)
+            .unwrap_or(self.max_rebuffers);
+        let effective_max = override_policy
+            .and_then(|p| p.adaptive_max_prebuffer_ms)
+            .unwrap_or(self.adaptive_max_prebuffer_ms);
+        EffectiveStreamSettings {
+            streaming_mode,
+            prebuffer_ms,
+            auto_fallback_rtf: self.auto_fallback_rtf,
+            rebuffer_multiplier,
+            max_rebuffers,
+            max_prebuffer_ms: effective_max.max(prebuffer_ms),
+            adaptive_decay_after_clean: self.adaptive_decay_after_clean,
+            adaptive_idle_reset_secs: self.adaptive_idle_reset_secs,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProfileBufferEntry {
+    effective_prebuffer_ms: u64,
+    clean_streak: u32,
+    last_used: Instant,
+}
+
+#[derive(Debug, Default)]
+struct AdaptiveBufferState {
+    entries: BTreeMap<String, ProfileBufferEntry>,
+}
+
+impl AdaptiveBufferState {
+    fn begin_request(&mut self, key: &str, policy: &EffectiveStreamSettings, now: Instant) -> u64 {
+        let entry = self
+            .entries
+            .entry(key.to_string())
+            .or_insert_with(|| ProfileBufferEntry {
+                effective_prebuffer_ms: policy.prebuffer_ms,
+                clean_streak: 0,
+                last_used: now,
+            });
+        if policy.adaptive_idle_reset_secs > 0
+            && now.saturating_duration_since(entry.last_used)
+                >= Duration::from_secs(policy.adaptive_idle_reset_secs)
+        {
+            entry.effective_prebuffer_ms = policy.prebuffer_ms;
+            entry.clean_streak = 0;
+        }
+        entry.effective_prebuffer_ms = entry
+            .effective_prebuffer_ms
+            .clamp(policy.prebuffer_ms, policy.max_prebuffer_ms);
+        entry.last_used = now;
+        entry.effective_prebuffer_ms
+    }
+
+    fn record_outcome(
+        &mut self,
+        key: &str,
+        policy: &EffectiveStreamSettings,
+        rebuffer_count: u32,
+        used_prebuffer_ms: u64,
+        now: Instant,
+    ) -> Option<u64> {
+        let entry = self
+            .entries
+            .entry(key.to_string())
+            .or_insert_with(|| ProfileBufferEntry {
+                effective_prebuffer_ms: used_prebuffer_ms
+                    .clamp(policy.prebuffer_ms, policy.max_prebuffer_ms),
+                clean_streak: 0,
+                last_used: now,
+            });
+        entry.last_used = now;
+        if rebuffer_count > 0 {
+            let next = used_prebuffer_ms
+                .max(ADAPTIVE_MIN_GROWTH_FLOOR_MS)
+                .saturating_mul(2)
+                .clamp(policy.prebuffer_ms, policy.max_prebuffer_ms);
+            entry.clean_streak = 0;
+            if next != entry.effective_prebuffer_ms {
+                entry.effective_prebuffer_ms = next;
+                return Some(next);
+            }
+            entry.effective_prebuffer_ms = next;
+        } else {
+            entry.clean_streak = entry.clean_streak.saturating_add(1);
+            if policy.adaptive_decay_after_clean > 0
+                && entry.effective_prebuffer_ms > policy.prebuffer_ms
+                && entry.clean_streak >= policy.adaptive_decay_after_clean
+            {
+                let next = (entry.effective_prebuffer_ms / 2).max(policy.prebuffer_ms);
+                entry.clean_streak = 0;
+                entry.effective_prebuffer_ms = next;
+                return Some(next);
+            }
+        }
+        None
     }
 }
 
@@ -161,6 +411,18 @@ fn normalize_auto_fallback_rtf(value: f32) -> f32 {
     }
 }
 
+/// Normalizes `rebuffer_multiplier`:
+/// - non-finite (`NaN`/`inf`) or non-positive (`<= 0.0`) values fall back to `DEFAULT_REBUFFER_MULTIPLIER` (2.0).
+/// - positive values below `MIN_REBUFFER_MULTIPLIER` (1.0) clamp up to 1.0.
+/// - values above `MAX_REBUFFER_MULTIPLIER` (100.0) clamp down to 100.0.
+fn normalize_rebuffer_multiplier(value: f32) -> f32 {
+    if !value.is_finite() || value <= 0.0 {
+        DEFAULT_REBUFFER_MULTIPLIER
+    } else {
+        value.clamp(MIN_REBUFFER_MULTIPLIER, MAX_REBUFFER_MULTIPLIER)
+    }
+}
+
 fn prebuffer_target_samples(prebuffer_ms: u64, sample_rate: u32) -> usize {
     let clamped = normalize_prebuffer_ms(prebuffer_ms);
     if clamped == 0 || sample_rate == 0 {
@@ -168,6 +430,37 @@ fn prebuffer_target_samples(prebuffer_ms: u64, sample_rate: u32) -> usize {
     }
     let needed = (clamped as u128 * sample_rate as u128).div_ceil(1000);
     needed.min(usize::MAX as u128) as usize
+}
+
+/// Computes the target sample count for adaptive rebuffering in `auto` mode.
+/// - When `prebuffer_ms > 0`, scales `prebuffer_ms * rebuffer_multiplier` (capped at `MAX_PREBUFFER_MS`).
+/// - When `prebuffer_ms == 0`, scales `chunk_samples * rebuffer_multiplier` (capped at `MAX_PREBUFFER_MS` samples).
+fn rebuffer_target_samples(
+    prebuffer_ms: u64,
+    rebuffer_multiplier: f32,
+    chunk_samples: usize,
+    sample_rate: u32,
+) -> usize {
+    if sample_rate == 0 {
+        return 0;
+    }
+    let mult = normalize_rebuffer_multiplier(rebuffer_multiplier) as f64;
+    let clamped_ms = normalize_prebuffer_ms(prebuffer_ms);
+    if clamped_ms > 0 {
+        let target_ms = (clamped_ms as f64 * mult)
+            .ceil()
+            .clamp(0.0, MAX_PREBUFFER_MS as f64) as u64;
+        prebuffer_target_samples(target_ms, sample_rate)
+    } else {
+        let max_samples = prebuffer_target_samples(MAX_PREBUFFER_MS, sample_rate);
+        let base = chunk_samples.max(1) as f64;
+        let needed = (base * mult).ceil();
+        if !needed.is_finite() || needed >= max_samples as f64 {
+            max_samples
+        } else {
+            needed as usize
+        }
+    }
 }
 
 fn trim_non_empty(value: String) -> Option<String> {
@@ -458,15 +751,30 @@ impl PcmChunker {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoPhase {
+    InitialPrebuffer,
+    Live,
+    Rebuffering,
+    BufferedFallback,
+}
+
 struct AudioOutputQueue {
     chunker: PcmChunker,
     sample_rate: u32,
     mode: StreamingMode,
     prebuffer_target_samples: usize,
+    rebuffer_target_samples: usize,
+    max_rebuffers: u32,
+    rebuffer_count: u32,
+    #[allow(dead_code)]
     auto_fallback_rtf: f32,
     total_samples: usize,
     streaming_released: bool,
     buffering_remainder: bool,
+    auto_phase: AutoPhase,
+    play_start: Option<Duration>,
+    emitted_samples: usize,
     emitted_any_chunk: bool,
 }
 
@@ -477,63 +785,145 @@ impl AudioOutputQueue {
         mode: StreamingMode,
         prebuffer_ms: u64,
         auto_fallback_rtf: f32,
+        rebuffer_multiplier: f32,
+        max_rebuffers: u32,
     ) -> Self {
+        let effective_chunk_samples = chunk_samples.max(1);
         let prebuffer_target = match mode {
             StreamingMode::Buffered => 0,
             StreamingMode::Stream | StreamingMode::Auto => {
                 prebuffer_target_samples(prebuffer_ms, sample_rate)
             }
         };
+        let rebuffer_target = rebuffer_target_samples(
+            prebuffer_ms,
+            rebuffer_multiplier,
+            effective_chunk_samples,
+            sample_rate,
+        );
         let buffering_remainder = mode == StreamingMode::Buffered;
         let streaming_released = !buffering_remainder && prebuffer_target == 0;
+        let auto_phase = if mode == StreamingMode::Buffered {
+            AutoPhase::BufferedFallback
+        } else {
+            AutoPhase::InitialPrebuffer
+        };
         Self {
-            chunker: PcmChunker::new(chunk_samples),
+            chunker: PcmChunker::new(effective_chunk_samples),
             sample_rate,
             mode,
             prebuffer_target_samples: prebuffer_target,
+            rebuffer_target_samples: rebuffer_target,
+            max_rebuffers,
+            rebuffer_count: 0,
             auto_fallback_rtf: normalize_auto_fallback_rtf(auto_fallback_rtf),
             total_samples: 0,
             streaming_released,
             buffering_remainder,
+            auto_phase,
+            play_start: None,
+            emitted_samples: 0,
             emitted_any_chunk: false,
         }
     }
 
-    fn push(&mut self, samples: &[f32], elapsed: Duration) -> Vec<Vec<u8>> {
+    fn runway_samples(&self, now: Duration) -> usize {
+        if self.sample_rate == 0 {
+            return 0;
+        }
+        let Some(play_start) = self.play_start else {
+            return 0;
+        };
+        let elapsed = now.saturating_sub(play_start);
+        let played = (elapsed.as_nanos() * self.sample_rate as u128) / 1_000_000_000u128;
+        let played_samples = played.min(usize::MAX as u128) as usize;
+        self.emitted_samples.saturating_sub(played_samples)
+    }
+
+    fn push(&mut self, samples: &[f32], now: Duration) -> Vec<Vec<u8>> {
         self.chunker.extend(samples);
         self.total_samples = self.total_samples.saturating_add(samples.len());
 
-        // In Auto mode, require both at least one full chunk and 0.5 s of audio
-        // before checking RTF so initial warm-up jitter cannot falsely trigger buffering.
-        if self.mode == StreamingMode::Auto && !self.buffering_remainder && self.sample_rate > 0 {
-            let audio_secs = self.total_samples as f64 / self.sample_rate as f64;
-            if self.total_samples >= self.chunker.chunk_samples
-                && audio_secs >= MIN_AUTO_RTF_AUDIO_SECS
-            {
-                let rtf = elapsed.as_secs_f64() / audio_secs;
-                if rtf > self.auto_fallback_rtf as f64 {
-                    self.buffering_remainder = true;
-                    self.streaming_released = false;
-                }
-            }
-        }
-
-        if self.buffering_remainder {
+        if self.mode == StreamingMode::Buffered {
             return Vec::new();
         }
-        if !self.streaming_released {
-            if self.total_samples >= self.prebuffer_target_samples {
-                self.streaming_released = true;
-            } else {
-                return Vec::new();
+
+        if self.mode == StreamingMode::Stream || self.sample_rate == 0 {
+            if !self.streaming_released {
+                if self.total_samples >= self.prebuffer_target_samples {
+                    self.streaming_released = true;
+                } else {
+                    return Vec::new();
+                }
             }
+            let chunks = self.chunker.drain_ready();
+            if !chunks.is_empty() {
+                self.emitted_any_chunk = true;
+            }
+            return chunks;
         }
 
-        let chunks = self.chunker.drain_ready();
-        if !chunks.is_empty() {
-            self.emitted_any_chunk = true;
+        // StreamingMode::Auto with sample_rate > 0: incremental adaptive rebuffering loop.
+        match self.auto_phase {
+            AutoPhase::BufferedFallback => Vec::new(),
+            AutoPhase::InitialPrebuffer => {
+                let target = if self.prebuffer_target_samples > 0 {
+                    self.prebuffer_target_samples
+                } else {
+                    self.chunker.chunk_samples
+                };
+                if self.chunker.pending.len() < target {
+                    return Vec::new();
+                }
+                let chunks = self.chunker.drain_ready();
+                if chunks.is_empty() {
+                    return Vec::new();
+                }
+                let flushed_samples = chunks.len() * self.chunker.chunk_samples;
+                self.emitted_any_chunk = true;
+                self.play_start = Some(now);
+                self.emitted_samples = flushed_samples;
+                self.auto_phase = AutoPhase::Live;
+                chunks
+            }
+            AutoPhase::Live => {
+                let runway = self.runway_samples(now);
+                if runway == 0 && self.emitted_any_chunk && self.emitted_samples > 0 {
+                    self.play_start = None;
+                    self.emitted_samples = 0;
+                    if self.max_rebuffers > 0 && self.rebuffer_count >= self.max_rebuffers {
+                        self.auto_phase = AutoPhase::BufferedFallback;
+                        self.buffering_remainder = true;
+                    } else {
+                        self.rebuffer_count = self.rebuffer_count.saturating_add(1);
+                        self.auto_phase = AutoPhase::Rebuffering;
+                    }
+                    return Vec::new();
+                }
+                let chunks = self.chunker.drain_ready();
+                if !chunks.is_empty() {
+                    let flushed_samples = chunks.len() * self.chunker.chunk_samples;
+                    self.emitted_samples = self.emitted_samples.saturating_add(flushed_samples);
+                    self.emitted_any_chunk = true;
+                }
+                chunks
+            }
+            AutoPhase::Rebuffering => {
+                if self.chunker.pending.len() < self.rebuffer_target_samples {
+                    return Vec::new();
+                }
+                let chunks = self.chunker.drain_ready();
+                if chunks.is_empty() {
+                    return Vec::new();
+                }
+                let flushed_samples = chunks.len() * self.chunker.chunk_samples;
+                self.emitted_any_chunk = true;
+                self.play_start = Some(now);
+                self.emitted_samples = flushed_samples;
+                self.auto_phase = AutoPhase::Live;
+                chunks
+            }
         }
-        chunks
     }
 
     fn finish(mut self) -> (Vec<Vec<u8>>, Vec<u8>) {
@@ -550,6 +940,15 @@ impl AudioOutputQueue {
     fn is_buffering_remainder(&self) -> bool {
         self.buffering_remainder
     }
+
+    #[cfg(test)]
+    fn auto_phase(&self) -> AutoPhase {
+        self.auto_phase
+    }
+
+    pub fn rebuffer_count(&self) -> u32 {
+        self.rebuffer_count
+    }
 }
 
 struct LoadedModel {
@@ -564,6 +963,7 @@ struct WorkerContext {
     writer: Arc<Mutex<UnixStream>>,
     config: Arc<Mutex<PhononConfig>>,
     loaded: Arc<Mutex<Option<LoadedModel>>>,
+    adaptive_buffers: Arc<Mutex<AdaptiveBufferState>>,
     active_req_id: Arc<AtomicU64>,
     cancelled: Arc<Mutex<HashSet<u64>>>,
     shutdown: Arc<AtomicBool>,
@@ -924,12 +1324,22 @@ fn process_request_text(
         max_tokens_per_chunk: options.max_tokens_per_chunk,
         post_process: None,
     };
+    let power_profile = detect_power_profile();
+    let profile_key = power_profile.unwrap_or("default");
+    let effective = config.settings.resolve_effective_settings(power_profile);
+    let used_prebuffer_ms = if effective.streaming_mode == StreamingMode::Auto {
+        lock(&ctx.adaptive_buffers).begin_request(profile_key, &effective, Instant::now())
+    } else {
+        effective.prebuffer_ms
+    };
     let mut output_queue = AudioOutputQueue::new(
         config.settings.chunk_samples,
         sample_rate,
-        config.settings.streaming_mode,
-        config.settings.prebuffer_ms,
-        config.settings.auto_fallback_rtf,
+        effective.streaming_mode,
+        used_prebuffer_ms,
+        effective.auto_fallback_rtf,
+        effective.rebuffer_multiplier,
+        effective.max_rebuffers,
     );
     let synth_start = Instant::now();
 
@@ -940,8 +1350,7 @@ fn process_request_text(
         let stream = match loaded.synth.stream_with(&sentence, &speech_options) {
             Ok(stream) => stream,
             Err(stream_err) => {
-                if config.settings.streaming_mode == StreamingMode::Auto
-                    && !output_queue.has_emitted_chunk()
+                if effective.streaming_mode == StreamingMode::Auto && !output_queue.has_emitted_chunk()
                 {
                     match loaded.synth.say_with(&sentence, &speech_options) {
                         Ok(samples) => {
@@ -985,6 +1394,7 @@ fn process_request_text(
     if let Some(interrupt) = check_interrupt(ctx, req_id) {
         return interrupt.into();
     }
+    let rebuffer_count = output_queue.rebuffer_count();
     let (chunks, remainder) = output_queue.finish();
     if let Err(outcome) = emit_audio_chunks(ctx, req_id, sample_rate, chunks) {
         return outcome;
@@ -994,6 +1404,21 @@ fn process_request_text(
     }
     if let Err(e) = send_audio_chunk(ctx, req_id, sample_rate, remainder, FLAG_STREAM_END) {
         return TaskOutcome::Failed(format!("failed to send final phonon audio chunk: {}", e));
+    }
+    if effective.streaming_mode == StreamingMode::Auto {
+        let updated = lock(&ctx.adaptive_buffers).record_outcome(
+            profile_key,
+            &effective,
+            rebuffer_count,
+            used_prebuffer_ms,
+            Instant::now(),
+        );
+        if let Some(next_ms) = updated {
+            eprintln!(
+                "[phonon_tts:{}] adaptive prebuffer [{}]: {}ms -> {}ms (rebuffers={})",
+                ctx.name, profile_key, used_prebuffer_ms, next_ms, rebuffer_count
+            );
+        }
     }
     TaskOutcome::Completed
 }
@@ -1178,6 +1603,7 @@ fn main() -> io::Result<()> {
         models: BTreeMap::new(),
     }));
     let loaded = Arc::new(Mutex::new(None));
+    let adaptive_buffers = Arc::new(Mutex::new(AdaptiveBufferState::default()));
     let active_req_id = Arc::new(AtomicU64::new(0));
     let cancelled = Arc::new(Mutex::new(HashSet::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -1187,6 +1613,7 @@ fn main() -> io::Result<()> {
         writer,
         config: Arc::clone(&config),
         loaded: Arc::clone(&loaded),
+        adaptive_buffers: Arc::clone(&adaptive_buffers),
         active_req_id: Arc::clone(&active_req_id),
         cancelled: Arc::clone(&cancelled),
         shutdown: Arc::clone(&shutdown),
@@ -1713,7 +2140,7 @@ mod tests {
 
     #[test]
     fn output_queue_streams_immediately_when_prebuffer_is_zero() {
-        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Stream, 0, 0.95);
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Stream, 0, 0.95, 2.0, 0);
         let chunks = queue.push(&[1.0, 2.0, 3.0, 4.0, 5.0], Duration::from_millis(1));
         assert_eq!(chunks, vec![samples_to_bytes(&[1.0, 2.0, 3.0, 4.0])]);
         assert!(queue.has_emitted_chunk());
@@ -1725,7 +2152,7 @@ mod tests {
 
     #[test]
     fn output_queue_holds_short_utterance_until_finish_when_prebuffering() {
-        let mut queue = AudioOutputQueue::new(4, 10, StreamingMode::Stream, 30_000, 0.95);
+        let mut queue = AudioOutputQueue::new(4, 10, StreamingMode::Stream, 30_000, 0.95, 2.0, 0);
         // 10 samples at 10 Hz = 1 s < 30 s prebuffer target
         assert!(queue.push(&[1.0; 10], Duration::from_millis(10)).is_empty());
         assert!(!queue.has_emitted_chunk());
@@ -1740,7 +2167,7 @@ mod tests {
     #[test]
     fn output_queue_flushes_at_prebuffer_threshold_then_streams_live() {
         // 100 Hz * 100 ms / 1000 = 10 samples threshold, chunk size = 4
-        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Stream, 100, 0.95);
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Stream, 100, 0.95, 2.0, 0);
         assert!(queue.push(&[1.0; 5], Duration::from_millis(5)).is_empty());
         assert!(queue.push(&[2.0; 4], Duration::from_millis(9)).is_empty());
         assert!(!queue.has_emitted_chunk());
@@ -1764,7 +2191,7 @@ mod tests {
 
     #[test]
     fn output_queue_buffered_mode_always_holds_until_finish() {
-        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Buffered, 0, 0.95);
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Buffered, 0, 0.95, 2.0, 0);
         assert!(queue.is_buffering_remainder());
         assert!(queue.push(&[1.0; 20], Duration::from_millis(1)).is_empty());
         assert!(!queue.has_emitted_chunk());
@@ -1778,45 +2205,366 @@ mod tests {
     }
 
     #[test]
-    fn output_queue_auto_mode_guards_warmup_and_switches_on_high_rtf() {
-        // 100 Hz, chunk = 4, warmup guard requires >= 4 samples AND >= 0.5 s (50 samples)
-        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Auto, 0, 0.95);
+    fn rebuffer_settings_defaults_validation_and_target_math() {
+        let defaults = PhononSettings::default();
+        assert_eq!(defaults.rebuffer_multiplier, 2.0);
+        assert_eq!(defaults.max_rebuffers, 0);
 
-        // High RTF on tiny warm-up burst (0.1 s) must NOT flip to buffering
-        let warmup = queue.push(&[1.0; 10], Duration::from_secs(5));
-        assert_eq!(warmup.len(), 2);
+        let parsed = PhononConfig::from_init_config(&json!({
+            "settings": {
+                "rebuffer_multiplier": 5.0,
+                "max_rebuffers": 3
+            }
+        }));
+        assert_eq!(parsed.settings.rebuffer_multiplier, 5.0);
+        assert_eq!(parsed.settings.max_rebuffers, 3);
+
+        // Non-positive values fall back to default 2.0
+        for bad in [json!(0.0), json!(-3.5), json!("five"), json!(true)] {
+            let cfg = PhononConfig::from_init_config(&json!({
+                "settings": { "rebuffer_multiplier": bad }
+            }));
+            assert_eq!(cfg.settings.rebuffer_multiplier, 2.0);
+        }
+
+        // Non-finite values fall back to default 2.0
+        assert_eq!(normalize_rebuffer_multiplier(f32::NAN), 2.0);
+        assert_eq!(normalize_rebuffer_multiplier(f32::INFINITY), 2.0);
+        assert_eq!(normalize_rebuffer_multiplier(f32::NEG_INFINITY), 2.0);
+
+        // Positive < 1.0 clamps up to 1.0; > 100.0 clamps down to 100.0
+        let low_cfg = PhononConfig::from_init_config(&json!({
+            "settings": { "rebuffer_multiplier": 0.5 }
+        }));
+        assert_eq!(low_cfg.settings.rebuffer_multiplier, 1.0);
+
+        let high_cfg = PhononConfig::from_init_config(&json!({
+            "settings": { "rebuffer_multiplier": 999.0 }
+        }));
+        assert_eq!(high_cfg.settings.rebuffer_multiplier, 100.0);
+
+        // Invalid max_rebuffers falls back to default 0
+        let bad_max = PhononConfig::from_init_config(&json!({
+            "settings": { "max_rebuffers": -1 }
+        }));
+        assert_eq!(bad_max.settings.max_rebuffers, 0);
+
+        // Target sample math
+        assert_eq!(rebuffer_target_samples(100, 5.0, 4096, 24_000), 12_000);
+        // prebuffer_ms == 0 falls back to ceil(chunk_samples * multiplier)
+        assert_eq!(rebuffer_target_samples(0, 5.0, 4096, 24_000), 20_480);
+        assert_eq!(rebuffer_target_samples(0, 1.5, 101, 24_000), 152);
+        // Capped at MAX_PREBUFFER_MS (120_000 ms @ 24_000 Hz = 2_880_000 samples)
+        assert_eq!(
+            rebuffer_target_samples(60_000, 5.0, 4096, 24_000),
+            2_880_000
+        );
+        assert_eq!(
+            rebuffer_target_samples(0, 100.0, 100_000, 24_000),
+            2_880_000
+        );
+        assert_eq!(rebuffer_target_samples(100, 5.0, 4096, 0), 0);
+    }
+
+    #[test]
+    fn output_queue_auto_mode_loops_adaptive_rebuffering() {
+        // 100 Hz, chunk = 4, prebuffer_ms = 100 (10 samples), multiplier = 5.0 (50 samples), unlimited rebuffers
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Auto, 100, 0.95, 5.0, 0);
+        assert_eq!(queue.auto_phase(), AutoPhase::InitialPrebuffer);
+        assert_eq!(queue.rebuffer_count(), 0);
+
+        // Phase 1: Initial prebuffer (needs 10 samples)
+        assert!(queue.push(&[1.0; 6], Duration::from_millis(10)).is_empty());
+        assert_eq!(queue.auto_phase(), AutoPhase::InitialPrebuffer);
+
+        // Crossing 10 samples (12 total) flushes 3 chunks (12 samples = 120 ms runway) at t=20ms
+        let initial = queue.push(&[1.0; 6], Duration::from_millis(20));
+        assert_eq!(initial.len(), 3);
+        assert_eq!(queue.auto_phase(), AutoPhase::Live);
+        assert!(queue.has_emitted_chunk());
+
+        // Runway drains to 0 at t=140ms (elapsed = 120ms = 12 samples). Incoming chunk is held in Rebuffering.
+        assert!(queue.push(&[2.0; 10], Duration::from_millis(140)).is_empty());
+        assert_eq!(queue.auto_phase(), AutoPhase::Rebuffering);
+        assert_eq!(queue.rebuffer_count(), 1);
         assert!(!queue.is_buffering_remainder());
 
-        // Fast once past 0.5 s (60 samples total = 0.6 s, elapsed = 0.4 s -> RTF ~0.67 <= 0.95)
-        let fast = queue.push(&[2.0; 50], Duration::from_millis(400));
-        assert!(!fast.is_empty());
-        assert!(!queue.is_buffering_remainder());
+        // Hold chunks until 50-sample rebuffer target is reached
+        assert!(queue.push(&[2.0; 39], Duration::from_millis(200)).is_empty());
+        assert_eq!(queue.auto_phase(), AutoPhase::Rebuffering);
 
-        // Slow past 0.5 s (70 samples total = 0.7 s, elapsed = 1.0 s -> RTF ~1.43 > 0.95)
-        let slow = queue.push(&[3.0; 10], Duration::from_millis(1000));
-        assert!(slow.is_empty());
-        assert!(queue.is_buffering_remainder());
+        // 50th sample triggers flush: 12 full chunks (48 samples = 480 ms runway), 2 left pending, resumes Live at t=220ms
+        let resumed1 = queue.push(&[2.0; 1], Duration::from_millis(220));
+        assert_eq!(resumed1.len(), 12);
+        assert_eq!(queue.auto_phase(), AutoPhase::Live);
 
-        // Subsequent audio remains buffered until finish()
-        assert!(queue.push(&[4.0; 12], Duration::from_millis(1050)).is_empty());
-        let (chunks, remainder) = queue.finish();
-        assert_eq!(chunks.len(), 5);
+        // Second exhaustion at t=700ms (elapsed = 480ms = 48 samples) -> enters Rebuffering again
+        assert!(queue.push(&[3.0; 20], Duration::from_millis(700)).is_empty());
+        assert_eq!(queue.auto_phase(), AutoPhase::Rebuffering);
+        assert_eq!(queue.rebuffer_count(), 2);
+
+        // finish() flushes remaining 22 samples (5 full chunks + 2-sample remainder)
+        let (tail_chunks, remainder) = queue.finish();
+        assert_eq!(tail_chunks.len(), 5);
         assert_eq!(remainder.len(), 2 * PCM_SAMPLE_BYTES);
     }
 
     #[test]
+    fn output_queue_auto_mode_respects_max_rebuffers() {
+        // 100 Hz, chunk = 4, prebuffer_ms = 100 (10 samples), multiplier = 5.0 (50 samples), max_rebuffers = 1
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Auto, 100, 0.95, 5.0, 1);
+
+        // Initial flush: 12 samples (120 ms runway) at t=0
+        let initial = queue.push(&[1.0; 12], Duration::from_millis(0));
+        assert_eq!(initial.len(), 3);
+        assert_eq!(queue.auto_phase(), AutoPhase::Live);
+
+        // First exhaustion at t=120ms -> rebuffer #1
+        assert!(queue.push(&[2.0; 52], Duration::from_millis(120)).is_empty());
+        assert_eq!(queue.auto_phase(), AutoPhase::Rebuffering);
+        assert_eq!(queue.rebuffer_count(), 1);
+        assert!(!queue.is_buffering_remainder());
+
+        // Pushing another chunk while >= 50 samples are buffered flushes cushion and resumes Live (48+4=52 -> 13 chunks = 52 samples = 520 ms)
+        let resumed = queue.push(&[2.0; 0], Duration::from_millis(150));
+        assert_eq!(resumed.len(), 13);
+        assert_eq!(queue.auto_phase(), AutoPhase::Live);
+
+        // Second exhaustion at t=670ms (520 ms elapsed) -> hits max_rebuffers=1, flips permanently to BufferedFallback
+        assert!(queue.push(&[3.0; 60], Duration::from_millis(670)).is_empty());
+        assert_eq!(queue.auto_phase(), AutoPhase::BufferedFallback);
+        assert!(queue.is_buffering_remainder());
+        assert_eq!(queue.rebuffer_count(), 1);
+
+        // Even with plenty of samples buffered, stays in BufferedFallback until finish()
+        assert!(queue.push(&[3.0; 60], Duration::from_millis(671)).is_empty());
+        let (chunks, remainder) = queue.finish();
+        assert_eq!(chunks.len(), 30);
+        assert!(remainder.is_empty());
+    }
+
+    #[test]
+    fn output_queue_auto_mode_never_rebuffers_when_ahead_of_playback() {
+        // 100 Hz, chunk = 4, prebuffer_ms = 100 (10 samples), multiplier = 5.0
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Auto, 100, 0.95, 5.0, 0);
+
+        // Initial flush at t=0: 12 samples (120 ms runway)
+        let first = queue.push(&[1.0; 12], Duration::from_millis(0));
+        assert_eq!(first.len(), 3);
+        assert_eq!(queue.auto_phase(), AutoPhase::Live);
+
+        // Repeatedly push 4 samples (40 ms of audio) every 20 ms -> always ahead of playback
+        for step in 1..=10u64 {
+            let chunks = queue.push(&[2.0; 4], Duration::from_millis(step * 20));
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(queue.auto_phase(), AutoPhase::Live);
+            assert_eq!(queue.rebuffer_count(), 0);
+        }
+
+        let (tail_chunks, remainder) = queue.finish();
+        assert!(tail_chunks.is_empty());
+        assert!(remainder.is_empty());
+    }
+
+    #[test]
+    fn output_queue_auto_mode_short_utterance_during_rebuffer_flushes_at_finish() {
+        // 100 Hz, chunk = 4, prebuffer_ms = 100 (10 samples), multiplier = 5.0 (50 samples)
+        let mut queue = AudioOutputQueue::new(4, 100, StreamingMode::Auto, 100, 0.95, 5.0, 0);
+
+        // Initial flush: 12 samples at t=0 (120 ms runway)
+        assert_eq!(queue.push(&[1.0; 12], Duration::from_millis(0)).len(), 3);
+
+        // Exhaustion at t=200ms with only 9 samples left in the entire utterance
+        assert!(queue.push(&[2.0; 9], Duration::from_millis(200)).is_empty());
+        assert_eq!(queue.auto_phase(), AutoPhase::Rebuffering);
+
+        // finish() flushes all 9 remaining samples cleanly (2 chunks + 1 remainder)
+        let (tail_chunks, remainder) = queue.finish();
+        assert_eq!(tail_chunks.len(), 2);
+        assert_eq!(remainder.len(), PCM_SAMPLE_BYTES);
+    }
+
+    #[test]
     fn output_queue_handles_empty_request_and_zero_sample_rate() {
-        let empty = AudioOutputQueue::new(4, 24_000, StreamingMode::Stream, 30_000, 0.95);
+        let empty = AudioOutputQueue::new(4, 24_000, StreamingMode::Stream, 30_000, 0.95, 2.0, 0);
         let (chunks, remainder) = empty.finish();
         assert!(chunks.is_empty());
         assert!(remainder.is_empty());
 
-        let mut zero_sr = AudioOutputQueue::new(4, 0, StreamingMode::Auto, 30_000, 0.95);
+        let mut zero_sr = AudioOutputQueue::new(4, 0, StreamingMode::Auto, 30_000, 0.95, 2.0, 0);
         let chunks = zero_sr.push(&[1.0; 5], Duration::from_secs(10));
         assert_eq!(chunks.len(), 1);
         assert!(!zero_sr.is_buffering_remainder());
         let (tail_chunks, remainder) = zero_sr.finish();
         assert!(tail_chunks.is_empty());
         assert_eq!(remainder, samples_to_bytes(&[1.0]));
+    }
+
+    #[test]
+    fn power_profile_normalization_covers_platform_epp_and_unknown() {
+        assert_eq!(normalize_platform_profile("low-power"), Some("power-saver"));
+        assert_eq!(normalize_platform_profile("quiet\n"), Some("power-saver"));
+        assert_eq!(normalize_platform_profile("power-saver"), Some("power-saver"));
+        assert_eq!(normalize_platform_profile("POWER_SAVER"), Some("power-saver"));
+        assert_eq!(normalize_platform_profile("balanced"), Some("balanced"));
+        assert_eq!(normalize_platform_profile("balance"), Some("balanced"));
+        assert_eq!(normalize_platform_profile("performance"), Some("performance"));
+        assert_eq!(normalize_platform_profile("custom"), None);
+        assert_eq!(normalize_platform_profile(""), None);
+
+        assert_eq!(normalize_epp_profile("power"), Some("power-saver"));
+        assert_eq!(normalize_epp_profile("balance_power\n"), Some("power-saver"));
+        assert_eq!(normalize_epp_profile("balance_performance"), Some("balanced"));
+        assert_eq!(normalize_epp_profile("performance"), Some("performance"));
+        assert_eq!(normalize_epp_profile("default"), None);
+        assert_eq!(normalize_epp_profile(""), None);
+    }
+
+    #[test]
+    fn power_profile_policy_parsing_validation_and_resolution() {
+        let cfg = PhononConfig::from_init_config(&json!({
+            "settings": {
+                "streaming_mode": "auto",
+                "prebuffer_ms": 500,
+                "rebuffer_multiplier": 2.0,
+                "max_rebuffers": 1,
+                "adaptive_max_prebuffer_ms": 10_000,
+                "adaptive_decay_after_clean": 4,
+                "adaptive_idle_reset_secs": 180,
+                "power_profiles": {
+                    "power-saver": {
+                        "streaming_mode": "buffered",
+                        "prebuffer_ms": 999_999,
+                        "rebuffer_multiplier": 0.5,
+                        "max_rebuffers": 3,
+                        "adaptive_max_prebuffer_ms": 2_000
+                    },
+                    "performance": {
+                        "streaming_mode": "stream",
+                        "prebuffer_ms": 0
+                    },
+                    "invalid-profile": {
+                        "streaming_mode": "buffered"
+                    },
+                    "balanced": {
+                        "streaming_mode": "bogus",
+                        "prebuffer_ms": "nope",
+                        "rebuffer_multiplier": -4.0,
+                        "max_rebuffers": -1,
+                        "adaptive_max_prebuffer_ms": "bad"
+                    }
+                }
+            }
+        }));
+
+        assert_eq!(cfg.settings.adaptive_max_prebuffer_ms, 10_000);
+        assert_eq!(cfg.settings.adaptive_decay_after_clean, 4);
+        assert_eq!(cfg.settings.adaptive_idle_reset_secs, 180);
+        assert!(!cfg.settings.power_profiles.contains_key("invalid-profile"));
+
+        let default_eff = cfg.settings.resolve_effective_settings(None);
+        assert_eq!(default_eff.streaming_mode, StreamingMode::Auto);
+        assert_eq!(default_eff.prebuffer_ms, 500);
+        assert_eq!(default_eff.rebuffer_multiplier, 2.0);
+        assert_eq!(default_eff.max_rebuffers, 1);
+        assert_eq!(default_eff.max_prebuffer_ms, 10_000);
+
+        let saver_eff = cfg.settings.resolve_effective_settings(Some("power-saver"));
+        assert_eq!(saver_eff.streaming_mode, StreamingMode::Buffered);
+        assert_eq!(saver_eff.prebuffer_ms, 120_000);
+        assert_eq!(saver_eff.rebuffer_multiplier, 1.0);
+        assert_eq!(saver_eff.max_rebuffers, 3);
+        // max_prebuffer_ms is clamped to at least prebuffer_ms
+        assert_eq!(saver_eff.max_prebuffer_ms, 120_000);
+
+        let perf_eff = cfg.settings.resolve_effective_settings(Some("performance"));
+        assert_eq!(perf_eff.streaming_mode, StreamingMode::Stream);
+        assert_eq!(perf_eff.prebuffer_ms, 0);
+        assert_eq!(perf_eff.rebuffer_multiplier, 2.0);
+        assert_eq!(perf_eff.max_rebuffers, 1);
+        assert_eq!(perf_eff.max_prebuffer_ms, 10_000);
+
+        // Invalid per-field values fall back cleanly to base settings (or normalized default for multiplier)
+        let bal_eff = cfg.settings.resolve_effective_settings(Some("balanced"));
+        assert_eq!(bal_eff.streaming_mode, StreamingMode::Auto);
+        assert_eq!(bal_eff.prebuffer_ms, 500);
+        assert_eq!(bal_eff.rebuffer_multiplier, 2.0);
+        assert_eq!(bal_eff.max_rebuffers, 1);
+        assert_eq!(bal_eff.max_prebuffer_ms, 10_000);
+    }
+
+    #[test]
+    fn adaptive_buffer_state_doubles_decays_resets_and_isolates_profiles() {
+        let mut state = AdaptiveBufferState::default();
+        let t0 = Instant::now();
+        let policy = EffectiveStreamSettings {
+            streaming_mode: StreamingMode::Auto,
+            prebuffer_ms: 0,
+            auto_fallback_rtf: 0.95,
+            rebuffer_multiplier: 2.0,
+            max_rebuffers: 0,
+            max_prebuffer_ms: 1_000,
+            adaptive_decay_after_clean: 3,
+            adaptive_idle_reset_secs: 300,
+        };
+
+        // Grows cleanly from base == 0 using 200ms floor -> 400ms
+        let used0 = state.begin_request("balanced", &policy, t0);
+        assert_eq!(used0, 0);
+        assert_eq!(
+            state.record_outcome("balanced", &policy, 1, used0, t0 + Duration::from_secs(1)),
+            Some(400)
+        );
+
+        // Doubles on subsequent stall: 400 -> 800, then clamps at max_prebuffer_ms=1000
+        let used1 = state.begin_request("balanced", &policy, t0 + Duration::from_secs(2));
+        assert_eq!(used1, 400);
+        assert_eq!(
+            state.record_outcome("balanced", &policy, 2, used1, t0 + Duration::from_secs(3)),
+            Some(800)
+        );
+
+        let used2 = state.begin_request("balanced", &policy, t0 + Duration::from_secs(4));
+        assert_eq!(used2, 800);
+        assert_eq!(
+            state.record_outcome("balanced", &policy, 1, used2, t0 + Duration::from_secs(5)),
+            Some(1_000)
+        );
+
+        // Already at ceiling -> unchanged (None)
+        let used3 = state.begin_request("balanced", &policy, t0 + Duration::from_secs(6));
+        assert_eq!(used3, 1_000);
+        assert_eq!(
+            state.record_outcome("balanced", &policy, 1, used3, t0 + Duration::from_secs(7)),
+            None
+        );
+
+        // Other profile remains isolated at its own base
+        assert_eq!(
+            state.begin_request("performance", &policy, t0 + Duration::from_secs(7)),
+            0
+        );
+
+        // Decays back down after adaptive_decay_after_clean (3) clean utterances: 1000 -> 500
+        assert_eq!(
+            state.record_outcome("balanced", &policy, 0, 1_000, t0 + Duration::from_secs(8)),
+            None
+        );
+        assert_eq!(
+            state.record_outcome("balanced", &policy, 0, 1_000, t0 + Duration::from_secs(9)),
+            None
+        );
+        assert_eq!(
+            state.record_outcome("balanced", &policy, 0, 1_000, t0 + Duration::from_secs(10)),
+            Some(500)
+        );
+        assert_eq!(
+            state.begin_request("balanced", &policy, t0 + Duration::from_secs(11)),
+            500
+        );
+
+        // Idle reset after >= adaptive_idle_reset_secs (300s) resets back to base (0)
+        let after_idle = t0 + Duration::from_secs(11 + 300);
+        assert_eq!(state.begin_request("balanced", &policy, after_idle), 0);
     }
 }
