@@ -64,7 +64,6 @@ impl AudioRecorder {
             .default_input_device()
             .ok_or("No audio input device found")?;
         let config = device.default_input_config()?;
-        let channels = config.channels() as usize;
         let source_rate = self.sample_rate;
         let silence_threshold = Arc::clone(&self.silence_threshold);
 
@@ -79,20 +78,7 @@ impl AudioRecorder {
 
         // Arithmetic Deterministic Chunker thread
         let handle = std::thread::spawn(move || {
-            let mut resampler = if source_rate != 16000 {
-                FastFixedIn::<f32>::new(
-                    16000_f64 / source_rate as f64,
-                    2.0,
-                    PolynomialDegree::Linear,
-                    1024,
-                    1,
-                )
-                .ok()
-            } else {
-                None
-            };
-
-            let mut input_resample_buf: Vec<f32> = Vec::with_capacity(2048);
+            let mut resampler = StreamResampler::new(source_rate);
             let mut active_chunk: Vec<f32> = Vec::with_capacity(16000 * 25);
             let mut trailing_silence_count: usize = 0;
 
@@ -121,21 +107,7 @@ impl AudioRecorder {
 
             while let Ok(raw_block) = pcm_rx.recv() {
                 // Resample block to 16kHz
-                let samples_16k = if let Some(ref mut r) = resampler {
-                    input_resample_buf.extend_from_slice(&raw_block);
-                    let mut out = Vec::new();
-                    while input_resample_buf.len() >= 1024 {
-                        let block = input_resample_buf.drain(..1024).collect::<Vec<f32>>();
-                        if let Ok(res) = r.process(&[block], None) {
-                            if let Some(ch0) = res.first() {
-                                out.extend_from_slice(ch0);
-                            }
-                        }
-                    }
-                    out
-                } else {
-                    raw_block
-                };
+                let samples_16k = resampler.process_block(raw_block);
 
                 if samples_16k.is_empty() {
                     continue;
@@ -221,61 +193,93 @@ impl AudioRecorder {
 
         self.chunker_handle = Some(handle);
 
-        let is_recording_capture = Arc::clone(&self.is_recording);
-        let err_fn = |err| crate::log_error!("Audio stream error: {}", err);
+        let stream = build_input_capture_stream(
+            &device,
+            &config,
+            Arc::clone(&self.is_recording),
+            pcm_tx,
+        )?;
+        stream.play()?;
+        self.stream = Some(stream);
+        Ok(())
+    }
 
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                &config.into(),
-                move |data: &[f32], _| {
-                    if is_recording_capture.load(Ordering::SeqCst) {
-                        let mut block = Vec::with_capacity(data.len() / channels);
-                        for chunk in data.chunks(channels) {
-                            let mono = chunk.iter().sum::<f32>() / channels as f32;
-                            block.push(mono);
-                        }
-                        let _ = pcm_tx.send(block);
-                    }
-                },
-                err_fn,
-                None,
-            )?,
-            cpal::SampleFormat::I16 => device.build_input_stream(
-                &config.into(),
-                move |data: &[i16], _| {
-                    if is_recording_capture.load(Ordering::SeqCst) {
-                        let mut block = Vec::with_capacity(data.len() / channels);
-                        for chunk in data.chunks(channels) {
-                            let mono_i16 =
-                                chunk.iter().map(|&x| x as f32).sum::<f32>() / channels as f32;
-                            block.push(mono_i16 / 32768.0);
-                        }
-                        let _ = pcm_tx.send(block);
-                    }
-                },
-                err_fn,
-                None,
-            )?,
-            cpal::SampleFormat::U16 => device.build_input_stream(
-                &config.into(),
-                move |data: &[u16], _| {
-                    if is_recording_capture.load(Ordering::SeqCst) {
-                        let mut block = Vec::with_capacity(data.len() / channels);
-                        for chunk in data.chunks(channels) {
-                            let mono_u16 = chunk.iter().map(|&x| x as f32 - 32768.0).sum::<f32>()
-                                / channels as f32;
-                            block.push(mono_u16 / 32768.0);
-                        }
-                        let _ = pcm_tx.send(block);
-                    }
-                },
-                err_fn,
-                None,
-            )?,
-            _ => return Err("Unsupported sample format".into()),
+    /// Starts raw 16 kHz mono capture with no VAD/RMS slicing, emitting fixed 30 ms frames.
+    pub fn start_raw_streaming(
+        &mut self,
+        chunk_sender: Sender<Vec<f32>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.is_recording.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        if let Ok(mut buf) = self.raw_session_buffer.lock() {
+            buf.clear();
+        }
+
+        let host = cpal::default_host();
+        let device = host
+            .default_input_device()
+            .ok_or("No audio input device found")?;
+        let config = device.default_input_config()?;
+        let source_rate = self.sample_rate;
+
+        let (pcm_tx, pcm_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        self.pcm_sender = Some(pcm_tx.clone());
+        self.is_recording.store(true, Ordering::SeqCst);
+        self.is_canceled.store(false, Ordering::SeqCst);
+
+        let is_recording_capture = Arc::clone(&self.is_recording);
+        let stream = match build_input_capture_stream(
+            &device,
+            &config,
+            is_recording_capture,
+            pcm_tx,
+        ) {
+            Ok(stream) => stream,
+            Err(e) => {
+                self.is_recording.store(false, Ordering::SeqCst);
+                self.pcm_sender = None;
+                return Err(e);
+            }
         };
 
-        stream.play()?;
+        let is_canceled_worker = Arc::clone(&self.is_canceled);
+        let raw_session_clone = Arc::clone(&self.raw_session_buffer);
+        let handle = std::thread::spawn(move || {
+            let mut resampler = StreamResampler::new(source_rate);
+            let mut frame_buf: Vec<f32> = Vec::with_capacity(480);
+            while let Ok(raw_block) = pcm_rx.recv() {
+                let samples_16k = resampler.process_block(raw_block);
+                if samples_16k.is_empty() {
+                    continue;
+                }
+                if let Ok(mut buf) = raw_session_clone.lock() {
+                    buf.extend_from_slice(&samples_16k);
+                }
+                for &sample in &samples_16k {
+                    frame_buf.push(sample);
+                    if frame_buf.len() == 480 {
+                        let frame = std::mem::replace(&mut frame_buf, Vec::with_capacity(480));
+                        let _ = chunk_sender.send(frame);
+                    }
+                }
+            }
+            if !is_canceled_worker.load(Ordering::SeqCst) && !frame_buf.is_empty() {
+                let _ = chunk_sender.send(frame_buf);
+            }
+        });
+        self.chunker_handle = Some(handle);
+
+        if let Err(e) = stream.play() {
+            self.is_recording.store(false, Ordering::SeqCst);
+            self.stream = None;
+            self.pcm_sender = None;
+            if let Some(handle) = self.chunker_handle.take() {
+                let _ = handle.join();
+            }
+            return Err(e.into());
+        }
         self.stream = Some(stream);
         Ok(())
     }
@@ -321,6 +325,112 @@ impl AudioRecorder {
     pub fn get_silence_threshold(&self) -> f32 {
         f32::from_bits(self.silence_threshold.load(Ordering::SeqCst))
     }
+}
+
+struct StreamResampler {
+    resampler: Option<FastFixedIn<f32>>,
+    input_buf: Vec<f32>,
+}
+
+impl StreamResampler {
+    fn new(source_rate: u32) -> Self {
+        let resampler = if source_rate != 16_000 {
+            FastFixedIn::<f32>::new(
+                16_000_f64 / source_rate as f64,
+                2.0,
+                PolynomialDegree::Linear,
+                1024,
+                1,
+            )
+            .ok()
+        } else {
+            None
+        };
+        Self {
+            resampler,
+            input_buf: Vec::with_capacity(2048),
+        }
+    }
+
+    fn process_block(&mut self, raw_block: Vec<f32>) -> Vec<f32> {
+        let Some(ref mut resampler) = self.resampler else {
+            return raw_block;
+        };
+        self.input_buf.extend_from_slice(&raw_block);
+        let mut out = Vec::new();
+        while self.input_buf.len() >= 1024 {
+            let block = self.input_buf.drain(..1024).collect::<Vec<f32>>();
+            if let Ok(res) = resampler.process(&[block], None) {
+                if let Some(ch0) = res.first() {
+                    out.extend_from_slice(ch0);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn build_input_capture_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    is_recording: Arc<AtomicBool>,
+    pcm_tx: Sender<Vec<f32>>,
+) -> Result<Stream, Box<dyn std::error::Error>> {
+    let channels = config.channels() as usize;
+    let stream_config: cpal::StreamConfig = config.clone().into();
+    let err_fn = |err| crate::log_error!("Audio stream error: {}", err);
+
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => device.build_input_stream(
+            &stream_config,
+            move |data: &[f32], _| {
+                if is_recording.load(Ordering::SeqCst) {
+                    let mut block = Vec::with_capacity(data.len() / channels);
+                    for chunk in data.chunks(channels) {
+                        let mono = chunk.iter().sum::<f32>() / channels as f32;
+                        block.push(mono);
+                    }
+                    let _ = pcm_tx.send(block);
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::I16 => device.build_input_stream(
+            &stream_config,
+            move |data: &[i16], _| {
+                if is_recording.load(Ordering::SeqCst) {
+                    let mut block = Vec::with_capacity(data.len() / channels);
+                    for chunk in data.chunks(channels) {
+                        let mono_i16 = chunk.iter().map(|&x| x as f32).sum::<f32>()
+                            / channels as f32;
+                        block.push(mono_i16 / 32768.0);
+                    }
+                    let _ = pcm_tx.send(block);
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        cpal::SampleFormat::U16 => device.build_input_stream(
+            &stream_config,
+            move |data: &[u16], _| {
+                if is_recording.load(Ordering::SeqCst) {
+                    let mut block = Vec::with_capacity(data.len() / channels);
+                    for chunk in data.chunks(channels) {
+                        let mono_u16 = chunk.iter().map(|&x| x as f32 - 32768.0).sum::<f32>()
+                            / channels as f32;
+                        block.push(mono_u16 / 32768.0);
+                    }
+                    let _ = pcm_tx.send(block);
+                }
+            },
+            err_fn,
+            None,
+        )?,
+        _ => return Err("Unsupported sample format".into()),
+    };
+    Ok(stream)
 }
 
 /// Captures the ambient noise floor and derives a speech threshold from it.

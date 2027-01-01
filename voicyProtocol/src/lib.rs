@@ -23,6 +23,7 @@ pub const MSG_CANCEL: u16 = 0x0106;
 pub const MSG_REQUEST_TEXT: u16 = 0x0107;
 pub const MSG_REQUEST_AUDIO: u16 = 0x0108;
 pub const MSG_REQUEST_JSON: u16 = 0x0109;
+pub const MSG_REQUEST_AUDIO_STREAM: u16 = 0x010A;
 
 pub const MSG_HELLO: u16 = 0x0201;
 pub const MSG_STATE_CHANGED: u16 = 0x0202;
@@ -31,6 +32,7 @@ pub const MSG_RESPONSE_TEXT: u16 = 0x0204;
 pub const MSG_RESPONSE_AUDIO: u16 = 0x0205;
 pub const MSG_RESPONSE_JSON: u16 = 0x0206;
 pub const MSG_ERROR: u16 = 0x0207;
+pub const MSG_CAPABILITIES: u16 = 0x0208;
 
 const STREAM_FLAGS_MASK: u8 = FLAG_STREAM_END | FLAG_STREAM_CHUNK;
 
@@ -243,6 +245,12 @@ pub enum CoreMsg {
         audio: AudioFrame,
         meta: Option<Value>,
     },
+    RequestAudioStream {
+        req_id: u64,
+        audio: AudioFrame,
+        meta: Option<Value>,
+        flags: u8,
+    },
     RequestJson { req_id: u64, payload: Value },
 }
 
@@ -252,6 +260,7 @@ impl CoreMsg {
             self,
             CoreMsg::RequestText { .. }
                 | CoreMsg::RequestAudio { .. }
+                | CoreMsg::RequestAudioStream { .. }
                 | CoreMsg::RequestJson { .. }
         )
     }
@@ -261,6 +270,7 @@ impl CoreMsg {
             CoreMsg::Cancel { req_id }
             | CoreMsg::RequestText { req_id, .. }
             | CoreMsg::RequestAudio { req_id, .. }
+            | CoreMsg::RequestAudioStream { req_id, .. }
             | CoreMsg::RequestJson { req_id, .. } => *req_id = new_id,
             _ => {}
         }
@@ -298,6 +308,22 @@ impl CoreMsg {
                 Ok(Frame {
                     flags,
                     msg_type: MSG_REQUEST_AUDIO,
+                    req_id: *req_id,
+                    payload,
+                })
+            }
+            CoreMsg::RequestAudioStream {
+                req_id,
+                audio,
+                meta,
+                flags,
+            } => {
+                let body = encode_audio_frame(audio);
+                let (flags, payload) =
+                    pack_payload(meta.as_ref(), &body, *flags & STREAM_FLAGS_MASK)?;
+                Ok(Frame {
+                    flags,
+                    msg_type: MSG_REQUEST_AUDIO_STREAM,
                     req_id: *req_id,
                     payload,
                 })
@@ -341,6 +367,16 @@ impl CoreMsg {
                 let audio = decode_audio_frame(body)?;
                 Ok(CoreMsg::RequestAudio { req_id, audio, meta })
             }
+            MSG_REQUEST_AUDIO_STREAM => {
+                let (meta, body) = unpack_payload(flags, &payload)?;
+                let audio = decode_audio_frame(body)?;
+                Ok(CoreMsg::RequestAudioStream {
+                    req_id,
+                    audio,
+                    meta,
+                    flags: flags & STREAM_FLAGS_MASK,
+                })
+            }
             MSG_REQUEST_JSON => Ok(CoreMsg::RequestJson {
                 req_id,
                 payload: parse_json(&payload)?,
@@ -358,6 +394,9 @@ pub enum AdapterMsg {
     Hello {
         id: String,
         stage: AdapterStage,
+    },
+    Capabilities {
+        capabilities: Vec<String>,
     },
     StateChanged {
         state: AdapterState,
@@ -414,6 +453,16 @@ impl AdapterMsg {
                 req_id: 0,
                 payload: vec![state.to_u8()],
             }),
+            AdapterMsg::Capabilities { capabilities } => {
+                let bytes = serde_json::to_vec(capabilities)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Ok(Frame {
+                    flags: 0,
+                    msg_type: MSG_CAPABILITIES,
+                    req_id: 0,
+                    payload: bytes,
+                })
+            }
             AdapterMsg::Pong { name } => Ok(Frame {
                 flags: 0,
                 msg_type: MSG_PONG,
@@ -535,6 +584,15 @@ impl AdapterMsg {
                     )
                 })?;
                 Ok(AdapterMsg::StateChanged { state })
+            }
+            MSG_CAPABILITIES => {
+                let capabilities: Vec<String> = serde_json::from_slice(&payload).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Invalid Capabilities JSON payload: {}", e),
+                    )
+                })?;
+                Ok(AdapterMsg::Capabilities { capabilities })
             }
             MSG_PONG => Ok(AdapterMsg::Pong {
                 name: decode_utf8(&payload)?,
@@ -919,6 +977,23 @@ mod tests {
             audio: audio_frame(SampleFormat::I16LE),
             meta: Some(serde_json::json!({"language": "en"})),
         });
+        roundtrip_core(CoreMsg::RequestAudioStream {
+            req_id: 12,
+            audio: audio_frame(SampleFormat::F32LE),
+            meta: Some(serde_json::json!({"language": "en"})),
+            flags: FLAG_STREAM_CHUNK,
+        });
+        roundtrip_core(CoreMsg::RequestAudioStream {
+            req_id: 13,
+            audio: AudioFrame {
+                sample_rate: 16000,
+                channels: 1,
+                format: SampleFormat::F32LE,
+                samples: Vec::new(),
+            },
+            meta: None,
+            flags: FLAG_STREAM_END,
+        });
         roundtrip_core(CoreMsg::RequestJson {
             req_id: 11,
             payload: serde_json::json!({"k": [1, 2, 3]}),
@@ -954,6 +1029,14 @@ mod tests {
         }
         roundtrip_adapter(AdapterMsg::Pong {
             name: "alpha".to_string(),
+        });
+        roundtrip_adapter(AdapterMsg::Capabilities {
+            capabilities: vec![
+                "streaming_stt".to_string(),
+                "vad".to_string(),
+                "eou".to_string(),
+                "lang_control".to_string(),
+            ],
         });
         roundtrip_adapter(AdapterMsg::ResponseText {
             req_id: 1,

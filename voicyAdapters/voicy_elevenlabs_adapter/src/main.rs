@@ -354,7 +354,8 @@ fn run_client(stream: UnixStream, adapter_name: String, stage: AdapterStage) -> 
                     }
                 });
             }
-            CoreMsg::RequestJson { req_id, .. } => {
+            CoreMsg::RequestJson { req_id, .. }
+            | CoreMsg::RequestAudioStream { req_id, .. } => {
                 let mut s = shared.lock().unwrap();
                 s.send(&AdapterMsg::Error {
                     req_id: Some(req_id),

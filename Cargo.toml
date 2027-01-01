@@ -11,6 +11,7 @@ default-members = [
     "voicyProtocol",
     "voicyAdapters/*",
 ]
+exclude = ["vendor/tinyasr"]
 
 [workspace.dependencies]
 voicy_protocol = { path = "voicyProtocol" }

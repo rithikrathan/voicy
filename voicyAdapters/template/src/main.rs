@@ -70,7 +70,8 @@ fn main() -> io::Result<()> {
             }
             CoreMsg::RequestText { req_id, .. }
             | CoreMsg::RequestAudio { req_id, .. }
-            | CoreMsg::RequestJson { req_id, .. } => {
+            | CoreMsg::RequestJson { req_id, .. }
+            | CoreMsg::RequestAudioStream { req_id, .. } => {
                 template_adapter.transition(AdapterState::BUSY, &mut write_stream)?;
                 send_adapter_msg(
                     &mut write_stream,

@@ -23,7 +23,8 @@ use commands::{
     handle_status_command, handle_target_command, handle_test_command, parse_command,
 };
 use handlers::{
-    handle_client_command, handle_dataset_command, handle_model_command, handle_tts_command,
+    handle_client_command, handle_dataset_command, handle_model_command, handle_stt_command,
+    handle_tts_command,
 };
 use recording::RecordingState;
 use worker::{start_stt_worker, SttWorkerTask, WorkerState};
@@ -313,6 +314,17 @@ pub fn run_daemon(
             std::thread::spawn(move || {
                 let mut stream = stream;
                 handle_adapter_command(&parsed, &manager, &mut stream);
+            });
+            continue;
+        }
+
+        // STT:* - language pack control on the active streaming STT adapter
+        if parsed.base_cmd.to_ascii_uppercase().starts_with("STT:") {
+            let ctx_clone = ctx.clone();
+            let parsed_clone = parsed.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                handle_stt_command(&parsed_clone, &ctx_clone, &mut stream);
             });
             continue;
         }

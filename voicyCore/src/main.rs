@@ -74,6 +74,30 @@ enum AdapterAction {
 }
 
 #[derive(Subcommand)]
+enum SttAction {
+    /// List languages covered by configured STT packs
+    List,
+    /// Show active language and loaded language packs
+    Status,
+    /// Load a language pack
+    Load {
+        /// Language code (e.g. en, ja, ru)
+        lang: String,
+    },
+    /// Unload a language pack
+    Unload {
+        /// Language code (e.g. en, ja, ru)
+        lang: String,
+    },
+    /// Switch the active STT language
+    #[command(alias = "set")]
+    Use {
+        /// Language code (e.g. en, ja, ru)
+        lang: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum Commands {
     /// Start the background daemon
     Daemon {
@@ -96,6 +120,12 @@ enum Commands {
         name: String,
         #[command(subcommand)]
         action: Option<AdapterAction>,
+    },
+
+    /// Manage streaming STT language packs and active language
+    Stt {
+        #[command(subcommand)]
+        action: SttAction,
     },
 
     /// Stream live daemon logs to stdout or append to a file
@@ -313,6 +343,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("Usage: voicy adapter <name> reload | voicy adapter reload-config");
             }
         },
+
+        Commands::Stt { action } => {
+            let cmd = match action {
+                SttAction::List => "STT:LIST".to_string(),
+                SttAction::Status => "STT:STATUS".to_string(),
+                SttAction::Load { lang } => format!("STT:LOAD:{}", lang.trim().to_ascii_lowercase()),
+                SttAction::Unload { lang } => {
+                    format!("STT:UNLOAD:{}", lang.trim().to_ascii_lowercase())
+                }
+                SttAction::Use { lang } => {
+                    format!("STT:USE:{}", lang.trim().to_ascii_lowercase())
+                }
+            };
+            if let Some(resp) = send_daemon_command(&cmd) {
+                print!("{}", resp);
+                if !resp.ends_with('\n') {
+                    println!();
+                }
+            }
+        }
 
         Commands::Log {
             file,

@@ -248,7 +248,7 @@ pub(super) fn handle_recording_command(
 
             recording_state.is_dictate = parsed.is_dictate;
             recording_state.is_btw = parsed.is_btw;
-            start_recording(recorder, recording_state, worker, &ctx.playback, stream);
+            start_recording(recorder, recording_state, worker, &ctx.playback, &ctx.pipeline, stream);
             let _ = stream.flush();
         }
 
@@ -269,7 +269,7 @@ pub(super) fn handle_recording_command(
 
                 recording_state.is_dictate = parsed.is_dictate;
                 recording_state.is_btw = parsed.is_btw;
-                start_recording(recorder, recording_state, worker, &ctx.playback, stream);
+                start_recording(recorder, recording_state, worker, &ctx.playback, &ctx.pipeline, stream);
             }
             let _ = stream.flush();
         }

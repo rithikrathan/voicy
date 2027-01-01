@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
@@ -105,6 +105,7 @@ fn validate_hello_stage(
 /// Runtime state and IPC handles for a single spawned adapter subprocess.
 pub struct AdapterHandle {
     pub adapter: Adapter,
+    pub capabilities: HashSet<String>,
     instance_id: u64,
     spec: AdapterSpec,
     child: Child,
@@ -259,13 +260,35 @@ impl AdapterManager {
         let writer = Arc::new(Mutex::new(stream));
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let adapter = Adapter::new(id.clone(), stage, spec.is_primary);
+        let mut init_config = spec.config.clone();
+        if stage == AdapterStage::STT && spec.is_primary {
+            let state = crate::stt::state::SttState::load();
+            let state_value = serde_json::to_value(&state).unwrap_or(Value::Null);
+            match &mut init_config {
+                Value::Object(map) => {
+                    map.insert("stt_state".to_string(), state_value);
+                }
+                Value::Null => {
+                    let mut map = serde_json::Map::new();
+                    map.insert("stt_state".to_string(), state_value);
+                    init_config = Value::Object(map);
+                }
+                other => {
+                    let mut map = serde_json::Map::new();
+                    map.insert("config".to_string(), other.clone());
+                    map.insert("stt_state".to_string(), state_value);
+                    init_config = Value::Object(map);
+                }
+            }
+        }
         let init_msg = CoreMsg::Init {
-            config: spec.config.clone(),
+            config: init_config,
         };
         let instance_id = self.next_instance_id.fetch_add(1, Ordering::SeqCst);
 
         let handle = AdapterHandle {
             adapter,
+            capabilities: HashSet::new(),
             instance_id,
             spec: spec.clone(),
             child,
@@ -397,6 +420,14 @@ impl AdapterManager {
             match msg {
                 AdapterMsg::Hello { .. } => {
                     println!("[voicy] Unexpected duplicate Hello from '{}'", id);
+                }
+                AdapterMsg::Capabilities { capabilities } => {
+                    let mut adapters = manager.adapters.lock().unwrap();
+                    if let Some(handle) = adapters.get_mut(&id) {
+                        if handle.instance_id == instance_id {
+                            handle.capabilities = capabilities.into_iter().collect();
+                        }
+                    }
                 }
                 AdapterMsg::StateChanged { state } => {
                     manager.handle_state_changed(&id, instance_id, state);
@@ -672,6 +703,95 @@ impl AdapterManager {
             )
         })?;
         self.send_to_id(&id, msg)
+    }
+
+    /// Returns true when the adapter has registered the given capability.
+    pub fn has_capability_for_id(&self, id: &str, cap: &str) -> bool {
+        self.adapters
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|handle| handle.is_alive() && handle.capabilities.contains(cap))
+            .unwrap_or(false)
+    }
+
+    /// Returns true when the primary adapter for the given stage has registered the capability.
+    pub fn has_capability_for_stage(&self, stage: AdapterStage, cap: &str) -> bool {
+        self.primary_id_for_stage(stage)
+            .map(|id| self.has_capability_for_id(&id, cap))
+            .unwrap_or(false)
+    }
+
+    /// Opens a full-duplex audio stream on a specific adapter ID.
+    pub fn open_audio_stream(
+        &self,
+        id: &str,
+        meta: Option<Value>,
+    ) -> io::Result<(u64, mpsc::Receiver<ResponseEvent>)> {
+        let frame = AudioFrame {
+            sample_rate: 16_000,
+            channels: 1,
+            format: voicy_protocol::SampleFormat::F32LE,
+            samples: Vec::new(),
+        };
+        self.request_stream_id(
+            id,
+            CoreMsg::RequestAudioStream {
+                req_id: 0,
+                audio: frame,
+                meta,
+                flags: FLAG_STREAM_CHUNK,
+            },
+        )
+    }
+
+    /// Sends one audio frame directly to the adapter handling an active audio stream request.
+    pub fn send_stream_audio_frame(
+        &self,
+        id: &str,
+        req_id: u64,
+        audio: AudioFrame,
+        meta: Option<Value>,
+        flags: u8,
+    ) -> io::Result<()> {
+        let writer = {
+            let adapters = self.adapters.lock().unwrap();
+            let handle = adapters.get(id).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Adapter '{}' not found", id),
+                )
+            })?;
+            if handle.permanently_failed {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("Adapter '{}' permanently failed", id),
+                ));
+            }
+            if !handle.is_alive() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    format!("Adapter '{}' is not running", id),
+                ));
+            }
+            if !handle.pending.lock().unwrap().contains_key(&req_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Stream request {} is not active on adapter '{}'", req_id, id),
+                ));
+            }
+            Arc::clone(&handle.writer)
+        };
+
+        send_via_writer(
+            &writer,
+            &CoreMsg::RequestAudioStream {
+                req_id,
+                audio,
+                meta,
+                flags,
+            },
+        )
     }
 
     /// Registers a streaming request and sends it to a specific adapter ID.
@@ -1466,7 +1586,8 @@ fn queued_request_id(msg: &CoreMsg) -> Option<u64> {
     match msg {
         CoreMsg::RequestText { req_id, .. }
         | CoreMsg::RequestAudio { req_id, .. }
-        | CoreMsg::RequestJson { req_id, .. } => Some(*req_id),
+        | CoreMsg::RequestJson { req_id, .. }
+        | CoreMsg::RequestAudioStream { req_id, .. } => Some(*req_id),
         _ => None,
     }
 }
@@ -1490,7 +1611,8 @@ fn plan_send_locked(
             CoreMsg::Ping
             | CoreMsg::RequestText { .. }
             | CoreMsg::RequestAudio { .. }
-            | CoreMsg::RequestJson { .. },
+            | CoreMsg::RequestJson { .. }
+            | CoreMsg::RequestAudioStream { .. },
             AdapterState::IDLE,
         ) => {
             handle.last_idle_at = None;
@@ -1500,7 +1622,8 @@ fn plan_send_locked(
             CoreMsg::Ping
             | CoreMsg::RequestText { .. }
             | CoreMsg::RequestAudio { .. }
-            | CoreMsg::RequestJson { .. },
+            | CoreMsg::RequestJson { .. }
+            | CoreMsg::RequestAudioStream { .. },
             AdapterState::BUSY | AdapterState::LAZY,
         ) => {
             handle.queue.push_back(msg);
@@ -1510,7 +1633,8 @@ fn plan_send_locked(
             CoreMsg::Ping
             | CoreMsg::RequestText { .. }
             | CoreMsg::RequestAudio { .. }
-            | CoreMsg::RequestJson { .. },
+            | CoreMsg::RequestJson { .. }
+            | CoreMsg::RequestAudioStream { .. },
             AdapterState::SUSPEND,
         ) => {
             handle.queue.push_back(msg);
@@ -1665,6 +1789,7 @@ mod tests {
                 state,
                 is_primary: true,
             },
+            capabilities: HashSet::new(),
             instance_id: 1,
             spec: AdapterSpec::new("/bin/true"),
             child,
@@ -1776,5 +1901,158 @@ mod tests {
         let err = validate_hello_stage("tts", AdapterStage::STT, AdapterStage::TTS, true)
             .expect_err("primary mismatch must be rejected");
         assert!(err.contains("Primary adapter 'tts'"));
+    }
+
+    #[test]
+    fn capabilities_are_registered_and_queried() {
+        let pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (manager, mut peer) = new_test_manager(AdapterState::IDLE, Vec::new(), pending);
+        let reader_stream = manager
+            .adapters
+            .lock()
+            .unwrap()
+            .get("test")
+            .unwrap()
+            .writer
+            .lock()
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        let reader_pending = Arc::clone(
+            &manager
+                .adapters
+                .lock()
+                .unwrap()
+                .get("test")
+                .unwrap()
+                .pending,
+        );
+        manager.spawn_reader_thread(
+            "test".to_string(),
+            1,
+            BufReader::new(reader_stream),
+            reader_pending,
+        );
+        voicy_protocol::send_adapter_msg(
+            &mut peer,
+            &AdapterMsg::Capabilities {
+                capabilities: vec!["streaming_stt".to_string(), "vad".to_string()],
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !manager.has_capability_for_id("test", "streaming_stt")
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(manager.has_capability_for_id("test", "streaming_stt"));
+        assert!(manager.has_capability_for_id("test", "vad"));
+        assert!(!manager.has_capability_for_id("test", "eou"));
+    }
+
+    #[test]
+    fn open_and_send_audio_stream_delivers_chunks_and_done() {
+        let pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<ResponseEvent>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (manager, mut peer) =
+            new_test_manager(AdapterState::IDLE, Vec::new(), Arc::clone(&pending));
+        let reader_stream = manager
+            .adapters
+            .lock()
+            .unwrap()
+            .get("test")
+            .unwrap()
+            .writer
+            .lock()
+            .unwrap()
+            .try_clone()
+            .unwrap();
+        manager.spawn_reader_thread(
+            "test".to_string(),
+            1,
+            BufReader::new(reader_stream),
+            Arc::clone(&pending),
+        );
+
+        let (req_id, rx) = manager.open_audio_stream("test", Some(serde_json::json!({"stage": "STT"}))).unwrap();
+        assert_eq!(req_id, 100);
+        let first = voicy_protocol::read_frame(&mut peer).unwrap().unwrap();
+        match CoreMsg::from_frame(first).unwrap() {
+            CoreMsg::RequestAudioStream { req_id: rid, audio, flags, .. } => {
+                assert_eq!(rid, 100);
+                assert_eq!(flags, FLAG_STREAM_CHUNK);
+                assert_eq!(audio.sample_rate, 16_000);
+                assert_eq!(audio.channels, 1);
+                assert!(audio.samples.is_empty());
+            }
+            other => panic!("unexpected first frame: {:?}", other),
+        }
+
+        let samples = vec![1.0f32, 2.0];
+        let audio = AudioFrame {
+            sample_rate: 16_000,
+            channels: 1,
+            format: voicy_protocol::SampleFormat::F32LE,
+            samples: samples.iter().flat_map(|s| s.to_le_bytes()).collect(),
+        };
+        manager
+            .send_stream_audio_frame("test", req_id, audio, None, FLAG_STREAM_CHUNK)
+            .unwrap();
+        let second = voicy_protocol::read_frame(&mut peer).unwrap().unwrap();
+        match CoreMsg::from_frame(second).unwrap() {
+            CoreMsg::RequestAudioStream { req_id: rid, flags, .. } => {
+                assert_eq!(rid, 100);
+                assert_eq!(flags, FLAG_STREAM_CHUNK);
+            }
+            other => panic!("unexpected stream frame: {:?}", other),
+        }
+
+        voicy_protocol::send_adapter_msg(
+            &mut peer,
+            &AdapterMsg::ResponseJson {
+                req_id,
+                payload: serde_json::json!({"kind": "commit", "text": "hello"}),
+                flags: FLAG_STREAM_CHUNK,
+            },
+        )
+        .unwrap();
+        voicy_protocol::send_adapter_msg(
+            &mut peer,
+            &AdapterMsg::ResponseJson {
+                req_id,
+                payload: serde_json::json!({"kind": "eou", "at": 1.0, "p": 0.9}),
+                flags: FLAG_STREAM_END,
+            },
+        )
+        .unwrap();
+
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ResponseEvent::Chunk(AdapterMsg::ResponseJson { payload, .. }) => {
+                assert_eq!(payload["kind"], "commit");
+            }
+            other => panic!("unexpected chunk event: {:?}", other),
+        }
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            ResponseEvent::Done(AdapterMsg::ResponseJson { payload, .. }) => {
+                assert_eq!(payload["kind"], "eou");
+            }
+            other => panic!("unexpected done event: {:?}", other),
+        }
+        assert!(manager
+            .send_stream_audio_frame(
+                "test",
+                req_id,
+                AudioFrame {
+                    sample_rate: 16_000,
+                    channels: 1,
+                    format: voicy_protocol::SampleFormat::F32LE,
+                    samples: Vec::new(),
+                },
+                None,
+                FLAG_STREAM_END,
+            )
+            .is_err());
     }
 }

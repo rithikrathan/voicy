@@ -216,7 +216,8 @@ fn main() -> io::Result<()> {
                 }
                 adapter.transition(AdapterState::IDLE, &mut write_stream)?;
             }
-            CoreMsg::RequestAudio { req_id, .. } => {
+            CoreMsg::RequestAudio { req_id, .. }
+            | CoreMsg::RequestAudioStream { req_id, .. } => {
                 adapter.transition(AdapterState::BUSY, &mut write_stream)?;
                 send_adapter_msg(
                     &mut write_stream,

@@ -311,7 +311,9 @@ fn run_client(stream: UnixStream, adapter_name: String) -> io::Result<()> {
 
                 transition_and_send(&mut current_state, AdapterState::IDLE, &mut writer)?;
             }
-            CoreMsg::RequestText { req_id, .. } | CoreMsg::RequestJson { req_id, .. } => {
+            CoreMsg::RequestText { req_id, .. }
+            | CoreMsg::RequestJson { req_id, .. }
+            | CoreMsg::RequestAudioStream { req_id, .. } => {
                 send_adapter_msg(
                     &mut writer,
                     &AdapterMsg::Error {

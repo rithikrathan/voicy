@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::comms::remote::ws_server;
 use crate::config;
+use crate::stt::state::SttState;
 use voicy_protocol::AdapterStage;
 
 use super::commands::ParsedCommand;
@@ -318,6 +319,219 @@ pub(super) fn handle_dataset_command(
 
         _ => {}
     }
+    let _ = stream.flush();
+}
+
+fn validate_stt_language(raw: &str) -> Result<String, String> {
+    let lang = raw.trim().to_ascii_lowercase();
+    if lang.is_empty() {
+        return Err("language code is required".to_string());
+    }
+    if lang.len() > 16
+        || !lang
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("invalid language code '{}'", raw.trim()));
+    }
+    Ok(lang)
+}
+
+fn json_string_list(value: Option<&serde_json::Value>) -> Vec<String> {
+    match value {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Object(map) => map
+                    .get("name")
+                    .or_else(|| map.get("pack"))
+                    .or_else(|| map.get("language"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn format_stt_response(
+    op: &str,
+    lang: Option<&str>,
+    resp: &serde_json::Value,
+) -> String {
+    let active = resp
+        .get("active_language")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let loaded = json_string_list(resp.get("loaded_languages"));
+    let available = json_string_list(
+        resp.get("languages")
+            .or_else(|| resp.get("available_languages")),
+    );
+    let packs = json_string_list(resp.get("loaded_packs"));
+    let loaded_text = if loaded.is_empty() {
+        "none".to_string()
+    } else {
+        loaded.join(", ")
+    };
+
+    match op {
+        "list" => {
+            if available.is_empty() {
+                return "No languages configured.\n".to_string();
+            }
+            let mut out = String::from("Languages:\n");
+            for item in available {
+                let mut tags = Vec::new();
+                if item == active {
+                    tags.push("active");
+                }
+                if loaded.contains(&item) {
+                    tags.push("loaded");
+                }
+                if tags.is_empty() {
+                    out.push_str(&format!("  {}\n", item));
+                } else {
+                    out.push_str(&format!("  {} ({})\n", item, tags.join(", ")));
+                }
+            }
+            out
+        }
+        "status" => {
+            let mut out = format!("Active language: {}\n", active);
+            out.push_str(&format!("Loaded languages: {}\n", loaded_text));
+            if !packs.is_empty() {
+                out.push_str(&format!("Loaded packs: {}\n", packs.join(", ")));
+            }
+            if !available.is_empty() {
+                out.push_str(&format!("Available languages: {}\n", available.join(", ")));
+            }
+            out
+        }
+        "load" => format!(
+            "Loaded language '{}'. Active language: {} (loaded: {}).\n",
+            lang.unwrap_or("?"),
+            active,
+            loaded_text
+        ),
+        "unload" => format!(
+            "Unloaded language '{}'. Loaded languages: {}.\n",
+            lang.unwrap_or("?"),
+            loaded_text
+        ),
+        "use" => format!(
+            "Active language set to '{}'. Loaded languages: {}.\n",
+            lang.unwrap_or("?"),
+            loaded_text
+        ),
+        _ => format!("{}\n", resp),
+    }
+}
+
+pub(super) fn handle_stt_command(
+    parsed: &ParsedCommand,
+    ctx: &DaemonContext,
+    stream: &mut std::os::unix::net::UnixStream,
+) {
+    let parts: Vec<&str> = parsed.base_cmd.split(':').collect();
+    let raw_op = parts.get(1).copied().unwrap_or("").trim().to_ascii_lowercase();
+    let op = if raw_op == "set" { "use".to_string() } else { raw_op };
+    let lang_arg = parts
+        .get(2)
+        .copied()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut target_lang: Option<String> = None;
+    let payload = match op.as_str() {
+        "list" | "status" => serde_json::json!({ "op": op }),
+        "load" | "unload" | "use" => {
+            let raw = match lang_arg {
+                Some(lang) => lang,
+                None => {
+                    let msg = format!(
+                        "error: 'voicy stt {}' requires a language code\n",
+                        op
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                    return;
+                }
+            };
+            let lang = match validate_stt_language(raw) {
+                Ok(lang) => lang,
+                Err(e) => {
+                    let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
+                    let _ = stream.flush();
+                    return;
+                }
+            };
+            if op == "unload" {
+                let state = SttState::load();
+                if state.active_language.eq_ignore_ascii_case(&lang) {
+                    let msg = format!(
+                        "error: cannot unload active language '{}'; switch with 'voicy stt use <lang>' first\n",
+                        lang
+                    );
+                    let _ = stream.write_all(msg.as_bytes());
+                    let _ = stream.flush();
+                    return;
+                }
+            }
+            target_lang = Some(lang.clone());
+            serde_json::json!({ "op": op, "language": lang })
+        }
+        other => {
+            let msg = format!(
+                "error: unknown stt subcommand '{}' (expected list, status, load, unload, use)\n",
+                other
+            );
+            let _ = stream.write_all(msg.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+    };
+
+    let response = match ctx.pipeline.stt_control(payload) {
+        Ok(response) => response,
+        Err(e) => {
+            let _ = stream.write_all(format!("error: {}\n", e).as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+    };
+
+    if response.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = response
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("STT adapter rejected language control request");
+        let _ = stream.write_all(format!("error: {}\n", msg).as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    if let Some(lang) = target_lang.as_deref() {
+        let mut state = SttState::load();
+        match op.as_str() {
+            "load" => state.add_loaded(lang),
+            "unload" => state.remove_loaded(lang),
+            "use" => state.set_active(lang),
+            _ => {}
+        }
+        if let Err(e) = state.save() {
+            let _ = stream.write_all(
+                format!("error: failed to persist STT state: {}\n", e).as_bytes(),
+            );
+            let _ = stream.flush();
+            return;
+        }
+    }
+
+    let text = format_stt_response(&op, target_lang.as_deref(), &response);
+    let _ = stream.write_all(text.as_bytes());
     let _ = stream.flush();
 }
 

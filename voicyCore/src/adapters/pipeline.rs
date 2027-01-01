@@ -5,12 +5,16 @@ use crate::adapters::manager::{AdapterManager, HaltAfter, ResponseEvent, SpawnMo
 use crate::stt;
 use crate::tts;
 use crate::tts::playback::{PlaybackService, StreamPlaybackHandle};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use voicy_protocol::{AdapterMode, AdapterMsg, AdapterStage, AudioFrame, CoreMsg, SampleFormat};
+use voicy_protocol::{
+    AdapterMode, AdapterMsg, AdapterStage, AudioFrame, CoreMsg, SampleFormat, FLAG_STREAM_CHUNK,
+    FLAG_STREAM_END,
+};
 
 #[derive(Debug, Clone)]
 pub struct SpeakRequest {
@@ -21,6 +25,50 @@ pub struct SpeakRequest {
     pub oneshot: bool,
     pub model: Option<String>,
     pub options: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SttWord {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SttStreamEvent {
+    pub kind: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub words: Option<Vec<SttWord>>,
+    #[serde(default)]
+    pub at: Option<f64>,
+    #[serde(default)]
+    pub p: Option<f64>,
+}
+
+impl SttStreamEvent {
+    pub fn commit_text(&self) -> Option<String> {
+        if self.kind != "commit" {
+            return None;
+        }
+        if let Some(text) = self.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            return Some(text.to_string());
+        }
+        let joined = self
+            .words
+            .as_ref()?
+            .iter()
+            .map(|w| w.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!joined.is_empty()).then_some(joined)
+    }
+}
+
+pub fn parse_stt_stream_event(payload: &Value) -> Result<SttStreamEvent, String> {
+    serde_json::from_value(payload.clone()).map_err(|e| format!("invalid STT stream event: {}", e))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +180,93 @@ impl Drop for ActiveSttGuard {
         if matches {
             *active = None;
         }
+    }
+}
+
+/// Cloneable write side of an active streaming STT request.
+#[derive(Clone)]
+pub struct SttStreamSender {
+    manager: AdapterManager,
+    adapter_id: String,
+    req_id: u64,
+}
+
+impl SttStreamSender {
+    fn audio_frame(samples: &[f32]) -> AudioFrame {
+        AudioFrame {
+            sample_rate: 16_000,
+            channels: 1,
+            format: SampleFormat::F32LE,
+            samples: encode_f32_le(samples),
+        }
+    }
+
+    pub fn adapter_id(&self) -> &str {
+        &self.adapter_id
+    }
+
+    pub fn req_id(&self) -> u64 {
+        self.req_id
+    }
+
+    pub fn send_chunk(&self, samples: &[f32]) -> Result<(), String> {
+        self.manager
+            .send_stream_audio_frame(
+                &self.adapter_id,
+                self.req_id,
+                Self::audio_frame(samples),
+                None,
+                FLAG_STREAM_CHUNK,
+            )
+            .map_err(|e| format!("failed to send STT stream chunk: {}", e))
+    }
+
+    pub fn finish(&self) -> Result<(), String> {
+        self.manager
+            .send_stream_audio_frame(
+                &self.adapter_id,
+                self.req_id,
+                Self::audio_frame(&[]),
+                None,
+                FLAG_STREAM_END,
+            )
+            .map_err(|e| format!("failed to finish STT stream: {}", e))
+    }
+
+    pub fn cancel(&self) -> Result<(), String> {
+        let result = self
+            .manager
+            .cancel_request(&self.adapter_id, self.req_id)
+            .map_err(|e| format!("failed to cancel STT stream: {}", e));
+        self.manager.remove_pending(&self.adapter_id, self.req_id);
+        result
+    }
+}
+
+/// Handle for one active full-duplex streaming STT session.
+pub struct SttStreamHandle {
+    pub adapter_id: String,
+    pub req_id: u64,
+    pub rx: Receiver<ResponseEvent>,
+    sender: SttStreamSender,
+    _active: ActiveSttGuard,
+}
+
+impl SttStreamHandle {
+    pub fn sender(&self) -> SttStreamSender {
+        self.sender.clone()
+    }
+
+    pub fn send_chunk(&self, samples: &[f32]) -> Result<(), String> {
+        self.sender.send_chunk(samples)
+    }
+
+    pub fn finish(&self) -> Result<(), String> {
+        self.sender.finish()
+    }
+
+    pub fn cancel(&self) -> Result<(), String> {
+        self.sender.cancel()
     }
 }
 
@@ -563,6 +698,60 @@ impl PipelineRouter {
                 }
             }
         }
+    }
+
+    pub fn stt_supports_streaming(&self) -> bool {
+        self.manager
+            .has_capability_for_stage(AdapterStage::STT, "streaming_stt")
+    }
+
+    pub fn stt_supports_lang_control(&self) -> bool {
+        self.manager
+            .has_capability_for_stage(AdapterStage::STT, "lang_control")
+    }
+
+    pub fn open_stt_stream(&self, meta: Option<Value>) -> Result<SttStreamHandle, String> {
+        let (adapter_id, _entry) = self
+            .manager
+            .active_entry_for_stage(AdapterStage::STT)
+            .ok_or_else(|| "No active primary STT adapter available".to_string())?;
+        let (req_id, rx) = self
+            .manager
+            .open_audio_stream(&adapter_id, meta)
+            .map_err(|e| format!("Failed to open STT stream on adapter '{}': {}", adapter_id, e))?;
+        let sender = SttStreamSender {
+            manager: self.manager.clone(),
+            adapter_id: adapter_id.clone(),
+            req_id,
+        };
+        let active = ActiveSttGuard::new(
+            Arc::clone(&self.active_stt),
+            adapter_id.clone(),
+            req_id,
+        );
+        Ok(SttStreamHandle {
+            adapter_id,
+            req_id,
+            rx,
+            sender,
+            _active: active,
+        })
+    }
+
+    pub fn stt_control(&self, payload: Value) -> Result<Value, String> {
+        if !self.stt_supports_lang_control() {
+            return Err(
+                "Active STT adapter does not support language pack control (missing 'lang_control' capability)"
+                    .to_string(),
+            );
+        }
+        let (id, entry) = self
+            .manager
+            .active_entry_for_stage(AdapterStage::STT)
+            .ok_or_else(|| "No active primary STT adapter available".to_string())?;
+        self.manager
+            .send_request_to_id(&id, payload, timeout_for_entry(&entry))
+            .map_err(|e| format!("STT language control failed: {}", e))
     }
 
     pub fn postprocess_text(
@@ -1104,5 +1293,26 @@ mod tests {
         );
         assert_eq!(select_active_tts_request(&active, 8), None);
         assert_eq!(select_active_tts_request(&active, 0), None);
+    }
+
+    #[test]
+    fn parses_stt_stream_event_and_commit_text() {
+        let event = parse_stt_stream_event(&serde_json::json!({
+            "kind": "commit",
+            "text": " hello",
+            "words": [{"text": "hello", "start": 0.1, "end": 0.4}]
+        }))
+        .unwrap();
+        assert_eq!(event.kind, "commit");
+        assert_eq!(event.commit_text().as_deref(), Some("hello"));
+        let fallback = parse_stt_stream_event(&serde_json::json!({
+            "kind": "commit",
+            "words": [{"text": "hi", "start": 0.0, "end": 0.1}, {"text": "there", "start": 0.2, "end": 0.4}]
+        }))
+        .unwrap();
+        assert_eq!(fallback.commit_text().as_deref(), Some("hi there"));
+        let eou = parse_stt_stream_event(&serde_json::json!({"kind": "eou", "at": 1.2, "p": 0.9})).unwrap();
+        assert_eq!(eou.at, Some(1.2));
+        assert!(eou.commit_text().is_none());
     }
 }

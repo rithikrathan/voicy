@@ -993,6 +993,12 @@ fn main() -> io::Result<()> {
                     kind: "RequestJson",
                 });
             }
+            CoreMsg::RequestAudioStream { req_id, .. } => {
+                let _ = task_tx.send(WorkerTask::Unsupported {
+                    req_id,
+                    kind: "RequestAudioStream",
+                });
+            }
             CoreMsg::Cancel { req_id } => {
                 lock(&cancelled).insert(req_id);
             }

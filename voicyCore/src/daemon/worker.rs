@@ -25,6 +25,21 @@ pub(super) enum SttWorkerTask {
         target_override: Option<String>,
         task_id: u64,
     },
+    ResetSession,
+    StreamingCommit {
+        text: String,
+        is_dictate: bool,
+        is_btw: bool,
+        target_override: Option<String>,
+        task_id: u64,
+    },
+    StreamingFinalize {
+        is_dictate: bool,
+        is_btw: bool,
+        target_override: Option<String>,
+        samples: Vec<f32>,
+        task_id: u64,
+    },
 }
 
 pub(super) struct WorkerState {
@@ -237,6 +252,182 @@ fn commit_session(
     sound::play_delivered_sound();
 }
 
+fn effective_log_file(
+    dataset_settings: &Arc<Mutex<config::DatasetSettings>>,
+    log_file: &Option<PathBuf>,
+) -> Option<PathBuf> {
+    let (text_enabled, text_log) = {
+        let d = dataset_settings.lock().unwrap();
+        (d.text_enabled, d.log_file.clone())
+    };
+    if text_enabled {
+        text_log.or_else(|| log_file.clone())
+    } else {
+        None
+    }
+}
+
+fn resolve_delivery_target(
+    target_override: &Option<String>,
+    active_target: &Arc<Mutex<Option<String>>>,
+) -> Option<String> {
+    match target_override.as_deref() {
+        Some(t) => Some(t.to_string()),
+        None => active_target.lock().ok().and_then(|t| t.clone()),
+    }
+}
+
+fn streaming_commit(
+    text: String,
+    is_dictate: bool,
+    is_btw: bool,
+    target_override: Option<String>,
+    task_id: u64,
+    canceled_task_id: &Arc<AtomicU64>,
+    session_transcript: &mut Vec<String>,
+    stream_delivered_any: &mut bool,
+    dataset_settings: &Arc<Mutex<config::DatasetSettings>>,
+    log_file: Option<PathBuf>,
+    active_target: &Arc<Mutex<Option<String>>>,
+    is_typing: &Arc<AtomicBool>,
+    pipeline: &Arc<PipelineRouter>,
+) {
+    if task_id <= canceled_task_id.load(Ordering::SeqCst) {
+        crate::log_info!(
+            "[voicy] [worker] Streaming commit task #{} canceled, skipping delivery.",
+            task_id
+        );
+        return;
+    }
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    session_transcript.push(trimmed.to_string());
+
+    let is_first = !*stream_delivered_any;
+    let skip_stages = pipeline.skip_stages_for_stage(AdapterStage::STT);
+    let postprocessed = pipeline.postprocess_text(trimmed, is_btw, is_first, &skip_stages);
+    let base_text = if is_btw {
+        if is_first {
+            format!("/btw {}", trimmed)
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        postprocessed
+            .as_deref()
+            .unwrap_or(trimmed)
+            .to_string()
+    };
+    let deliver_text = if is_first {
+        base_text
+    } else {
+        format!(" {}", base_text)
+    };
+
+    let effective_log = effective_log_file(dataset_settings, &log_file);
+    let effective_target = resolve_delivery_target(&target_override, active_target);
+    let target_str = effective_target.as_deref();
+
+    is_typing.store(true, Ordering::SeqCst);
+    output::deliver_text_with_options(
+        &deliver_text,
+        is_dictate,
+        false,
+        true,
+        target_str,
+        effective_log.as_deref(),
+        false,
+        true,
+    );
+    is_typing.store(false, Ordering::SeqCst);
+    *stream_delivered_any = true;
+
+    crate::log_info!("[voicy] [worker] Streaming commit delivered: \"{}\"", trimmed);
+}
+
+fn streaming_finalize(
+    is_dictate: bool,
+    is_btw: bool,
+    target_override: Option<String>,
+    samples: Vec<f32>,
+    task_id: u64,
+    canceled_task_id: &Arc<AtomicU64>,
+    session_transcript: &mut Vec<String>,
+    stream_delivered_any: &mut bool,
+    dataset_settings: &Arc<Mutex<config::DatasetSettings>>,
+    active_target: &Arc<Mutex<Option<String>>>,
+    is_typing: &Arc<AtomicBool>,
+    pipeline: &Arc<PipelineRouter>,
+) {
+    if task_id <= canceled_task_id.load(Ordering::SeqCst) {
+        crate::log_info!(
+            "[voicy] [worker] Streaming finalize task #{} canceled, skipping submit.",
+            task_id
+        );
+        session_transcript.clear();
+        *stream_delivered_any = false;
+        return;
+    }
+
+    let full_session_text = session_transcript.join(" ");
+    session_transcript.clear();
+    *stream_delivered_any = false;
+    let trimmed_session = full_session_text.trim().to_string();
+    let (audio_enabled, audio_dir, embed_transcript) = {
+        let d = dataset_settings.lock().unwrap();
+        (
+            d.audio_enabled,
+            d.audio_dir.clone(),
+            d.embed_transcript,
+        )
+    };
+    let effective_target = resolve_delivery_target(&target_override, active_target);
+    let target_str = effective_target.as_deref();
+
+    if !trimmed_session.is_empty() {
+        crate::log_info!(
+            "[voicy] [worker] Streaming session finished ({} chars): \"{}\"",
+            trimmed_session.len(),
+            trimmed_session
+        );
+
+        if audio_enabled && !audio_dir.as_os_str().is_empty() && !samples.is_empty() {
+            match output::save_audio_sample_with_metadata(
+                &samples,
+                16000,
+                &trimmed_session,
+                &audio_dir,
+                embed_transcript,
+            ) {
+                Ok(saved_path) => {
+                    crate::log_info!(
+                        "[voicy] [worker] Saved audio dataset sample to: {}",
+                        saved_path.display()
+                    );
+                }
+                Err(e) => {
+                    crate::log_error!(
+                        "[voicy] [worker] Failed to save dataset audio sample: {}",
+                        e
+                    );
+                }
+            }
+        }
+
+        output::copy_to_clipboard(&trimmed_session);
+        pipeline.dispatch_text(&trimmed_session, is_dictate, is_btw, target_str);
+    }
+
+    is_typing.store(true, Ordering::SeqCst);
+    output::press_enter_key(is_dictate, target_str);
+    is_typing.store(false, Ordering::SeqCst);
+
+    sound::play_delivered_sound();
+}
+
 pub(super) fn start_stt_worker(
     audio_settings: config::AudioSettings,
     rx: Receiver<SttWorkerTask>,
@@ -251,6 +442,7 @@ pub(super) fn start_stt_worker(
     std::thread::spawn(move || {
         let mut session_transcript: Vec<String> = Vec::new();
         let mut session_audio_samples: Vec<f32> = Vec::new();
+        let mut stream_delivered_any = false;
 
         while let Ok(task) = rx.recv() {
             match task {
@@ -286,6 +478,59 @@ pub(super) fn start_stt_worker(
                         &mut session_audio_samples,
                         &dataset_settings,
                         log_file.clone(),
+                        &active_target,
+                        &is_typing,
+                        &pipeline,
+                    );
+                }
+
+                SttWorkerTask::ResetSession => {
+                    session_transcript.clear();
+                    session_audio_samples.clear();
+                    stream_delivered_any = false;
+                }
+
+                SttWorkerTask::StreamingCommit {
+                    text,
+                    is_dictate,
+                    is_btw,
+                    target_override,
+                    task_id,
+                } => {
+                    streaming_commit(
+                        text,
+                        is_dictate,
+                        is_btw,
+                        target_override,
+                        task_id,
+                        &canceled_task_id,
+                        &mut session_transcript,
+                        &mut stream_delivered_any,
+                        &dataset_settings,
+                        log_file.clone(),
+                        &active_target,
+                        &is_typing,
+                        &pipeline,
+                    );
+                }
+
+                SttWorkerTask::StreamingFinalize {
+                    is_dictate,
+                    is_btw,
+                    target_override,
+                    samples,
+                    task_id,
+                } => {
+                    streaming_finalize(
+                        is_dictate,
+                        is_btw,
+                        target_override,
+                        samples,
+                        task_id,
+                        &canceled_task_id,
+                        &mut session_transcript,
+                        &mut stream_delivered_any,
+                        &dataset_settings,
                         &active_target,
                         &is_typing,
                         &pipeline,

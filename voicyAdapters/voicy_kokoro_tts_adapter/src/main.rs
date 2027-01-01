@@ -626,7 +626,9 @@ fn run_client(stream: UnixStream, adapter_name: String) -> io::Result<()> {
                     s.finish_active(req_id, &cancel, msg);
                 });
             }
-            CoreMsg::RequestAudio { req_id, .. } | CoreMsg::RequestJson { req_id, .. } => {
+            CoreMsg::RequestAudio { req_id, .. }
+            | CoreMsg::RequestJson { req_id, .. }
+            | CoreMsg::RequestAudioStream { req_id, .. } => {
                 let mut s = shared.lock().unwrap();
                 s.send(&AdapterMsg::Error {
                     req_id: Some(req_id),
