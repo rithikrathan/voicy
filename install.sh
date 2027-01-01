@@ -205,7 +205,8 @@ echo "Configuring systemd user service..."
 cat << 'EOF' > "$SERVICE_DIR/voicyd.service"
 [Unit]
 Description=Voicy Pure Adapter-Only Speech Daemon
-After=pipewire.service sound.target graphical-session.target
+After=pipewire.service wireplumber.service pipewire-pulse.service sound.target graphical-session.target
+Wants=pipewire.service wireplumber.service
 PartOf=graphical-session.target
 
 [Service]

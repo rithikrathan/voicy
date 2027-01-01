@@ -1,11 +1,16 @@
 //! UI sound effect loading and playback utilities.
 
+use crate::utils::audio_out::ValidatedOutputStream;
 use lazy_static::lazy_static;
-use rodio::{Decoder, OutputStream, Sink};
+use rodio::{Decoder, Sink};
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::thread;
+use std::time::{Duration, Instant};
+
+const IDLE_STREAM_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const SOUND_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 fn get_sound_path(filename: &str) -> PathBuf {
     crate::paths::get_ui_sound_path(filename)
@@ -65,40 +70,67 @@ fn init_player() -> Option<SoundPlayer> {
     thread::Builder::new()
         .name("sound-player".to_string())
         .spawn(move || {
-            let (_stream, stream_handle) = match OutputStream::try_default() {
-                Ok(res) => res,
-                Err(e) => {
-                    crate::log_warn!(
-                        "[voicy] [sound] Notice: Audio output stream init: {}. Using system fallback.",
-                        e
-                    );
-                    while let Ok(cue) = rx.recv() {
-                        play_fallback(cue);
+            let mut output: Option<ValidatedOutputStream> = None;
+            let mut active_sinks: Vec<Sink> = Vec::new();
+            let mut last_cue_at: Option<Instant> = None;
+
+            loop {
+                let cue = match rx.recv_timeout(SOUND_POLL_INTERVAL) {
+                    Ok(cue) => cue,
+                    Err(RecvTimeoutError::Timeout) => {
+                        active_sinks.retain(|sink| !sink.empty());
+                        let should_close = output.as_ref().is_some_and(|stream| {
+                            stream.is_failed()
+                                || (active_sinks.is_empty()
+                                    && last_cue_at
+                                        .is_some_and(|t| t.elapsed() >= IDLE_STREAM_CLOSE_TIMEOUT))
+                        });
+                        if should_close {
+                            active_sinks.clear();
+                            output = None;
+                            last_cue_at = None;
+                        }
+                        continue;
                     }
-                    return;
+                    Err(RecvTimeoutError::Disconnected) => break,
+                };
+
+                active_sinks.retain(|sink| !sink.empty());
+                if output.as_ref().is_some_and(ValidatedOutputStream::is_failed) {
+                    active_sinks.clear();
+                    output = None;
                 }
-            };
 
-            while let Ok(cue) = rx.recv() {
                 let filename = cue.filename();
-
                 if let Some(bytes) = load_sound_bytes(filename) {
                     let cursor = Cursor::new(bytes);
                     match Decoder::new(cursor) {
                         Ok(source) => {
-                            match Sink::try_new(&stream_handle) {
-                                Ok(sink) => {
-                                    let volume = match cue {
-                                        SoundCue::Start => 0.80,
-                                        SoundCue::Delivered => 0.26,
-                                        SoundCue::TtsStart => 0.60,
-                                        SoundCue::Rejected => 0.75,
-                                    };
-                                    sink.set_volume(volume);
-                                    sink.append(source);
-                                    sink.detach();
+                            if output.is_none() {
+                                match ValidatedOutputStream::open_default() {
+                                    Ok(stream) => output = Some(stream),
+                                    Err(e) => {
+                                        crate::log_warn!(
+                                            "[voicy] [sound] Notice: Audio output stream init: {}. Using system fallback.",
+                                            e
+                                        );
+                                    }
                                 }
-                                Err(_) => play_fallback(cue),
+                            }
+                            if let Some(ref stream) = output {
+                                let sink = stream.play_sink();
+                                let volume = match cue {
+                                    SoundCue::Start => 0.80,
+                                    SoundCue::Delivered => 0.26,
+                                    SoundCue::TtsStart => 0.60,
+                                    SoundCue::Rejected => 0.75,
+                                };
+                                sink.set_volume(volume);
+                                sink.append(source);
+                                active_sinks.push(sink);
+                                last_cue_at = Some(Instant::now());
+                            } else {
+                                play_fallback(cue);
                             }
                         }
                         Err(_) => play_fallback(cue),

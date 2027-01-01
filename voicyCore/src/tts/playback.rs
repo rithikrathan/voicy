@@ -1,14 +1,18 @@
 //! Shared rodio-based playback service for queued and streaming TTS audio.
 
 use crate::host::sink::{pause_media, resume_media};
-use rodio::{OutputStream, Sink};
+use crate::utils::audio_out::ValidatedOutputStream;
+use rodio::Sink;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_millis(40);
+const IDLE_STREAM_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const STREAM_OPEN_RETRIES: usize = 3;
+const STREAM_OPEN_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 enum AudioChunk {
     Samples { samples: Vec<f32>, sample_rate: u32 },
@@ -138,22 +142,8 @@ impl PlaybackService {
         let _ = std::thread::Builder::new()
             .name("tts-playback".to_string())
             .spawn(move || {
-                let (_stream, stream_handle) = match OutputStream::try_default() {
-                    Ok(res) => res,
-                    Err(e) => {
-                        crate::log_error!(
-                            "[voicy] [tts] Fatal: Could not open default audio output stream: {}",
-                            e
-                        );
-                        while let Ok(job) = playback_rx.recv() {
-                            if let Some(tx) = job.stream_completion_tx() {
-                                let _ = tx.send(());
-                            }
-                        }
-                        return;
-                    }
-                };
-
+                let mut output: Option<ValidatedOutputStream> = None;
+                let mut last_audio_at: Option<Instant> = None;
                 let mut media_is_paused = false;
 
                 loop {
@@ -168,6 +158,15 @@ impl PlaybackService {
                             if media_is_paused && !is_paused_clone.load(Ordering::SeqCst) {
                                 resume_media();
                                 media_is_paused = false;
+                            }
+                            let should_close = output.as_ref().is_some_and(|stream| {
+                                stream.is_failed()
+                                    || last_audio_at
+                                        .is_some_and(|t| t.elapsed() >= IDLE_STREAM_CLOSE_TIMEOUT)
+                            });
+                            if should_close {
+                                output = None;
+                                last_audio_at = None;
                             }
                             continue;
                         }
@@ -231,58 +230,79 @@ impl PlaybackService {
                                 sample_rate
                             );
 
-                            let sink = match Sink::try_new(&stream_handle) {
-                                Ok(s) => Arc::new(s),
-                                Err(e) => {
-                                    crate::log_error!(
-                                        "[voicy] [tts] Could not create rodio Sink: {}",
-                                        e
-                                    );
-                                    active_clone.store(0, Ordering::SeqCst);
-                                    isp_clone.store(false, Ordering::SeqCst);
-                                    continue;
-                                }
-                            };
-
-                            if let Some(vol) = volume {
-                                sink.set_volume(vol);
-                            }
-
-                            {
-                                let mut guard =
-                                    cs_clone.lock().unwrap_or_else(|e| e.into_inner());
-                                *guard = Some(Arc::clone(&sink));
-                            }
-
                             if !samples.is_empty() {
-                                if !media_is_paused {
-                                    pause_media();
-                                    media_is_paused = true;
-                                    crate::utils::sound::play_tts_start_sound();
-                                }
-                                let padded = prepend_silence(samples, sample_rate);
-                                let source =
-                                    rodio::buffer::SamplesBuffer::new(1, sample_rate, padded);
-                                sink.append(source);
-                            }
-
-                            while !sink.empty() {
-                                if is_job_cancelled(
+                                if sample_rate == 0 {
+                                    let msg = format!(
+                                        "[voicy] [tts] Rejecting buffer job #{} with 0Hz sample rate.",
+                                        id
+                                    );
+                                    crate::log_error!("{}", msg);
+                                    eprintln!("{}", msg);
+                                } else if let Some(stream) = ensure_output_stream(
+                                    &mut output,
                                     id,
-                                    cancel_play_clone.load(Ordering::SeqCst),
-                                    stopped_clone.load(Ordering::SeqCst),
+                                    &cancel_play_clone,
+                                    &stopped_clone,
                                 ) {
-                                    sink.stop();
-                                    break;
-                                }
-                                if is_paused_clone.load(Ordering::SeqCst) {
-                                    if !sink.is_paused() {
-                                        sink.pause();
+                                    let sink = Arc::new(stream.play_sink());
+                                    if let Some(vol) = volume.and_then(sanitize_volume) {
+                                        sink.set_volume(vol);
                                     }
-                                } else if sink.is_paused() {
-                                    sink.play();
+                                    {
+                                        let mut guard =
+                                            cs_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                        *guard = Some(Arc::clone(&sink));
+                                    }
+                                    if !media_is_paused {
+                                        pause_media();
+                                        media_is_paused = true;
+                                        crate::utils::sound::play_tts_start_sound();
+                                    }
+                                    let padded = prepend_silence(samples, sample_rate);
+                                    let source =
+                                        rodio::buffer::SamplesBuffer::new(1, sample_rate, padded);
+                                    sink.append(source);
+
+                                    let mut buffer_failed = false;
+                                    while !sink.empty() {
+                                        if output
+                                            .as_ref()
+                                            .is_some_and(ValidatedOutputStream::is_failed)
+                                        {
+                                            let msg = format!(
+                                                "[voicy] [tts] Output stream failed during job #{}; dropping stream.",
+                                                id
+                                            );
+                                            crate::log_error!("{}", msg);
+                                            eprintln!("{}", msg);
+                                            sink.stop();
+                                            buffer_failed = true;
+                                            break;
+                                        }
+                                        if is_job_cancelled(
+                                            id,
+                                            cancel_play_clone.load(Ordering::SeqCst),
+                                            stopped_clone.load(Ordering::SeqCst),
+                                        ) {
+                                            sink.stop();
+                                            break;
+                                        }
+                                        if is_paused_clone.load(Ordering::SeqCst) {
+                                            if !sink.is_paused() {
+                                                sink.pause();
+                                            }
+                                        } else if sink.is_paused() {
+                                            sink.play();
+                                        }
+                                        std::thread::sleep(PLAYBACK_POLL_INTERVAL);
+                                    }
+                                    if buffer_failed {
+                                        output = None;
+                                        last_audio_at = None;
+                                    } else {
+                                        last_audio_at = Some(Instant::now());
+                                    }
                                 }
-                                std::thread::sleep(PLAYBACK_POLL_INTERVAL);
                             }
                         }
                         PlaybackJob::Stream {
@@ -292,40 +312,29 @@ impl PlaybackService {
                             completion_tx,
                         } => {
                             let mut notifier = CompletionNotifier::new(completion_tx);
+                            let mut sink: Option<Arc<Sink>> = None;
 
-                            let sink = match Sink::try_new(&stream_handle) {
-                                Ok(s) => Arc::new(s),
-                                Err(e) => {
-                                    crate::log_error!(
-                                        "[voicy] [tts] Could not create rodio Sink for stream #{}: {}",
-                                        id,
-                                        e
-                                    );
-                                    active_clone.store(0, Ordering::SeqCst);
-                                    isp_clone.store(false, Ordering::SeqCst);
-                                    notifier.notify();
-                                    continue;
-                                }
-                            };
-
-                            if let Some(vol) = volume {
-                                sink.set_volume(vol);
-                            }
-
-                            {
-                                let mut guard =
-                                    cs_clone.lock().unwrap_or_else(|e| e.into_inner());
-                                *guard = Some(Arc::clone(&sink));
-                            }
-
-                            crate::log_info!(
-                                "[voicy] [tts] Streaming job #{}...",
-                                id
-                            );
+                            crate::log_info!("[voicy] [tts] Streaming job #{}...", id);
 
                             let mut padded = false;
                             let mut ended = false;
+                            let mut stream_failed = false;
                             loop {
+                                if output.as_ref().is_some_and(ValidatedOutputStream::is_failed) {
+                                    let msg = format!(
+                                        "[voicy] [tts] Output stream failed during stream #{}; dropping stream.",
+                                        id
+                                    );
+                                    crate::log_error!("{}", msg);
+                                    eprintln!("{}", msg);
+                                    if let Some(ref active_sink) = sink {
+                                        active_sink.stop();
+                                    }
+                                    output = None;
+                                    last_audio_at = None;
+                                    stream_failed = true;
+                                    break;
+                                }
                                 if is_job_cancelled(
                                     id,
                                     cancel_play_clone.load(Ordering::SeqCst),
@@ -335,15 +344,19 @@ impl PlaybackService {
                                         "[voicy] [tts] Stopped/cancelled stream #{}.",
                                         id
                                     );
-                                    sink.stop();
+                                    if let Some(ref active_sink) = sink {
+                                        active_sink.stop();
+                                    }
                                     break;
                                 }
-                                if is_paused_clone.load(Ordering::SeqCst) {
-                                    if !sink.is_paused() {
-                                        sink.pause();
+                                if let Some(ref active_sink) = sink {
+                                    if is_paused_clone.load(Ordering::SeqCst) {
+                                        if !active_sink.is_paused() {
+                                            active_sink.pause();
+                                        }
+                                    } else if active_sink.is_paused() {
+                                        active_sink.play();
                                     }
-                                } else if sink.is_paused() {
-                                    sink.play();
                                 }
 
                                 match chunk_rx.recv_timeout(STREAM_CHUNK_TIMEOUT) {
@@ -353,6 +366,36 @@ impl PlaybackService {
                                     }) => {
                                         if samples.is_empty() {
                                             continue;
+                                        }
+                                        if sample_rate == 0 {
+                                            let msg = format!(
+                                                "[voicy] [tts] Rejecting stream #{} chunk with 0Hz sample rate.",
+                                                id
+                                            );
+                                            crate::log_error!("{}", msg);
+                                            eprintln!("{}", msg);
+                                            continue;
+                                        }
+                                        if sink.is_none() {
+                                            let Some(stream) = ensure_output_stream(
+                                                &mut output,
+                                                id,
+                                                &cancel_play_clone,
+                                                &stopped_clone,
+                                            ) else {
+                                                break;
+                                            };
+                                            let new_sink = Arc::new(stream.play_sink());
+                                            if let Some(vol) = volume.and_then(sanitize_volume) {
+                                                new_sink.set_volume(vol);
+                                            }
+                                            {
+                                                let mut guard = cs_clone
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                *guard = Some(Arc::clone(&new_sink));
+                                            }
+                                            sink = Some(new_sink);
                                         }
                                         if !media_is_paused {
                                             pause_media();
@@ -367,7 +410,10 @@ impl PlaybackService {
                                         };
                                         let source =
                                             rodio::buffer::SamplesBuffer::new(1, sample_rate, samples);
-                                        sink.append(source);
+                                        if let Some(ref active_sink) = sink {
+                                            active_sink.append(source);
+                                        }
+                                        last_audio_at = Some(Instant::now());
                                     }
                                     Ok(AudioChunk::End) | Err(RecvTimeoutError::Disconnected) => {
                                         ended = true;
@@ -377,24 +423,44 @@ impl PlaybackService {
                                 }
                             }
 
-                            if ended {
-                                while !sink.empty() {
-                                    if is_job_cancelled(
-                                        id,
-                                        cancel_play_clone.load(Ordering::SeqCst),
-                                        stopped_clone.load(Ordering::SeqCst),
-                                    ) {
-                                        sink.stop();
-                                        break;
-                                    }
-                                    if is_paused_clone.load(Ordering::SeqCst) {
-                                        if !sink.is_paused() {
-                                            sink.pause();
+                            if ended && !stream_failed {
+                                if let Some(ref active_sink) = sink {
+                                    while !active_sink.empty() {
+                                        if output
+                                            .as_ref()
+                                            .is_some_and(ValidatedOutputStream::is_failed)
+                                        {
+                                            let msg = format!(
+                                                "[voicy] [tts] Output stream failed while draining stream #{}; dropping stream.",
+                                                id
+                                            );
+                                            crate::log_error!("{}", msg);
+                                            eprintln!("{}", msg);
+                                            active_sink.stop();
+                                            output = None;
+                                            last_audio_at = None;
+                                            break;
                                         }
-                                    } else if sink.is_paused() {
-                                        sink.play();
+                                        if is_job_cancelled(
+                                            id,
+                                            cancel_play_clone.load(Ordering::SeqCst),
+                                            stopped_clone.load(Ordering::SeqCst),
+                                        ) {
+                                            active_sink.stop();
+                                            break;
+                                        }
+                                        if is_paused_clone.load(Ordering::SeqCst) {
+                                            if !active_sink.is_paused() {
+                                                active_sink.pause();
+                                            }
+                                        } else if active_sink.is_paused() {
+                                            active_sink.play();
+                                        }
+                                        std::thread::sleep(PLAYBACK_POLL_INTERVAL);
                                     }
-                                    std::thread::sleep(PLAYBACK_POLL_INTERVAL);
+                                    if output.is_some() {
+                                        last_audio_at = Some(Instant::now());
+                                    }
                                 }
                             }
 
@@ -568,6 +634,56 @@ impl Default for PlaybackService {
     }
 }
 
+fn sanitize_volume(volume: f32) -> Option<f32> {
+    volume.is_finite().then(|| volume.max(0.0))
+}
+
+fn ensure_output_stream<'a>(
+    output: &'a mut Option<ValidatedOutputStream>,
+    job_id: u64,
+    cancelled_before_id: &AtomicU64,
+    stopped_job_id: &AtomicU64,
+) -> Option<&'a ValidatedOutputStream> {
+    if output.as_ref().is_some_and(ValidatedOutputStream::is_failed) {
+        *output = None;
+    }
+    if output.is_none() {
+        for attempt in 0..STREAM_OPEN_RETRIES {
+            if is_job_cancelled(
+                job_id,
+                cancelled_before_id.load(Ordering::SeqCst),
+                stopped_job_id.load(Ordering::SeqCst),
+            ) {
+                return None;
+            }
+            match ValidatedOutputStream::open_default() {
+                Ok(stream) => {
+                    crate::log_info!(
+                        "[voicy] [tts] Opened audio output stream ({}Hz, {}ch).",
+                        stream.sample_rate(),
+                        stream.channels()
+                    );
+                    *output = Some(stream);
+                    break;
+                }
+                Err(e) => {
+                    if attempt + 1 < STREAM_OPEN_RETRIES {
+                        std::thread::sleep(STREAM_OPEN_RETRY_DELAY);
+                    } else {
+                        let msg = format!(
+                            "[voicy] [tts] Could not open valid audio output stream for job #{}: {}",
+                            job_id, e
+                        );
+                        crate::log_error!("{}", msg);
+                        eprintln!("{}", msg);
+                    }
+                }
+            }
+        }
+    }
+    output.as_ref()
+}
+
 pub(crate) fn prepend_silence(samples: Vec<f32>, sample_rate: u32) -> Vec<f32> {
     let silence_samples = (sample_rate as f32 * 0.35) as usize;
     let mut padded = Vec::with_capacity(silence_samples + samples.len());
@@ -584,6 +700,14 @@ fn is_job_cancelled(id: u64, cancelled_before_id: u64, stopped_job_id: u64) -> b
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn sanitize_volume_guards_non_finite_and_negative() {
+        assert_eq!(sanitize_volume(0.5), Some(0.5));
+        assert_eq!(sanitize_volume(-0.2), Some(0.0));
+        assert_eq!(sanitize_volume(f32::NAN), None);
+        assert_eq!(sanitize_volume(f32::INFINITY), None);
+    }
 
     #[test]
     fn prepend_silence_pads_350ms() {
